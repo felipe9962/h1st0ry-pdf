@@ -4,8 +4,8 @@
 
 #[cfg(feature = "prof")]
 mod on {
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
 
     pub struct Slot {
@@ -16,6 +16,23 @@ mod on {
     }
 
     static SLOTS: Mutex<Vec<&'static Slot>> = Mutex::new(Vec::new());
+
+    /// With `H1_TRACE=FILE` in the environment, the scopes that took this long, in nanoseconds, are written
+    /// to FILE at the end: thread, name, and the microseconds they began and ended at.
+    const LONG: u64 = 20_000;
+    static BEGAN: OnceLock<Option<Instant>> = OnceLock::new();
+    static EVENTS: Mutex<Vec<(String, &'static str, u64, u64)>> = Mutex::new(Vec::new());
+
+    pub fn start() {
+        BEGAN.get_or_init(|| std::env::var_os("H1_TRACE").map(|_| Instant::now()));
+    }
+
+    fn trace() {
+        let Some(file) = std::env::var_os("H1_TRACE") else { return };
+        let Ok(v) = EVENTS.lock() else { return };
+        let rows: String = v.iter().map(|(t, n, a, b)| format!("{t} {n} {a} {b}\n")).collect();
+        let _ = std::fs::write(file, rows);
+    }
 
     pub struct Scope(&'static Slot, Instant);
 
@@ -38,14 +55,23 @@ mod on {
     impl Drop for Scope {
         #[inline]
         fn drop(&mut self) {
-            self.0.ns.fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ns = self.1.elapsed().as_nanos() as u64;
+            self.0.ns.fetch_add(ns, Ordering::Relaxed);
             self.0.calls.fetch_add(1, Ordering::Relaxed);
+            if ns >= LONG
+                && let Some(Some(began)) = BEGAN.get()
+                && let Ok(mut v) = EVENTS.lock()
+            {
+                let at = self.1.duration_since(*began).as_nanos() as u64;
+                v.push((format!("{:?}", std::thread::current().id()), self.0.name, at / 1000, (at + ns) / 1000));
+            }
         }
     }
 
     /// Writes the table to stderr, slowest first.
     pub fn report() {
         super::sampler::report();
+        trace();
         let Ok(v) = SLOTS.lock() else { return };
         let mut rows: Vec<(u64, u64, &str)> =
             v.iter().map(|s| (s.ns.load(Ordering::Relaxed), s.calls.load(Ordering::Relaxed), s.name)).collect();
@@ -167,6 +193,7 @@ mod sampler {
 
 /// Starts whatever measures the whole run.
 pub fn start() {
+    on::start();
     sampler::start();
 }
 
@@ -186,6 +213,7 @@ mod on {
         }
     }
 
+    pub fn start() {}
     pub fn report() {}
 }
 

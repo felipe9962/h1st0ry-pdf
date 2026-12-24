@@ -197,6 +197,6 @@ fn limits_of_the_format() {
         let mesh = decode(&params, &data, PAGE, &Limits::default()).unwrap();
         check_mesh(&mesh, &params, &Limits::default());
         assert!(mesh.verts.len() <= h1_mesh::MAX_VERTEX_FLOATS);
-        assert!(!mesh.tris.is_empty());
+        assert!(!mesh.is_empty());
     }
 }

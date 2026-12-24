@@ -1,12 +1,13 @@
 //! Shadings: function-based, axial, radial and meshes.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use h1_core::doc::Document;
 use h1_core::geom::{IRect, Matrix, Rect};
 use h1_core::object::{Dict, Object};
 use h1_core::sys::{SharedMut, pool};
-use h1_mesh::{Limits, MeshParams};
+use h1_mesh::{Limits, Mesh, MeshParams, Placed};
 
 use crate::canvas::Shader;
 use crate::color::ColorSpace;
@@ -20,6 +21,8 @@ const LUT: usize = 1024;
 const MAX_AREA: i64 = 1 << 28;
 /// Points of a function-based shading worked out in one go.
 const FUNCTION_BLOCK: usize = 1 << 13;
+/// Rows of a mesh painted in one go.
+const MESH_ROWS: usize = 16;
 
 pub enum Kind {
     Function { domain: [f64; 4], matrix: Matrix },
@@ -151,7 +154,7 @@ impl Shading {
         self.cs.to_rgb(&c[..n])
     }
 
-    fn lut(&self) -> Vec<[f32; 3]> {
+    fn lut(&self) -> Arc<[[f32; 3]]> {
         (0..LUT)
             .map(|i| {
                 let t = self.t[0] + (self.t[1] - self.t[0]) * i as f64 / (LUT - 1) as f64;
@@ -162,7 +165,7 @@ impl Shading {
 
     /// A paint source for `region`; `m` maps shading space to device space.
     /// With `pattern`, pixels the shading leaves out show its background.
-    pub fn shader(self: &Arc<Self>, m: &Matrix, region: IRect, pattern: bool) -> Option<Arc<dyn Shader>> {
+    fn shader(self: &Arc<Self>, m: &Matrix, region: IRect, pattern: bool, recent: &mut Recent) -> Option<Arc<dyn Shader>> {
         if region.is_empty() {
             return None;
         }
@@ -170,11 +173,11 @@ impl Shading {
         match &self.kind {
             Kind::Axial { coords, extend } => {
                 let inv = m.invert()?;
-                Some(Arc::new(Gradient { sh: self.clone(), inv, lut: self.lut(), radial: None, axial: *coords, extend: *extend, background }))
+                Some(Arc::new(Gradient { sh: self.clone(), inv, lut: recent.lut(self), radial: None, axial: *coords, extend: *extend, background }))
             }
             Kind::Radial { coords, extend } => {
                 let inv = m.invert()?;
-                Some(Arc::new(Gradient { sh: self.clone(), inv, lut: self.lut(), radial: Some(*coords), axial: [0.0; 4], extend: *extend, background }))
+                Some(Arc::new(Gradient { sh: self.clone(), inv, lut: recent.lut(self), radial: Some(*coords), axial: [0.0; 4], extend: *extend, background }))
             }
             Kind::Function { domain, matrix } => {
                 let inv = matrix.then(m).invert()?;
@@ -202,29 +205,33 @@ impl Shading {
                         // SAFETY: each task writes only its own rows.
                         let all = unsafe { shared.get() };
                         let out = &mut all[r0 * w * 4..r1 * w * 4];
-                        let mut at: Vec<u32> = Vec::new();
-                        let mut xs: Vec<f64> = Vec::new();
-                        for (k, o) in out.chunks_exact_mut(4).enumerate() {
-                            let fx = (region.x0 + (k % w) as i32) as f64 + 0.5;
-                            let fy = (region.y0 + (r0 + k / w) as i32) as f64 + 0.5;
-                            let p = inv.apply(fx, fy);
-                            let mut inside = p.x >= domain[0] && p.x <= domain[1] && p.y >= domain[2] && p.y <= domain[3];
-                            if inside {
-                                if let (Some(b), Some(bi)) = (&this.bbox, &binv) {
-                                    let q = bi.apply(fx, fy);
-                                    inside = q.x >= b.x0 && q.x <= b.x1 && q.y >= b.y0 && q.y <= b.y1;
+                        let room = if many.is_some() { (r1 - r0) * w } else { 0 };
+                        let mut at: Vec<u32> = Vec::with_capacity(room);
+                        let mut xs: Vec<f64> = Vec::with_capacity(2 * room);
+                        for (y, row) in (r0..r1).zip(out.chunks_exact_mut(4 * w)) {
+                            let first = ((y - r0) * w) as u32;
+                            let fy = (region.y0 + y as i32) as f64 + 0.5;
+                            for (x, o) in row.chunks_exact_mut(4).enumerate() {
+                                let fx = (region.x0 + x as i32) as f64 + 0.5;
+                                let p = inv.apply(fx, fy);
+                                let mut inside = p.x >= domain[0] && p.x <= domain[1] && p.y >= domain[2] && p.y <= domain[3];
+                                if inside {
+                                    if let (Some(b), Some(bi)) = (&this.bbox, &binv) {
+                                        let q = bi.apply(fx, fy);
+                                        inside = q.x >= b.x0 && q.x <= b.x1 && q.y >= b.y0 && q.y <= b.y1;
+                                    }
                                 }
-                            }
-                            if !inside {
-                                if let Some(bg) = background {
-                                    o.copy_from_slice(&[bg[0], bg[1], bg[2], 1.0]);
+                                if !inside {
+                                    if let Some(bg) = background {
+                                        o.copy_from_slice(&[bg[0], bg[1], bg[2], 1.0]);
+                                    }
+                                } else if many.is_some() {
+                                    at.push(first + x as u32);
+                                    xs.extend_from_slice(&[p.x, p.y]);
+                                } else {
+                                    let c = this.color(&[p.x, p.y]);
+                                    o.copy_from_slice(&[c[0], c[1], c[2], 1.0]);
                                 }
-                            } else if many.is_some() {
-                                at.push(k as u32);
-                                xs.extend_from_slice(&[p.x, p.y]);
-                            } else {
-                                let c = this.color(&[p.x, p.y]);
-                                o.copy_from_slice(&[c[0], c[1], c[2], 1.0]);
                             }
                         }
                         let Some(f) = many else { return };
@@ -244,44 +251,121 @@ impl Shading {
                 Some(Arc::new(LayerShader { rect: region, data }))
             }
             Kind::Mesh { params, data } => {
+                let to_device = [m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32];
+                let each: h1_mesh::Each = &|n, f| pool().run(n, f);
+                let mesh = recent.mesh(self, m, || h1_mesh::decode_on(each, params, data, to_device, &Limits::default()).ok())?;
+                let placed = Placed::new(each, &mesh, to_device);
+                // Without a background there is nothing to paint outside the mesh.
+                let region = match (background, placed.extent()) {
+                    (Some(_), _) => region,
+                    (None, Some([x0, y0, x1, y1])) => region.intersect(&IRect::covering(&Rect::new(x0, y0, x1, y1))),
+                    (None, None) => return None,
+                };
+                if region.is_empty() {
+                    return None;
+                }
                 let w = region.width() as usize;
                 let h = region.height() as usize;
                 if (w as i64) * (h as i64) > MAX_AREA {
                     return None;
                 }
-                let to_device = [m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32];
-                let mesh = h1_mesh::decode(params, data, to_device, &Limits::default()).ok()?;
                 let nc = mesh.ncomp;
-                let mut vals = vec![0.0f32; w * h * nc];
-                let mut mask = vec![0u8; w * h];
-                h1_mesh::rasterize(&mesh, to_device, region.x0, region.y0, w, h, &mut vals, &mut mask);
-                let lut = if self.func.is_some() { self.lut() } else { Vec::new() };
-                let mut out = vec![0.0f32; w * h * 4];
+                let lut = if self.func.is_some() { Some(recent.lut(self)) } else { None };
                 let binv = if self.bbox.is_some() { m.invert() } else { None };
-                for i in 0..w * h {
-                    let o = &mut out[i * 4..i * 4 + 4];
-                    let mut inside = mask[i] != 0;
-                    if inside {
-                        if let (Some(b), Some(bi)) = (&self.bbox, &binv) {
-                            let q = bi.apply((region.x0 + (i % w) as i32) as f64 + 0.5, (region.y0 + (i / w) as i32) as f64 + 0.5);
-                            inside = q.x >= b.x0 && q.x <= b.x1 && q.y >= b.y0 && q.y <= b.y1;
+                let mut out = vec![0.0f32; w * h * 4];
+                let shared = SharedMut::new(&mut out[..]);
+                pool().run(h.div_ceil(MESH_ROWS), |band| {
+                    let y0 = band * MESH_ROWS;
+                    let rows = MESH_ROWS.min(h - y0);
+                    let mut vals = vec![0.0f32; w * rows * nc];
+                    let mut mask = vec![0u8; w * rows];
+                    placed.rasterize(region.x0, region.y0 + y0 as i32, w, rows, &mut vals, &mut mask);
+                    // SAFETY: each task writes only its own rows.
+                    let all = unsafe { shared.get() };
+                    for (i, o) in all[y0 * w * 4..(y0 + rows) * w * 4].chunks_exact_mut(4).enumerate() {
+                        let mut inside = mask[i] != 0;
+                        if inside {
+                            if let (Some(b), Some(bi)) = (&self.bbox, &binv) {
+                                let (x, y) = (region.x0 + (i % w) as i32, region.y0 + (y0 + i / w) as i32);
+                                let q = bi.apply(x as f64 + 0.5, y as f64 + 0.5);
+                                inside = q.x >= b.x0 && q.x <= b.x1 && q.y >= b.y0 && q.y <= b.y1;
+                            }
+                        }
+                        if inside {
+                            let v = &vals[i * nc..(i + 1) * nc];
+                            let c = if let Some(lut) = &lut {
+                                lut_at(lut, (v[0] as f64 - self.t[0]) / (self.t[1] - self.t[0]))
+                            } else {
+                                self.cs.to_rgb(v)
+                            };
+                            o.copy_from_slice(&[c[0], c[1], c[2], 1.0]);
+                        } else if let Some(bg) = background {
+                            o.copy_from_slice(&[bg[0], bg[1], bg[2], 1.0]);
                         }
                     }
-                    if inside {
-                        let v = &vals[i * nc..(i + 1) * nc];
-                        let c = if self.func.is_some() {
-                            lut_at(&lut, (v[0] as f64 - self.t[0]) / (self.t[1] - self.t[0]))
-                        } else {
-                            self.cs.to_rgb(v)
-                        };
-                        o.copy_from_slice(&[c[0], c[1], c[2], 1.0]);
-                    } else if let Some(bg) = background {
-                        o.copy_from_slice(&[bg[0], bg[1], bg[2], 1.0]);
-                    }
-                }
+                });
                 Some(Arc::new(LayerShader { rect: region, data: out }))
             }
         }
+    }
+}
+
+/// Shadings painted a short while ago: the same one is often painted again, whole or in pieces.
+#[derive(Default)]
+pub struct Recent {
+    luts: VecDeque<(Arc<Shading>, Arc<[[f32; 3]]>)>,
+    meshes: VecDeque<(Arc<Shading>, Matrix, Arc<Mesh>)>,
+    shaders: VecDeque<(Arc<Shading>, Matrix, IRect, bool, Arc<dyn Shader>)>,
+}
+
+/// How many of a kind are kept, if they are not larger than `RECENT_BYTES` in all.
+const RECENT: usize = 8;
+const RECENT_BYTES: usize = 64 << 20;
+
+/// Drops the oldest ones until the rest are few and small. A single one always stays.
+pub fn keep_few<T>(list: &mut VecDeque<T>, bytes: impl Fn(&T) -> usize) {
+    let mut sum: usize = list.iter().map(&bytes).sum();
+    while list.len() > 1 && (list.len() > RECENT || sum > RECENT_BYTES) {
+        sum -= list.pop_front().map_or(0, |t| bytes(&t));
+    }
+}
+
+impl Recent {
+    /// See [`Shading::shader`].
+    pub fn shader(&mut self, s: &Arc<Shading>, m: &Matrix, region: IRect, pattern: bool) -> Option<Arc<dyn Shader>> {
+        let pattern = pattern && s.background.is_some();
+        let same = |(of, at, r, p, _): &&(Arc<Shading>, Matrix, IRect, bool, _)| Arc::ptr_eq(of, s) && at == m && *r == region && *p == pattern;
+        if let Some((.., shader)) = self.shaders.iter().find(same) {
+            return Some(shader.clone());
+        }
+        let shader = s.shader(m, region, pattern, self)?;
+        self.shaders.push_back((s.clone(), *m, region, pattern, shader.clone()));
+        keep_few(&mut self.shaders, |(.., shader)| {
+            let mut sum = 0;
+            shader.holds(&mut |_, bytes| sum += bytes);
+            sum
+        });
+        Some(shader)
+    }
+
+    fn lut(&mut self, s: &Arc<Shading>) -> Arc<[[f32; 3]]> {
+        if let Some((_, lut)) = self.luts.iter().find(|(of, _)| Arc::ptr_eq(of, s)) {
+            return lut.clone();
+        }
+        let lut = s.lut();
+        self.luts.push_back((s.clone(), lut.clone()));
+        keep_few(&mut self.luts, |(_, l)| std::mem::size_of_val(&**l));
+        lut
+    }
+
+    fn mesh(&mut self, s: &Arc<Shading>, m: &Matrix, decode: impl FnOnce() -> Option<Mesh>) -> Option<Arc<Mesh>> {
+        if let Some((.., mesh)) = self.meshes.iter().find(|(of, at, _)| Arc::ptr_eq(of, s) && at == m) {
+            return Some(mesh.clone());
+        }
+        let mesh = Arc::new(decode()?);
+        self.meshes.push_back((s.clone(), *m, mesh.clone()));
+        keep_few(&mut self.meshes, |(.., m)| std::mem::size_of_val(&m.verts[..]) + std::mem::size_of_val(&m.tris[..]));
+        Some(mesh)
     }
 }
 
@@ -299,7 +383,7 @@ struct Gradient {
     sh: Arc<Shading>,
     /// Device space to shading space.
     inv: Matrix,
-    lut: Vec<[f32; 3]>,
+    lut: Arc<[[f32; 3]]>,
     radial: Option<[f64; 6]>,
     axial: [f64; 4],
     extend: [bool; 2],
@@ -366,6 +450,10 @@ impl Gradient {
 }
 
 impl Shader for Gradient {
+    fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
+        note(Arc::as_ptr(&self.lut) as *const () as usize, std::mem::size_of_val(&*self.lut));
+    }
+
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
         let m = &self.inv;
         let fy = y as f64 + 0.5;

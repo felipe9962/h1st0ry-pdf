@@ -15,6 +15,7 @@
 
 use crate::inflate::{self, Inflater, MARK, Step, WINDOW};
 use std::collections::{BTreeMap, VecDeque};
+use std::mem::MaybeUninit;
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 /// How the work is cut.
@@ -29,7 +30,7 @@ pub struct Cuts {
 
 impl Cuts {
     pub fn new(threads: usize) -> Cuts {
-        Cuts { threads, chunk: 1 << 20, piece: 8 << 20 }
+        Cuts { threads, chunk: 512 << 10, piece: 4 << 20 }
     }
 }
 
@@ -47,6 +48,8 @@ const MOST_RATIO: usize = 64;
 const TRUSTED: usize = 128 << 10;
 /// Room past the end of a piece: more than the longest match.
 const SLACK: usize = 640;
+/// How long a thread with nothing to do waits before it looks for side work again.
+const IDLE: std::time::Duration = std::time::Duration::from_micros(500);
 
 /// What was decoded from a block found in a chunk.
 struct Guess {
@@ -67,7 +70,8 @@ enum Slot {
 enum Raw {
     /// With the bytes that came before it.
     Marked(Guess, Vec<u8>),
-    Plain(Vec<u8>),
+    /// After as many bytes of the window as it says.
+    Plain(Vec<u8>, usize),
 }
 
 struct Chain<'a> {
@@ -115,6 +119,10 @@ pub trait Side: Sync {
     fn waiting(&self) -> bool;
     /// Does one piece of it, if there is one.
     fn work(&self) -> bool;
+    /// Room for the bytes of a piece: one that was used before is already in the caches and paid for.
+    fn room(&self) -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 struct Pipeline<'a, T, M> {
@@ -140,16 +148,23 @@ where
     M: Fn(usize, Vec<u8>) -> T + Sync,
     S: FnMut(T) -> bool,
 {
-    inflate_map_beside(body, max, cuts, map, sink, None)
+    let mut sink = sink;
+    let map = |seq, mut bytes: Vec<u8>, from| {
+        bytes.drain(..from);
+        map(seq, bytes)
+    };
+    inflate_map_beside(body, max, cuts, map, |t| t.is_none_or(&mut sink), None)
 }
 
-/// [`inflate_map`] whose threads also do the work of `side`. What is left of it when the stream ends
-/// is for the caller.
+/// [`inflate_map`] whose threads also do the work of `side`, all of it before it returns. `map` is told
+/// where in the bytes it gets the piece starts: what comes before is of the last one. `sink` is
+/// first called with `None`, as soon as the others are at work: what the caller has to do before the
+/// first piece gets there is best done then.
 pub fn inflate_map_beside<T, M, S>(body: &[u8], max: usize, cuts: Cuts, map: M, mut sink: S, side: Option<&dyn Side>) -> bool
 where
     T: Send,
-    M: Fn(usize, Vec<u8>) -> T + Sync,
-    S: FnMut(T) -> bool,
+    M: Fn(usize, Vec<u8>, usize) -> T + Sync,
+    S: FnMut(Option<T>) -> bool,
 {
     let cuts = Cuts { threads: cuts.threads.max(1), chunk: cuts.chunk.max(1024), piece: cuts.piece.max(WINDOW) };
     let chunk = cuts.chunk as u64 * 8;
@@ -192,7 +207,14 @@ where
             // Fewer threads than wanted will do.
             let _ = std::thread::Builder::new().spawn_scoped(scope, || p.work(None));
         }
-        p.work(Some(&mut sink));
+        {
+            let _alarm = Alarm(&p);
+            if !sink(None) {
+                p.lock().stop = true;
+                p.news.notify_all();
+            }
+        }
+        p.work(Some(&mut |t| sink(Some(t))));
     });
     let st = p.lock();
     st.ok && !st.stop
@@ -254,7 +276,7 @@ where
                         st = lock();
                     } else {
                         // Side work comes without news.
-                        st = news.wait_timeout(st, std::time::Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
+                        st = news.wait_timeout(st, IDLE).unwrap_or_else(|e| e.into_inner()).0;
                     }
                 }
             });
@@ -309,6 +331,25 @@ fn meanings(window: &[u8]) -> Box<[u8; 65536]> {
     t
 }
 
+/// Adds to `out` what `syms` stand for.
+fn plain_bytes(syms: &[u16], t: &[u8; 65536], out: &mut Vec<u8>) {
+    out.reserve(syms.len());
+    let (runs, rest) = syms.as_chunks::<8>();
+    let (room, _) = out.spare_capacity_mut().as_chunks_mut::<8>();
+    for (r, b) in runs.iter().zip(room) {
+        // Two reads and one write for all eight, besides the table.
+        let half = |r: &[u16]| {
+            let w = r.iter().rev().fold(0u64, |w, &m| w << 16 | m as u64);
+            let at = |i: u32| (t[(w >> (16 * i)) as u16 as usize] as u32) << (8 * i);
+            at(0) | at(1) | at(2) | at(3)
+        };
+        *b = (half(&r[..4]) as u64 | (half(&r[4..]) as u64) << 32).to_le_bytes().map(MaybeUninit::new);
+    }
+    // SAFETY: there is room for all of `syms`, so every run was written.
+    unsafe { out.set_len(out.len() + runs.len() * 8) };
+    out.extend(rest.iter().map(|&m| t[m as usize]));
+}
+
 /// The window after `syms`, which come after `window`.
 fn window_after(window: &[u8], syms: &[u16]) -> Vec<u8> {
     let t = meanings(window);
@@ -329,8 +370,12 @@ impl<'a, T, M> Pipeline<'a, T, M> {
 impl<'a, T, M> Pipeline<'a, T, M>
 where
     T: Send,
-    M: Fn(usize, Vec<u8>) -> T + Sync,
+    M: Fn(usize, Vec<u8>, usize) -> T + Sync,
 {
+    fn room(&self) -> Vec<u8> {
+        self.side.map(|s| s.room()).unwrap_or_default()
+    }
+
     /// Bit where a chunk ends.
     fn end_of(&self, chunk: usize) -> u64 {
         if chunk + 1 >= self.chunks { u64::MAX } else { (chunk as u64 + 1) * self.chunk }
@@ -343,6 +388,8 @@ where
             if st.stop || st.last_seq.is_some_and(|l| st.next_out > l) {
                 drop(st);
                 self.news.notify_all();
+                // What is left beside it.
+                while self.side.is_some_and(|s| s.work()) {}
                 return;
             }
             // Asked with the lock held: whoever hands out side work takes the lock before telling.
@@ -360,7 +407,12 @@ where
                     st = self.lock();
                 } else {
                     let _p = crate::prof!("pflate.idle");
-                    st = self.news.wait(st).unwrap_or_else(|e| e.into_inner());
+                    st = if self.side.is_some() {
+                        // Side work comes without news.
+                        self.news.wait_timeout(st, IDLE).unwrap_or_else(|e| e.into_inner()).0
+                    } else {
+                        self.news.wait(st).unwrap_or_else(|e| e.into_inner())
+                    };
                 }
                 continue;
             };
@@ -375,16 +427,18 @@ where
                 }
                 Task::Map(seq, raw) => {
                     drop(st);
-                    let (bytes, spare) = match raw {
-                        Raw::Plain(b) => (b, None),
+                    let (bytes, from, spare) = match raw {
+                        Raw::Plain(b, from) => (b, from, None),
                         Raw::Marked(g, window) => {
                             let _p = crate::prof!("pflate.bytes");
                             let t = meanings(&window);
-                            let b: Vec<u8> = g.syms[WINDOW..WINDOW + g.len].iter().map(|&m| t[m as usize]).collect();
-                            (b, Some(g.syms))
+                            let mut b = self.room();
+                            b.clear();
+                            plain_bytes(&g.syms[WINDOW..WINDOW + g.len], &t, &mut b);
+                            (b, 0, Some(g.syms))
                         }
                     };
-                    let out = (self.map)(seq, bytes);
+                    let out = (self.map)(seq, bytes, from);
                     st = self.lock();
                     st.outs.insert(seq, out);
                     st.spare.extend(spare);
@@ -486,7 +540,7 @@ where
         let most = WINDOW + self.cuts.chunk.saturating_mul(MOST_RATIO);
         let want = (WINDOW + self.cuts.chunk.saturating_mul(6)).min(most);
         if syms.len() < want {
-            syms.resize(want, 0);
+            syms = vec![0; want];
         }
         let mut at = from;
         for _ in 0..TRIES {
@@ -526,7 +580,9 @@ where
         let mut wasted = None;
         ch.seq += 1;
         if let Some(mut g) = guess {
-            if ch.open.is_none() && g.start == ch.pos {
+            // A guess takes it that there is a whole window before it. When there is not, a match may
+            // reach further back than the data go, and only the chain sees that it is an error.
+            if ch.open.is_none() && g.start == ch.pos && ch.window.len() == WINDOW {
                 // It decoded what comes next.
                 ch.misses = 0;
                 let mut last = g.step != Step::Boundary;
@@ -549,7 +605,13 @@ where
         let pre = ch.window.len();
         // The decoder stops short of the end when a whole match does not fit: with some slack, it always
         // gets somewhere.
-        let mut buf = vec![0u8; pre + self.cuts.piece.min(room) + SLACK];
+        let need = pre + self.cuts.piece.min(room) + SLACK;
+        let mut buf = self.room();
+        if buf.capacity() < need {
+            buf = vec![0; need];
+        } else {
+            buf.resize(need, 0);
+        }
         buf[..pre].copy_from_slice(&ch.window);
         let mut op = pre;
         let mut step = inf.run_until(&mut buf, &mut op, stop);
@@ -558,8 +620,7 @@ where
         }
         buf.truncate(op);
         ch.window = buf[op.saturating_sub(WINDOW)..].to_vec();
-        buf.drain(..pre);
-        ch.total += buf.len();
+        ch.total += op - pre;
         let (last, ok) = match step {
             Step::Done => (true, true),
             Step::Error => (true, false),
@@ -574,7 +635,7 @@ where
                 (false, true)
             }
         };
-        (Raw::Plain(buf), last, ok, wasted)
+        (Raw::Plain(buf, pre), last, ok, wasted)
     }
 }
 
@@ -623,6 +684,21 @@ mod tests {
         assert!(ok && out == plain);
         // Had the chain decoded it all, there would be a piece per chunk at most; guesses make as many.
         assert!(pieces > z.len() / 4096 / 2, "{pieces}");
+    }
+
+    #[test]
+    fn matches_from_before_the_data() {
+        // A stream that lost its beginning: its matches reach further back than the data go, which is an
+        // error wherever decoding began.
+        let (z, _, starts) = (0..).map(|i| sample(50 + i, 30, 3000, 200)).find(|(_, _, s)| s[20] % 8 == 0).unwrap();
+        let mut cut = [0u8, 0, 0, 255, 255].repeat(205);
+        cut.extend_from_slice(&z[starts[20] as usize / 8..]);
+        let (plain, whole) = inflate::inflate(&cut, false, 0, 1 << 30);
+        // Who gets there first changes from one time to the next.
+        for threads in [1, 4].repeat(20) {
+            let (out, ok, _) = decode(&cut, 1 << 30, Cuts { threads, chunk: 1024, piece: 1 << 20 });
+            assert!(ok == whole && out == plain, "{threads}: {} bytes and not {}", out.len(), plain.len());
+        }
     }
 
     #[test]

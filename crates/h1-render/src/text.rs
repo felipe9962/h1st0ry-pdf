@@ -40,6 +40,31 @@ impl Default for TextState {
     }
 }
 
+/// What is known of tiny text (see [`Interp::show_tiny`]) while the font, the matrices, but for where they
+/// put it, and the parameters stay the same.
+pub(super) struct Tiny {
+    font: Arc<Font>,
+    /// The matrix of the text and that of the page, without their last two numbers; the size, the
+    /// horizontal scaling, the rise, and the spaces between characters and words.
+    key: [f64; 13],
+    /// Whether text is tiny under it.
+    small: bool,
+    /// What each character lays, for a font with one byte for each: those with this stamp.
+    stamp: u32,
+    codes: Vec<TinyCode>,
+}
+
+/// What a character of tiny text lays.
+#[derive(Clone, Copy, Default)]
+struct TinyCode {
+    /// Its area, and the box it takes around the origin, in pixels.
+    ink: f64,
+    at: [f64; 4],
+    /// How far it moves the origin.
+    advance: f64,
+    stamp: u32,
+}
+
 /// What a text object carries between BT and ET; it is not part of the graphics state.
 pub(super) struct TextObject {
     tm: Matrix,
@@ -261,10 +286,14 @@ impl<'a> Interp<'a> {
             self.t.gs.clip = Clip::rect(IRect::EMPTY);
             return;
         }
-        self.raster.begin(lim);
-        path.fill_into(&Matrix::IDENTITY, &mut self.raster);
-        let cov = self.raster.finish(FillRule::NonZero);
-        self.t.gs.clip = self.t.gs.clip.intersect(cov);
+        if let Some(clip) = self.t.gs.clip.intersect_path(&path, &Matrix::IDENTITY, FillRule::NonZero, lim) {
+            self.t.gs.clip = clip;
+        } else {
+            self.raster.begin(lim);
+            path.fill_into(&Matrix::IDENTITY, &mut self.raster);
+            let cov = self.raster.finish(FillRule::NonZero);
+            self.t.gs.clip = self.t.gs.clip.intersect(cov);
+        }
     }
 
     /// Shows the strings of `items`; numbers between them move the text position (TJ).
@@ -338,7 +367,7 @@ impl<'a> Interp<'a> {
 
     /// Text whose em is smaller than a pixel is laid as the ink of its glyphs: shows `bits` that
     /// way, if that is their case, and says whether it did. It is what millions of labels too small
-    /// to read go through, so nothing of the state is copied.
+    /// to read go through, so nothing is worked out again for each.
     fn show_tiny<'s>(&mut self, bits: impl Iterator<Item = Bit<'s>>) -> bool {
         if self.sink.is_some() || self.text.stale {
             return false;
@@ -348,113 +377,148 @@ impl<'a> Interp<'a> {
         if ts.mode != 0 || ts.size == 0.0 {
             return false;
         }
-        if ts.font.as_ref().is_some_and(|f| f.vertical() || f.type3().is_some()) {
-            return false;
+        let (tm, ctm) = (self.text.tm, self.t.gs.ctm);
+        let key = [tm.a, tm.b, tm.c, tm.d, ctm.a, ctm.b, ctm.c, ctm.d, ts.size, ts.h_scale, ts.rise, ts.char_space, ts.word_space];
+        let known = self.tiny.as_ref().is_some_and(|t| t.key == key && ts.font.as_ref().is_some_and(|f| Arc::ptr_eq(f, &t.font)));
+        if !known {
+            self.measure_tiny(key);
         }
-        let (fs, th, rise, char_space, word_space) = (ts.size, ts.h_scale, ts.rise, ts.char_space, ts.word_space);
-        let ctm = self.t.gs.ctm;
-        // What stays of the matrix of the text while only its origin moves.
-        let tm = self.text.tm;
-        let (ta, tb, tc, td) = (tm.a * ctm.a + tm.b * ctm.c, tm.a * ctm.b + tm.b * ctm.d, tm.c * ctm.a + tm.d * ctm.c, tm.c * ctm.b + tm.d * ctm.d);
-        let (fx, fy) = (fs * th, fs);
-        let em = (fx * ta).hypot(fx * tb).max((fy * tc).hypot(fy * td));
-        if !(em < lod::TINY_EM) || !self.lod_ok(false) {
+        if !self.tiny.as_ref().is_some_and(|t| t.small) || !self.lod_ok(false) {
             return false;
         }
         let lim = self.reach();
         if lim.is_empty() {
             return false;
         }
-        // The font leaves the state while it is used, and goes back at the end.
-        let own = self.t.gs.text.font.take();
-        let fallback;
-        let font: &Arc<Font> = match &own {
-            Some(f) => f,
-            None => {
-                fallback = self.fallback_font();
-                &fallback
-            }
-        };
+        let Some(mut tiny) = self.tiny.take() else { return false };
+        // Where the line begins and goes, in device space, and how far along it the origin is.
+        let (x, y) = (tm.e * ctm.a + tm.f * ctm.c + ctm.e, tm.e * ctm.b + tm.f * ctm.d + ctm.f);
+        let (ta, tb) = (tm.a * ctm.a + tm.b * ctm.c, tm.a * ctm.b + tm.b * ctm.d);
+        let mut along = 0.0f64;
         let mut ink = Ink { lim, at: [0.0; 4], ink: 0.0 };
-        let mut glyphs = std::mem::take(&mut self.glyphs);
         for bit in bits {
             let s = match bit {
                 Bit::Str(s) => s,
                 Bit::Shift(n) => {
-                    let m = Matrix::translate(-n / 1000.0 * fs * th, 0.0).then(&self.text.tm);
-                    if m.is_finite() {
-                        self.text.tm = m;
-                    }
+                    along -= n / 1000.0 * key[8] * key[9];
                     continue;
                 }
             };
-            match font.simple() {
-                Some(table) => {
-                    for b in s {
-                        if let Some(g) = table.get(usize::from(*b)) {
-                            self.tiny_glyph(font, g, &mut ink, (ta, tb, tc, td), &ctm, (fs, th, rise, char_space, word_space));
-                        }
-                    }
+            if tiny.font.simple().is_some() {
+                for &b in s {
+                    let c = &tiny.codes[usize::from(b)];
+                    let c = if c.stamp == tiny.stamp { *c } else { self.learn_tiny(&mut tiny, b) };
+                    self.tiny_glyph(&c, &mut ink, x + along * ta, y + along * tb);
+                    along += c.advance;
                 }
-                None => {
-                    glyphs.clear();
-                    font.decode(s, &mut glyphs);
-                    for g in &glyphs {
-                        self.tiny_glyph(font, g, &mut ink, (ta, tb, tc, td), &ctm, (fs, th, rise, char_space, word_space));
-                    }
+            } else {
+                let mut glyphs = std::mem::take(&mut self.glyphs);
+                glyphs.clear();
+                tiny.font.decode(s, &mut glyphs);
+                for g in &glyphs {
+                    let c = self.tiny_code(&tiny, g);
+                    self.tiny_glyph(&c, &mut ink, x + along * ta, y + along * tb);
+                    along += c.advance;
                 }
+                self.glyphs = glyphs;
             }
         }
-        self.glyphs = glyphs;
         self.lay_ink(&mut ink);
-        self.t.gs.text.font = own;
+        self.tiny = Some(tiny);
+        // Only the origin moves.
+        let (e, f) = (along * tm.a + tm.e, along * tm.b + tm.f);
+        if e.is_finite() && f.is_finite() {
+            (self.text.tm.e, self.text.tm.f) = (e, f);
+        }
         true
     }
 
-    /// One glyph of tiny text: its ink joins what waits, and the origin moves.
-    #[inline(always)]
-    fn tiny_glyph(&mut self, font: &Arc<Font>, g: &Glyph, cx: &mut Ink, (ta, tb, tc, td): (f64, f64, f64, f64), ctm: &Matrix, (fs, th, rise, char_space, word_space): (f64, f64, f64, f64, f64)) {
-        if g.glyph != NO_GLYPH {
-            let gi = self.glyph_ink(font, g.glyph);
-            if gi.ink > 0.0 {
-                // The glyph's own matrix, without the products.
-                let tm = &self.text.tm;
-                let (te, tf) = (tm.e * ctm.a + tm.f * ctm.c + ctm.e, tm.e * ctm.b + tm.f * ctm.d + ctm.f);
-                let sx = fs * th * g.x_scale as f64;
-                let (a, b, c, d) = (sx * ta, sx * tb, fs * tc, fs * td);
-                let (e, f) = (rise * tc + te, rise * td + tf);
-                let (x, y) = (gi.cx as f64, gi.cy as f64);
-                let (px, py) = (x * a + y * c + e, x * b + y * d + f);
-                let (hw, hh) = (gi.hw as f64, gi.hh as f64);
-                let (hx, hy) = (a.abs() * hw + c.abs() * hh, b.abs() * hw + d.abs() * hh);
-                let ink = gi.ink as f64 * (a * d - b * c).abs();
-                let bx = [px - hx, py - hy, px + hx, py + hy];
-                if ink.is_finite() && bx.iter().all(|v| v.is_finite()) {
-                    if cx.ink > 0.0 {
-                        let u = [cx.at[0].min(bx[0]), cx.at[1].min(bx[1]), cx.at[2].max(bx[2]), cx.at[3].max(bx[3])];
-                        if u[2] - u[0] <= 1.0 && u[3] - u[1] <= 1.0 {
-                            cx.at = u;
-                            cx.ink += ink;
-                        } else {
-                            self.lay_ink(cx);
-                            cx.at = bx;
-                            cx.ink = ink;
-                        }
-                    } else {
-                        cx.at = bx;
-                        cx.ink = ink;
-                    }
+    /// Finds out whether the text is tiny under matrices and parameters that are not those of the last
+    /// tiny text, or in another font.
+    #[cold]
+    fn measure_tiny(&mut self, key: [f64; 13]) {
+        let font = match &self.t.gs.text.font {
+            Some(f) => f.clone(),
+            None => self.fallback_font(),
+        };
+        let [a, b, c, d, ma, mb, mc, md, fs, th, ..] = key;
+        let em = (fs * th * (a * ma + b * mc)).hypot(fs * th * (a * mb + b * md)).max((fs * (c * ma + d * mc)).hypot(fs * (c * mb + d * md)));
+        let small = em < lod::TINY_EM && !font.vertical() && font.type3().is_none();
+        match &mut self.tiny {
+            Some(t) => {
+                t.stamp = t.stamp.wrapping_add(1);
+                if t.stamp == 0 {
+                    t.codes.fill(TinyCode::default());
+                    t.stamp = 1;
                 }
+                (t.font, t.key, t.small) = (font, key, small);
             }
+            None if small => self.tiny = Some(Box::new(Tiny { font, key, small, stamp: 1, codes: vec![TinyCode::default(); 256] })),
+            // Not worth the room yet.
+            None => {}
         }
-        // Only the origin moves.
-        let tm = &mut self.text.tm;
-        let tx = (g.advance as f64 * fs + char_space + if g.is_space { word_space } else { 0.0 }) * th;
-        let (e, f) = (tx * tm.a + tm.e, tx * tm.b + tm.f);
-        if e.is_finite() && f.is_finite() {
-            tm.e = e;
-            tm.f = f;
+    }
+
+    /// What a character of a font with one byte for each lays, kept for the next time.
+    #[cold]
+    fn learn_tiny(&mut self, tiny: &mut Tiny, b: u8) -> TinyCode {
+        let mut c = match tiny.font.simple().and_then(|t| t.get(usize::from(b)).copied()) {
+            Some(g) => self.tiny_code(tiny, &g),
+            None => TinyCode::default(),
+        };
+        c.stamp = tiny.stamp;
+        tiny.codes[usize::from(b)] = c;
+        c
+    }
+
+    /// What a glyph of tiny text lays, and how far it moves the origin.
+    fn tiny_code(&mut self, tiny: &Tiny, g: &Glyph) -> TinyCode {
+        let [a, b, c, d, ma, mb, mc, md, fs, th, rise, char_space, word_space] = tiny.key;
+        let mut out = TinyCode::default();
+        let advance = (g.advance as f64 * fs + char_space + if g.is_space { word_space } else { 0.0 }) * th;
+        if advance.is_finite() {
+            out.advance = advance;
         }
+        if g.glyph == NO_GLYPH {
+            return out;
+        }
+        let gi = self.glyph_ink(&tiny.font, g.glyph);
+        // The matrix of the glyph, but for where it is.
+        let sx = fs * th * g.x_scale as f64;
+        let (tc, td) = (c * ma + d * mc, c * mb + d * md);
+        let (a, b, c, d) = (sx * (a * ma + b * mc), sx * (a * mb + b * md), fs * tc, fs * td);
+        let (x, y) = (gi.cx as f64, gi.cy as f64);
+        let (px, py) = (x * a + y * c + rise * tc, x * b + y * d + rise * td);
+        let (hw, hh) = (gi.hw as f64, gi.hh as f64);
+        let (hx, hy) = (a.abs() * hw + c.abs() * hh, b.abs() * hw + d.abs() * hh);
+        let ink = gi.ink as f64 * (a * d - b * c).abs();
+        let at = [px - hx, py - hy, px + hx, py + hy];
+        if ink.is_finite() && at.iter().all(|v| v.is_finite()) {
+            (out.ink, out.at) = (ink, at);
+        }
+        out
+    }
+
+    /// One glyph of tiny text with its origin at (x, y): its ink joins what waits.
+    #[inline(always)]
+    fn tiny_glyph(&mut self, c: &TinyCode, cx: &mut Ink, x: f64, y: f64) {
+        // Written so that each is a single instruction.
+        let (min, max) = (|a: f64, b: f64| if a < b { a } else { b }, |a: f64, b: f64| if a > b { a } else { b });
+        if !(c.ink > 0.0) {
+            return;
+        }
+        let at = [c.at[0] + x, c.at[1] + y, c.at[2] + x, c.at[3] + y];
+        if cx.ink > 0.0 {
+            let u = [min(cx.at[0], at[0]), min(cx.at[1], at[1]), max(cx.at[2], at[2]), max(cx.at[3], at[3])];
+            if u[2] - u[0] <= 1.0 && u[3] - u[1] <= 1.0 {
+                cx.at = u;
+                cx.ink += c.ink;
+                return;
+            }
+            self.lay_ink(cx);
+        }
+        cx.at = at;
+        cx.ink = c.ink;
     }
 
     fn show_end(&mut self, cx: Show) {

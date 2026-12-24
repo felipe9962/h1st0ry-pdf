@@ -154,13 +154,8 @@ impl Composite {
                         s.glyph(c, table.get(usize::from(c)).copied()?)
                     }
                     Some(u) => s.by_unicode(self.ordering, u),
-                    // CIDs of an unknown font. With Identity they were glyph indices of the original, and the
-                    // Liberation faces share their glyph order with the Microsoft fonts for the Latin part.
-                    None if self.ordering.is_none() && s.kind == Kind::Text => {
-                        let slot = faces::wide(s.slot())?;
-                        // The stand-in's own "undefined" box would tell the reader nothing.
-                        faces::face(slot).filter(|f| cid > 0 && cid < f.num_glyphs()).map(|_| faces::handle(slot, cid))
-                    }
+                    // CIDs of an unknown font. With Identity they were glyph indices of the original.
+                    None if self.ordering.is_none() && s.kind == Kind::Text => s.by_index(cid),
                     None => None,
                 }
             }

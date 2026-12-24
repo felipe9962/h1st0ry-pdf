@@ -57,6 +57,10 @@ fn cut(lo: f64, hi: f64, size: f64, min: f64) -> (f64, f64) {
 }
 
 impl Shader for TexView {
+    fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
+        note(self as *const TexView as usize, self.tex.bytes());
+    }
+
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
         let m = &self.inv;
         let (w, h) = (self.tex.w as f64, self.tex.h as f64);
@@ -92,6 +96,11 @@ struct Through {
 }
 
 impl Shader for Through {
+    fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
+        self.shape.holds(note);
+        self.ink.holds(note);
+    }
+
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
         self.ink.row(y, x0, out);
         let mut shape = vec![0.0f32; out.len()];

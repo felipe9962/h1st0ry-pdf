@@ -97,7 +97,8 @@ impl<'a> ContentLexer<'a> {
         if frac_digits > 0 {
             v /= POW10[frac_digits];
         }
-        if overflow > 0 {
+        // Zero times a power of ten that is infinite would be no number.
+        if overflow > 0 && int > 0 {
             v *= 10f64.powi(overflow);
         }
         Object::Real(if neg { -v } else { v })

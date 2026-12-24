@@ -1,8 +1,8 @@
 //! The content stream interpreter: graphics state, paths, painting,
 //! forms, transparency groups, soft masks and patterns.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use h1_core::cov::Span;
@@ -17,7 +17,7 @@ use crate::canvas::{Blend, Canvas, Clip, Mask, Paint, Shader, SoftMask, Source};
 use crate::color::ColorSpace;
 use crate::content::ContentLexer;
 use crate::function::{Function, MAX_ARITY};
-use crate::shade::Shading;
+use crate::shade::{Recent, Shading, keep_few};
 use crate::tex::{LayerShader, Tex, TexShader};
 use h1_font::{Font, Glyph};
 
@@ -248,7 +248,12 @@ pub struct Layers {
     base_off: bool,
     on: HashSet<ObjRef>,
     off: HashSet<ObjRef>,
+    /// What came of the membership dictionaries looked at so far.
+    known: Mutex<HashMap<ObjRef, bool>>,
 }
+
+/// Terms looked at of a visibility expression, which may contain itself any number of times.
+const MAX_TERMS: usize = 1 << 14;
 
 impl Layers {
     pub fn load(doc: &Document) -> Layers {
@@ -280,13 +285,17 @@ impl Layers {
 
     /// Whether content tagged with this group or membership dictionary shows.
     pub fn visible(&self, doc: &Document, o: &Object) -> bool {
-        self.visible_depth(doc, o, 0)
+        let Object::Ref(r) = o else { return self.look(doc, o) };
+        let known = || self.known.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&v) = known().get(r) {
+            return v;
+        }
+        let v = self.look(doc, o);
+        known().insert(*r, v);
+        v
     }
 
-    fn visible_depth(&self, doc: &Document, o: &Object, depth: usize) -> bool {
-        if depth > 8 {
-            return true;
-        }
+    fn look(&self, doc: &Document, o: &Object) -> bool {
         let d = doc.resolve(o);
         let Some(d) = d.as_dict() else { return true };
         if doc.resolve_key(d, b"Type").as_name() != Some(b"OCMD") {
@@ -297,7 +306,7 @@ impl Layers {
         }
         let ve = doc.resolve_key(d, b"VE");
         if ve.as_array().is_some() {
-            return self.expression(doc, &ve, 0);
+            return self.expression(doc, &ve, 0, &mut MAX_TERMS.clone());
         }
         let groups = match d.get(b"OCGs") {
             None => return true,
@@ -329,10 +338,11 @@ impl Layers {
         }
     }
 
-    fn expression(&self, doc: &Document, e: &Object, depth: usize) -> bool {
-        if depth > 16 {
+    fn expression(&self, doc: &Document, e: &Object, depth: usize, left: &mut usize) -> bool {
+        if depth > 16 || *left == 0 {
             return true;
         }
+        *left -= 1;
         if let Object::Ref(r) = e {
             if doc.get(*r).as_dict().is_some() {
                 return self.group_on(*r);
@@ -343,9 +353,9 @@ impl Layers {
         let op = a.first().map(|o| doc.resolve(o));
         let mut args = a.iter().skip(1).take(1 << 12);
         match op.as_ref().and_then(|o| o.as_name()) {
-            Some(b"Not") => !args.next().map(|x| self.expression(doc, x, depth + 1)).unwrap_or(false),
-            Some(b"And") => args.all(|x| self.expression(doc, x, depth + 1)),
-            Some(b"Or") => args.any(|x| self.expression(doc, x, depth + 1)),
+            Some(b"Not") => !args.next().map(|x| self.expression(doc, x, depth + 1, left)).unwrap_or(false),
+            Some(b"And") => args.all(|x| self.expression(doc, x, depth + 1, left)),
+            Some(b"Or") => args.any(|x| self.expression(doc, x, depth + 1, left)),
             _ => true,
         }
     }
@@ -372,11 +382,12 @@ pub struct Interp<'a> {
     pub layers: &'a Layers,
     t: Target,
     raster: Raster,
-    /// Working space for shapes rasterised here.
-    sweep: h1_core::raster::Scratch,
     res: Option<Arc<Dict>>,
     res_cache: HashMap<(usize, Cat, Name), Res>,
     res_keep: HashMap<usize, Arc<Dict>>,
+    shades: Recent,
+    /// Soft masks rendered a short while ago: many objects in a row may set the same one again.
+    masks: VecDeque<Arc<MaskState>>,
     /// Matrix of the content stream being run: where pattern space hangs.
     base: Matrix,
     depth: usize,
@@ -389,6 +400,7 @@ pub struct Interp<'a> {
     glyphs: Vec<Glyph>,
     /// The ink of glyphs drawn smaller than a pixel.
     inks: lod::Inks,
+    tiny: Option<Box<text::Tiny>>,
     /// Nesting of Type 3 glyph procedures being run.
     glyph_depth: u32,
     /// Pixels of the current target per device pixel (above 1 inside a texture).
@@ -403,6 +415,13 @@ pub struct Interp<'a> {
     pub lost: bool,
     /// Where text goes when it is being read instead of drawn.
     pub sink: Option<Box<TextSink>>,
+    /// What the path begins with, while only the code that builds it is known (see `exec`): what has
+    /// been built since goes on from there. Whatever needs all of the path asks for it with `weave`.
+    lazy: Vec<exec::Seg>,
+    /// Long thin strokes for other threads to lay, each with what was painted before it.
+    strokes: Vec<(crate::tape::Tape, exec::Stroke)>,
+    /// Whether there are others to lay them.
+    fleeted: bool,
 }
 
 fn num(o: &Object) -> f64 {
@@ -456,10 +475,11 @@ impl<'a> Interp<'a> {
                 no_color: false,
             },
             raster: Raster::new(),
-            sweep: Default::default(),
             res: None,
             res_cache: HashMap::new(),
             res_keep: HashMap::new(),
+            shades: Recent::default(),
+            masks: VecDeque::new(),
             base: ctm,
             depth: 0,
             active: Vec::new(),
@@ -470,6 +490,7 @@ impl<'a> Interp<'a> {
             text: TextObject::default(),
             glyphs: Vec::new(),
             inks: lod::Inks::default(),
+            tiny: None,
             glyph_depth: 0,
             os: 1.0,
             dev: 1.0,
@@ -477,6 +498,9 @@ impl<'a> Interp<'a> {
             stopped: false,
             lost: false,
             sink: None,
+            lazy: Vec::new(),
+            strokes: Vec::new(),
+            fleeted: false,
         }
     }
 
@@ -645,13 +669,7 @@ impl<'a> Interp<'a> {
             g.blend = Some(Blend::from_name(n));
         } else if let Some(a) = bm.as_array() {
             // The first mode the reader knows.
-            g.blend = Some(
-                a.iter()
-                    .take(32)
-                    .filter_map(|o| doc.resolve(o).as_name().map(Blend::from_name))
-                    .find(|b| *b != Blend::Normal)
-                    .unwrap_or(Blend::Normal),
-            );
+            g.blend = Some(a.iter().take(32).find_map(|o| doc.resolve(o).as_name().and_then(Blend::known)).unwrap_or(Blend::Normal));
         }
         if let Some(a) = doc.resolve_key(d, b"Font").as_array() {
             if a.len() >= 2 {
@@ -721,6 +739,9 @@ impl<'a> Interp<'a> {
     }
 
     fn op(&mut self, op: &[u8], st: &[Object], lx: &mut ContentLexer<'_>) {
+        if !self.lazy.is_empty() && !matches!(op, b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" | b"S" | b"s") {
+            self.weave();
+        }
         match op {
             // ---- graphics state
             b"q" => {
@@ -952,7 +973,10 @@ impl<'a> Interp<'a> {
                     if rect.is_empty() {
                         rect = IRect::EMPTY;
                     }
-                    Some(Arc::new(MaskState { spec: spec.clone(), ctm: gs.ctm, rect, done: OnceLock::new() }))
+                    let same = |m: &&Arc<MaskState>| Arc::ptr_eq(&m.spec, spec) && m.ctm == gs.ctm && m.rect.intersect(&rect) == rect;
+                    // Within its own form a mask counts for nothing (see `render_mask`).
+                    let known = if self.active.contains(&spec.form.key) { None } else { self.masks.iter().find(same) };
+                    Some(known.cloned().unwrap_or_else(|| Arc::new(MaskState { spec: spec.clone(), ctm: gs.ctm, rect, done: OnceLock::new() })))
                 }
             };
         }
@@ -969,6 +993,18 @@ impl<'a> Interp<'a> {
         p.cs = cs;
         p.rgb = rgb;
         p.pattern = None;
+    }
+
+    /// The colour `v` of the red, green and blue of the device.
+    #[inline]
+    fn set_rgb(&mut self, stroke: bool, v: &[f32; 3]) {
+        let p = if stroke { &mut self.t.gs.stroke } else { &mut self.t.gs.fill };
+        // From one to the next only the numbers change.
+        if !self.t.no_color && p.pattern.is_none() && Arc::ptr_eq(&p.cs, &self.rgb) {
+            p.rgb = self.rgb.to_rgb(v);
+        } else {
+            self.set_color(stroke, self.rgb.clone(), v);
+        }
     }
 
     fn op_color(&mut self, st: &[Object], stroke: bool) {
@@ -1029,27 +1065,54 @@ impl<'a> Interp<'a> {
             self.t.path.close();
         }
         let lim = self.reach();
+        if !self.lazy.is_empty() {
+            if fill.is_none() && stroke && self.t.pending_clip.is_none() && self.stroke_later(lim) {
+                return;
+            }
+            self.weave();
+        }
         if !lim.is_empty() && !self.t.path.is_empty() && !self.hidden() {
             let how = if fill.is_some() && stroke { self.together(&self.t.gs.ctm) } else { Together::Apart };
             let both = if how == Together::Group { self.begin_both(self.inked(&self.t.path, &self.t.gs.ctm, lim)) } else { None };
             let lim = if both.is_some() { self.reach() } else { lim };
             let mut under = None;
             if let Some(rule) = fill.filter(|_| stroke || !self.fill_tiny(lim)) {
-                let cov = {
-                    let _p = h1_core::prof!("fill.raster");
-                    self.raster.begin(lim);
-                    {
-                        let _p = h1_core::prof!("fill.flatten");
-                        self.t.path.fill_into(&self.t.gs.ctm, &mut self.raster);
-                        self.raster.close();
-                    }
-                    self.mask(rule)
-                };
-                let _p = h1_core::prof!("fill.paint");
-                if how == Together::Under {
-                    under = Some(cov);
+                // A rectangle over the whole of a nest of clips paints the nest itself: no samples
+                // of the rectangle to meet with those of the clips.
+                let full_rect = !stroke
+                    && self.t.gs.clip.is_nested()
+                    && self.t.gs.ctm.is_rectilinear()
+                    && self.t.path.as_rect().is_some_and(|r| {
+                        let d = self.t.gs.ctm.transform_rect(&r);
+                        d.x0.is_finite()
+                            && d.y0.is_finite()
+                            && d.x1.is_finite()
+                            && d.y1.is_finite()
+                            && d.x0 <= lim.x0 as f64 + 1e-7
+                            && d.y0 <= lim.y0 as f64 + 1e-7
+                            && d.x1 >= lim.x1 as f64 - 1e-7
+                            && d.y1 >= lim.y1 as f64 - 1e-7
+                    });
+                if full_rect {
+                    let _p = h1_core::prof!("fill.paint");
+                    self.paint_clip(lim);
                 } else {
-                    self.paint(cov, false, 1.0);
+                    let cov = {
+                        let _p = h1_core::prof!("fill.raster");
+                        self.raster.begin(lim);
+                        {
+                            let _p = h1_core::prof!("fill.flatten");
+                            self.t.path.fill_into(&self.t.gs.ctm, &mut self.raster);
+                            self.raster.close();
+                        }
+                        self.mask(rule)
+                    };
+                    let _p = h1_core::prof!("fill.paint");
+                    if how == Together::Under {
+                        under = Some(cov);
+                    } else {
+                        self.paint(cov, false, 1.0);
+                    }
                 }
             }
             if stroke && !self.stroke_hair(lim) {
@@ -1074,31 +1137,19 @@ impl<'a> Interp<'a> {
             }
         }
         if let Some(rule) = self.t.pending_clip.take() {
+            let _p = h1_core::prof!("clip.push");
             if lim.is_empty() || self.t.path.is_empty() {
                 // An empty path clips everything away.
                 if self.t.path.is_empty() {
                     self.t.gs.clip = Clip::rect(IRect::EMPTY);
                 }
+            } else if let Some(clip) = self.t.gs.clip.intersect_path(&self.t.path, &self.t.gs.ctm, rule, lim) {
+                self.t.gs.clip = clip;
             } else {
                 self.raster.begin(lim);
                 self.t.path.fill_into(&self.t.gs.ctm, &mut self.raster);
-                self.t.gs.clip = if self.t.gs.clip.cov.is_some() && lim.height() as usize >= CLIP_TALL {
-                    // Tall, and with coverage to multiply by: work for all hands.
-                    match self.raster.finish_shape(rule) {
-                        None => Clip::rect(IRect::EMPTY),
-                        Some(shape) => match self.t.gs.clip.intersect_shape(&shape) {
-                            Some(clip) => clip,
-                            None => {
-                                let b = shape.bounds();
-                                let cov = shape.rows(&mut self.sweep, b.y0, b.y1);
-                                self.t.gs.clip.intersect(cov)
-                            }
-                        },
-                    }
-                } else {
-                    let cov = self.raster.finish(rule);
-                    self.t.gs.clip.intersect(cov)
-                };
+                let cov = self.raster.finish(rule);
+                self.t.gs.clip = self.t.gs.clip.intersect(cov);
             }
         }
         self.t.path.clear();
@@ -1165,12 +1216,37 @@ impl<'a> Interp<'a> {
     /// when the target records its paint, coverage otherwise.
     pub(crate) fn mask(&mut self, rule: FillRule) -> Mask {
         if self.t.canvas.taping() {
-            match self.raster.finish_shape(rule) {
+            // Under a chain of clips even a speck is sampled with them, and needs its outline.
+            let nested = self.t.gs.clip.is_nested();
+            let shape = if nested { self.raster.finish_outline(rule) } else { self.raster.finish_shape(rule) };
+            match shape {
                 Some(s) => Mask::Shape(s),
                 None => Mask::empty(),
             }
         } else {
             Mask::Cov(self.raster.finish(rule))
+        }
+    }
+
+    /// Paints the whole current clip region with the fill colour or pattern of the state.
+    fn paint_clip(&mut self, region: IRect) {
+        let (rgb, pattern, alpha) = {
+            let gs = &self.t.gs;
+            (gs.fill.rgb, gs.fill.pattern.clone(), gs.fill_alpha)
+        };
+        let mask = self.current_mask();
+        let blend = self.t.gs.blend;
+        match pattern {
+            None => {
+                let p = Paint { src: Source::Solid(rgb), alpha, blend, smask: mask.as_ref() };
+                self.t.canvas.fill_clip(&self.t.gs.clip, &p);
+            }
+            Some(pat) => {
+                if let Some(sh) = self.pattern_shader(&pat, rgb, region) {
+                    let p = Paint { src: Source::Shader(&sh), alpha, blend, smask: mask.as_ref() };
+                    self.t.canvas.fill_clip(&self.t.gs.clip, &p);
+                }
+            }
         }
     }
 
@@ -1215,7 +1291,7 @@ impl<'a> Interp<'a> {
         let region = self.reach();
         if !region.is_empty() {
             let ctm = self.t.gs.ctm;
-            if let Some(sh) = s.shader(&ctm, region, false) {
+            if let Some(sh) = self.shades.shader(s, &ctm, region, false) {
                 let mask = self.current_mask();
                 let p = Paint { src: Source::Shader(&sh), alpha: self.t.gs.fill_alpha, blend: self.t.gs.blend, smask: mask.as_ref() };
                 self.t.canvas.fill_clip(&self.t.gs.clip, &p);
@@ -1235,14 +1311,18 @@ impl<'a> Interp<'a> {
             return;
         }
         let m = &self.t.gs.ctm;
-        let pts = [m.apply(r.x0, r.y0), m.apply(r.x1, r.y0), m.apply(r.x1, r.y1), m.apply(r.x0, r.y1)];
         if m.is_rectilinear() {
             let d = m.transform_rect(r);
-            if d.x0 <= lim.x0 as f64 && d.y0 <= lim.y0 as f64 && d.x1 >= lim.x1 as f64 && d.y1 >= lim.y1 as f64 {
-                self.t.gs.clip = self.t.gs.clip.intersect_rect(lim);
-                return;
-            }
+            self.t.gs.clip = self.t.gs.clip.intersect_dev_rect(d, lim);
+            return;
         }
+        let mut p = Path::new();
+        p.rect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+        if let Some(clip) = self.t.gs.clip.intersect_path(&p, m, FillRule::NonZero, lim) {
+            self.t.gs.clip = clip;
+            return;
+        }
+        let pts = [m.apply(r.x0, r.y0), m.apply(r.x1, r.y0), m.apply(r.x1, r.y1), m.apply(r.x0, r.y1)];
         self.raster.begin(lim);
         self.raster.polygon(&[[pts[0].x, pts[0].y], [pts[1].x, pts[1].y], [pts[2].x, pts[2].y], [pts[3].x, pts[3].y]]);
         let cov = self.raster.finish(FillRule::NonZero);
@@ -1343,6 +1423,11 @@ impl<'a> Interp<'a> {
             self.run_form(form);
             self.t.canvas.pop_group(&clip, alpha, blend, mask.as_ref());
         } else {
+            if form.group.is_some() {
+                // The group is painted with the alpha for fills. The one for strokes, if it is
+                // another, is not for what the group holds.
+                self.t.gs.stroke_alpha = 1.0;
+            }
             self.run_form(form);
         }
         self.t.gs = saved;
@@ -1357,6 +1442,10 @@ impl<'a> Interp<'a> {
         }
         let m = self.render_mask(&ms);
         let _ = ms.done.set(m.clone());
+        if m.is_some() {
+            self.masks.push_back(ms);
+            keep_few(&mut self.masks, |m| m.done.get().and_then(Option::as_ref).map_or(0, |m| std::mem::size_of_val(&m.data[..])));
+        }
         m
     }
 
@@ -1417,7 +1506,7 @@ impl<'a> Interp<'a> {
 
     fn pattern_shader(&mut self, pat: &Arc<Pattern>, rgb: [f32; 3], region: IRect) -> Option<Arc<dyn Shader>> {
         match &**pat {
-            Pattern::Shading { shading, matrix } => shading.shader(&matrix.then(&self.base), region, true),
+            Pattern::Shading { shading, matrix } => self.shades.shader(shading, &matrix.then(&self.base), region, true),
             Pattern::Tiling(t) => self.tiling_shader(t, rgb, region),
         }
     }
@@ -1462,13 +1551,15 @@ impl<'a> Interp<'a> {
         // paints up to its edge is conflated there. A texture of the cell has its edges between
         // texels.
         let askew = !pm.is_rectilinear() && 4.0 * dx.max(dy) <= ASKEW_SIDE;
-        if count <= 4.0 || (dx >= 48.0 && dy >= 48.0 && count <= 4096.0 && !askew) {
+        // Nor is there a texture fine enough for a very long cell.
+        let long = dx.max(dy) > MOST_TEXELS;
+        if count <= 4.0 || (dx >= 48.0 && dy >= 48.0 && count <= 4096.0 && !askew) || (long && count <= 16384.0) {
             let tiles = (i0 as i64, i1 as i64, j0 as i64, j1 as i64);
             return self.tiles_direct(form, &pm, xs, ys, tiles, color, region);
         }
         // A texture of one period, finer than the device.
         let size = |d: f64| -> u32 {
-            let want = (4.0 * d).min(d.max(1024.0)).clamp(128.0, 4096.0);
+            let want = (4.0 * d).min(d.max(1024.0)).clamp(128.0, MOST_TEXELS);
             (want.ceil() as u32).next_power_of_two()
         };
         let (tw, th) = (size(dx), size(dy));
@@ -1479,8 +1570,9 @@ impl<'a> Interp<'a> {
             None => {
                 let rect = IRect::new(0, 0, tw as i32, th as i32);
                 let gs = GState::new(to_tex, Clip::rect(rect), &self.gray);
-                let kx = ((bbox.width() / xs).ceil() as i64 - 1).clamp(0, 4);
-                let ky = ((bbox.height() / ys).ceil() as i64 - 1).clamp(0, 4);
+                // The cells that reach into the period, which are many where the step is short.
+                let kx = ((bbox.width() / xs).ceil() as i64 - 1).clamp(0, 4096);
+                let ky = ((bbox.height() / ys).ceil() as i64 - 1).clamp(0, 4096 / (kx + 1));
                 let form = form.clone();
                 let canvas = self.aside(Canvas::transparent(rect), gs, color.is_some(), |me| {
                     for j in -ky..=0 {
@@ -1587,8 +1679,8 @@ impl<'a> Interp<'a> {
 
 }
 
-/// Rows from which a clip is intersected with what it had by several threads.
-const CLIP_TALL: usize = 256;
+/// The longest side, in texels, of the texture of a pattern.
+const MOST_TEXELS: f64 = 4096.0;
 
 /// The longest side, in texels, of the texture that stands in for cells askew to the pixels.
 const ASKEW_SIDE: f64 = 2048.0;

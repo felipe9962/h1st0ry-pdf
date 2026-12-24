@@ -91,6 +91,19 @@ impl Picture {
     }
 }
 
+/// The corners of the triangles of a mesh, also of a lattice.
+pub fn triangles(mesh: &Mesh) -> Vec<[u32; 3]> {
+    let mut all = mesh.tris.clone();
+    let (n, w) = (mesh.vertices() as u64, mesh.per_row as u64);
+    if w >= 2 {
+        // `v` is the last vertex of a cell.
+        for v in (w + 1..n).filter(|v| v % w != 0) {
+            all.extend([[v - w - 1, v - w, v - 1], [v - w, v - 1, v]].map(|t| t.map(|i| i as u32)));
+        }
+    }
+    all
+}
+
 /// The x, y of vertex `i`.
 pub fn xy(mesh: &Mesh, i: u32) -> [f32; 2] {
     let k = i as usize * (mesh.ncomp + 2);

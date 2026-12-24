@@ -15,11 +15,12 @@ fn main() {
     let data = &data[..data.len().min(256 << 20)];
     let mut best = f64::MAX;
     let (mut ops, mut vals) = (0, 0);
-    for _ in 0..3 {
+    let mut c = h1_render::code::Code::default();
+    for _ in 0..5 {
         let t = Instant::now();
         (ops, vals) = (0, 0);
         for (i, d) in data.chunks(piece).enumerate() {
-            let c = h1_render::code::tokenize(d, i == 0, false);
+            h1_render::code::tokenize_into(&mut c, d, i == 0, false);
             ops += c.ops.len();
             vals += c.vals.len();
         }

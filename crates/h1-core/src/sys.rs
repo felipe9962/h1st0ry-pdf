@@ -287,6 +287,10 @@ pub fn set_threads(n: usize) {
 pub fn pool() -> &'static Pool {
     POOL.get_or_init(|| {
         let mut n = THREADS_OVERRIDE.load(Ordering::Relaxed);
+        #[cfg(feature = "prof")]
+        if let Some(v) = std::env::var("H1_THREADS").ok().and_then(|v| v.parse().ok()) {
+            n = v;
+        }
         if n == 0 {
             n = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
         }

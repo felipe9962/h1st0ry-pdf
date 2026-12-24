@@ -19,6 +19,8 @@ pub struct Path {
     start: Point,
     cur: Point,
     has_cur: bool,
+    /// Whether a contour is being built: there is a current point and nothing has been closed since.
+    open: bool,
 }
 
 /// Flattening tolerance in device pixels.
@@ -33,6 +35,7 @@ impl Path {
         self.verbs.clear();
         self.pts.clear();
         self.has_cur = false;
+        self.open = false;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -54,11 +57,24 @@ impl Path {
         self.start = Point::new(x, y);
         self.cur = self.start;
         self.has_cur = true;
+        self.open = true;
+    }
+
+    /// Begins the contour that goes on without a move: where the one just closed began, or at
+    /// `(x, y)` when there is none.
+    #[cold]
+    fn begin(&mut self, x: f64, y: f64) {
+        let p = if self.has_cur { self.start } else { Point::new(x, y) };
+        self.move_to(p.x, p.y);
     }
 
     pub fn line_to(&mut self, x: f64, y: f64) {
-        if !self.has_cur {
-            return self.move_to(x, y);
+        if !self.open {
+            let fresh = !self.has_cur;
+            self.begin(x, y);
+            if fresh {
+                return;
+            }
         }
         self.verbs.push(Verb::Line);
         self.pts.push(Point::new(x, y));
@@ -66,8 +82,8 @@ impl Path {
     }
 
     pub fn quad_to(&mut self, x1: f64, y1: f64, x: f64, y: f64) {
-        if !self.has_cur {
-            self.move_to(x1, y1);
+        if !self.open {
+            self.begin(x1, y1);
         }
         self.verbs.push(Verb::Quad);
         self.pts.push(Point::new(x1, y1));
@@ -76,8 +92,8 @@ impl Path {
     }
 
     pub fn cubic_to(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) {
-        if !self.has_cur {
-            self.move_to(x1, y1);
+        if !self.open {
+            self.begin(x1, y1);
         }
         self.verbs.push(Verb::Cubic);
         self.pts.push(Point::new(x1, y1));
@@ -92,6 +108,7 @@ impl Path {
         }
         self.verbs.push(Verb::Close);
         self.cur = self.start;
+        self.open = false;
     }
 
     pub fn rect(&mut self, x: f64, y: f64, w: f64, h: f64) {
@@ -118,6 +135,7 @@ impl Path {
         self.start = other.start;
         self.cur = other.cur;
         self.has_cur = other.has_cur;
+        self.open = other.open;
     }
 
     /// Bounding box of all control points.

@@ -58,7 +58,12 @@ pub struct Substitute {
     /// Arial, Times New Roman or Courier New: the Liberation faces follow their design and metrics,
     /// where the TeX Gyre ones follow Helvetica, Times and Courier.
     pub microsoft: bool,
+    /// The very font, installed on the system (see [`Substitute::installed`]).
+    pub named: Option<Slot>,
 }
+
+/// Names of standard fonts, which every reader has its own faces for.
+const STANDARD: &[&str] = &["helvetica", "times", "courier", "symbol", "symbolmt", "zapfdingbats", "dingbats"];
 
 const ADOBE: &[&str] = &[
     "helvetica", "helvetica-bold", "helvetica-oblique", "helvetica-boldoblique", "times-roman", "times-bold",
@@ -142,7 +147,18 @@ impl Substitute {
         let family = if kind == Kind::Symbol { Family::Serif } else { family };
         // The Liberation faces were drawn to stand in for exactly these.
         let microsoft = like(&["arial", "timesnewroman", "couriernew"]);
-        Substitute { kind, family, bold, italic, adobe: ADOBE.contains(&key.as_str()), microsoft }
+        Substitute { kind, family, bold, italic, adobe: ADOBE.contains(&key.as_str()), microsoft, named: None }
+    }
+
+    /// The same, with the font itself if it has a name of its own and the system has it installed:
+    /// for a font whose program the document does not bring.
+    pub fn installed(self, name: &str) -> Substitute {
+        let name = strip_subset(name);
+        let stem = name.split([',', '-']).next().unwrap_or("").to_lowercase();
+        if name.is_empty() || matches!(self.kind, Kind::Symbol | Kind::Dingbats) || STANDARD.contains(&stem.as_str()) {
+            return self;
+        }
+        Substitute { named: faces::named(name, self.bold, self.italic), ..self }
     }
 
     pub fn slot(&self) -> Slot {
@@ -183,7 +199,13 @@ impl Substitute {
                 let own = data::ZAPF_DINGBATS.iter().position(|n| *n == name).and_then(|c| u8::try_from(c).ok());
                 self.dingbat(own, name)
             }
-            Kind::Wingdings => self.dingbat(wingdings_as_dingbats(code), ""),
+            Kind::Wingdings => {
+                let own = self.named.and_then(|slot| {
+                    let g = faces::face(slot)?.sfnt.as_ref()?.with(|s| s.glyph_for_symbol(code))??;
+                    Some(faces::handle(slot, g.into()))
+                });
+                own.or_else(|| self.dingbat(wingdings_as_dingbats(code), ""))
+            }
         }
     }
 
@@ -206,15 +228,27 @@ impl Substitute {
         if name.is_empty() || name == ".notdef" {
             return None;
         }
+        let u = names::to_unicode(name);
+        let own = self.named.and_then(|slot| {
+            let by_name = || faces::face(slot)?.glyph_by_name(name).map(|g| faces::handle(slot, g));
+            u.and_then(|u| faces::find_in(slot, u)).or_else(by_name)
+        });
         let slot = self.slot();
-        names::to_unicode(name)
-            .and_then(|u| faces::find(slot, None, u))
+        own.or_else(|| u.and_then(|u| faces::find(slot, None, u)))
             .or_else(|| faces::face(slot)?.glyph_by_name(name).map(|g| faces::handle(slot, g)))
-            .or_else(|| names::plain_variant(name).and_then(|u| faces::find(slot, None, u)))
+            .or_else(|| names::plain_variant(name).and_then(|u| self.by_unicode(None, u)))
     }
 
     pub fn by_unicode(&self, ordering: Option<Ordering>, u: u32) -> Option<u32> {
-        faces::find(self.slot(), ordering, u)
+        self.named.and_then(|slot| faces::find_in(slot, u)).or_else(|| faces::find(self.slot(), ordering, u))
+    }
+
+    /// Glyph of a CID that is only known to be a glyph index of the original.
+    pub fn by_index(&self, cid: u32) -> Option<u32> {
+        // The Liberation faces share their glyph order with the Microsoft fonts for the Latin part.
+        let slot = self.named.or_else(|| faces::wide(self.slot()))?;
+        // The stand-in's own "undefined" box would tell the reader nothing.
+        faces::face(slot).filter(|f| cid > 0 && cid < f.num_glyphs()).map(|_| faces::handle(slot, cid))
     }
 
     /// Width in ems of a glyph name in the metrics of the standard 14 fonts, where the stand-in's differ.

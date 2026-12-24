@@ -123,7 +123,11 @@ impl Font {
                     traits,
                     truetype: subtype == b"TrueType",
                 };
-                let glyphs = simple::load(&src, program.as_ref(), &Substitute::choose(&name, &traits));
+                let mut substitute = Substitute::choose(&name, &traits);
+                if program.is_none() {
+                    substitute = substitute.installed(&name);
+                }
+                let glyphs = simple::load(&src, program.as_ref(), &substitute);
                 Font::new(name, Kind::Simple(glyphs), program)
             }
         }
@@ -143,7 +147,10 @@ impl Font {
         if name.is_empty() {
             name = base_name(doc, dict, b"BaseFont");
         }
-        let substitute = Substitute::choose(&name, &Traits::load(doc, descriptor.as_deref()));
+        let mut substitute = Substitute::choose(&name, &Traits::load(doc, descriptor.as_deref()));
+        if program.is_none() {
+            substitute = substitute.installed(&name);
+        }
         let c = Composite::load(doc, dict, cid_font, program.as_ref(), substitute);
         Font::new(name, Kind::Composite(Box::new(c)), program)
     }

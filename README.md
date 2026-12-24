@@ -76,7 +76,8 @@ Pruebas: `cargo test --release --workspace`.
   y las palabras latinas en su orden, y las letras árabes toman la forma que les toca según sus
   vecinas.
 - **Fuentes**: Type 1, CFF, TrueType, OpenType, Type 0 con CMaps predefinidos e incrustados, Type 3.
-  Las 14 estándar sin incrustar se dibujan con TeX Gyre y Liberation, que van dentro del binario.
+  Las 14 estándar sin incrustar se dibujan con TeX Gyre y Liberation, que van dentro del binario; las
+  demás que el documento no trae, con la fuente de ese nombre si está instalada en el sistema.
 - **Color**: DeviceGray, RGB y CMYK, CalGray, CalRGB, Lab, ICCBased (los perfiles de matriz y
   curvas, RGB y de grises, se aplican; los de tablas van por su alternativa), Indexed, Separation y
   DeviceN; funciones de tipo 0, 2, 3 y 4 (las PostScript se compilan a un núcleo vectorial, con AVX2
@@ -112,9 +113,14 @@ Algunas ideas del motor:
   descomprimen y se leen a trozos mientras se dibuja.
 - **Cobertura exacta por área**, no por muestreo: el borde de cada figura aporta a cada píxel la
   fracción exacta que cubre.
+- **Recortes que no se calculan hasta que alguien pinta.** Un recorte solo (o cortado por un rectángulo)
+  se aplica con su área exacta; cuando se encadenan varios, la cadena entera se resuelve sobre 8 × 8
+  muestras por píxel, así que las figuras que comparten un borde no lo van comiendo una tras otra.
 - **Un segundo pase más fino cuando hace falta.** La cobertura por píxel no basta cuando muchos bordes
-  distintos caen en los mismos píxeles (recortes anidados, tramas de guiones). El motor lo mide
-  mientras dibuja y, si pasa, repite la página a 4 × 4 y la reduce, dentro de un presupuesto de tiempo.
+  distintos caen en los mismos píxeles (tramas de guiones, figuras encajadas). El motor lo mide
+  mientras dibuja y, si pasa, repite la página a 4 × 4 y la reduce, salvo que el trabajo que cuenta (no
+  el reloj) diga que saldría demasiado cara. Como red de seguridad, si los dos pases pasan de 40 s se
+  queda con el primero.
 - **Niveles de detalle**: lo que queda muy por debajo del píxel (trazos finísimos, glifos diminutos,
   mosaicos microscópicos) se integra como tinta en vez de dibujarse pieza a pieza, con el mismo
   resultado medio.
@@ -133,10 +139,10 @@ con dos semillas de pruebas y el corpus de pdf.js:
 |---|---|
 | Monstruos | las 16 sesiones dentro del límite, con sus testigos |
 | Conformidad | 68 de 68, con las siete rejillas de JBIG2 enteras |
-| Estabilidad | los 58 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
-| Páginas corrientes | 144 de 144 |
+| Estabilidad | los 74 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
+| Páginas corrientes | 224 de 224 con la semilla de la última medición de la arena y 200 de 200 con otra |
 | PDFs reales (pdf.js, 816 páginas con consenso) | 811 como los lectores maduros |
-| ARM64 (binario estático bajo QEMU) | los mismos píxeles que en x86-64 en 18 páginas de los monstruos |
+| ARM64 (binario estático bajo QEMU) | los mismos píxeles que en x86-64 en 20 páginas de los monstruos, sin el segundo pase |
 
 Las notas de verdad son las que mida la arena en su máquina y con su semilla.
 

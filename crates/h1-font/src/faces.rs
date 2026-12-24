@@ -12,7 +12,8 @@ use crate::cmap::Ordering;
 use crate::program::{Bytes, Program};
 use crate::{mathsynth, names, synth, system};
 use h1_core::path::Path;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 pub const SLOT_SHIFT: u32 = 24;
 const INDEX_MASK: u32 = (1 << SLOT_SHIFT) - 1;
@@ -27,6 +28,12 @@ const FIRST_WIDE: Slot = 32;
 /// Hand-drawn glyphs; the glyph index is the ZapfDingbats code or `MATH` plus the Symbol code.
 pub const SYNTH: Slot = 64;
 const MATH: u32 = 256;
+/// Installed fonts that documents name, in the order they are first asked for.
+const FIRST_NAMED: Slot = 128;
+const NAMED_SLOTS: usize = 64;
+/// Names remembered, installed or not.
+const MAX_NAMES: usize = 4096;
+static NAMED: [OnceLock<Program>; NAMED_SLOTS] = [const { OnceLock::new() }; NAMED_SLOTS];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
@@ -129,10 +136,31 @@ pub fn system(f: SystemFont) -> Slot {
     FIRST_SYSTEM + system_index(f) as Slot
 }
 
+/// The installed font a document names.
+pub fn named(name: &str, bold: bool, italic: bool) -> Option<Slot> {
+    static KNOWN: Mutex<Option<HashMap<(String, bool, bool), Option<Slot>>>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = known.get_or_insert_default();
+    let key = (name.to_string(), bold, italic);
+    if let Some(slot) = known.get(&key) {
+        return *slot;
+    }
+    let free = NAMED.iter().position(|n| n.get().is_none())?;
+    if known.len() >= MAX_NAMES {
+        return None;
+    }
+    let slot = system::named(name, bold, italic).and_then(|p| NAMED[free].set(p).ok()).map(|()| FIRST_NAMED + free as Slot);
+    known.insert(key, slot);
+    slot
+}
+
 /// The face behind a slot, loaded on first use and kept for the life of the process.
 pub fn face(slot: Slot) -> Option<&'static Program> {
     static BUILT_IN: [OnceLock<Option<Program>>; 24] = [const { OnceLock::new() }; 24];
     static SYSTEM: [OnceLock<Option<Program>>; SYSTEM_SLOTS] = [const { OnceLock::new() }; SYSTEM_SLOTS];
+    if let Some(i) = slot.checked_sub(FIRST_NAMED) {
+        return NAMED.get(usize::from(i))?.get();
+    }
     if let Some(i) = slot.checked_sub(FIRST_SYSTEM).map(usize::from).filter(|_| slot < FIRST_WIDE) {
         return SYSTEM.get(i)?.get_or_init(|| system::load(system_at(i)?)).as_ref();
     }
@@ -242,6 +270,7 @@ mod tests {
             assert!(f.advance(g).unwrap() > 0.5);
         }
         assert!(face(0).is_none() && face(13).is_none() && face(SYNTH).is_none() && face(255).is_none());
+        assert!(face(FIRST_NAMED + NAMED_SLOTS as Slot - 1).is_none());
         let sans = face(built_in(Family::Sans, true, false)).unwrap();
         let m = sans.advance(sans.glyph_by_unicode(0x4d).unwrap()).unwrap();
         assert!((m - 0.833).abs() < 0.0005);

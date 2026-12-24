@@ -20,6 +20,7 @@ use h1_font::Font;
 
 use super::Interp;
 use crate::canvas::Blend;
+use crate::code::{NUMERIC, op};
 use crate::tape::{Dab, Tape};
 
 /// Text is laid as ink when its em is smaller than this, in pixels.
@@ -29,13 +30,15 @@ const TINY_FILL: f64 = 1.0;
 /// Points of an outline that may be laid as ink.
 const TINY_POINTS: usize = 40;
 /// A stroke is laid as ink along its path when it is no wider than this, in pixels.
-pub(crate) const HAIR: f64 = 1.0 / 16.0;
+pub(crate) const HAIR: f64 = 1.0 / 12.0;
 /// Points from which the stroke of a path is laid by several threads, and those of each part.
-const HAIR_SPLIT: usize = 1 << 15;
-const HAIR_PART: usize = 1 << 15;
+pub(super) const HAIR_SPLIT: usize = 1 << 15;
+pub(super) const HAIR_PART: usize = 1 << 15;
 /// Pixels in the box of a part, for each of its points, up to which its ink is gathered pixel by
 /// pixel before it is laid: lines that crowd a few pixels, as those of a grid seen from afar do.
 const HAIR_CROWD: usize = 16;
+/// Lengths gathered one by one before they are added to the grid all threads share.
+const LOOSE: usize = 1 << 14;
 /// Opacity below which a dab is not worth laying.
 const FAINT: f32 = 1.0e-6;
 /// Glyphs whose ink is remembered.
@@ -62,8 +65,13 @@ pub(super) struct Inks {
 
 #[inline(always)]
 fn floor(v: f64) -> i32 {
-    let i = v as i32;
-    i - (v < i as f64) as i32
+    #[cfg(target_arch = "aarch64")]
+    return v.floor() as i32;
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let i = v as i32;
+        i - (v < i as f64) as i32
+    }
 }
 
 /// Lays `ink`, an area in pixels, spread evenly over the box `b` (x0, y0, x1, y1), on the pixels of
@@ -86,25 +94,46 @@ pub(super) fn deposit(tape: &mut Tape, lim: &IRect, b: [f64; 4], ink: f64, alpha
         let c = (y0 + y1) * 0.5;
         (y0, y1) = (c - 2.0, c + 2.0);
     }
-    let (w, h) = (x1 - x0, y1 - y0);
-    let (px0, py0) = (floor(x0), floor(y0));
-    let (px1, py1) = (if w > 0.0 { floor(x1) } else { px0 }, if h > 0.0 { floor(y1) } else { py0 });
-    for py in py0..=py1 {
-        let fy = if h > 0.0 { ((py as f64 + 1.0).min(y1) - (py as f64).max(y0)) / h } else { 1.0 };
-        if !(fy > 0.0) || py < lim.y0 || py >= lim.y1 {
+    // The part of the box in each column and each row it touches.
+    let (px, fx, nx) = parts(x0, x1);
+    let (py, fy, ny) = parts(y0, y1);
+    for (j, &fy) in fy[..ny].iter().enumerate() {
+        let y = py + j as i32;
+        if y < lim.y0 || y >= lim.y1 {
             continue;
         }
-        for px in px0..=px1 {
-            let fx = if w > 0.0 { ((px as f64 + 1.0).min(x1) - (px as f64).max(x0)) / w } else { 1.0 };
-            if !(fx > 0.0) || px < lim.x0 || px >= lim.x1 {
-                continue;
-            }
-            let a = (ink * fx * fy).min(1.0) as f32 * alpha;
-            if a > FAINT {
-                tape.dab(Dab { x: px, y: py, a, rgb });
+        let ink = ink * fy;
+        for (i, &fx) in fx[..nx].iter().enumerate() {
+            let x = px + i as i32;
+            let a = (ink * fx).min(1.0) as f32 * alpha;
+            if a > FAINT && x >= lim.x0 && x < lim.x1 {
+                tape.dab(Dab::new(x, y, a, rgb));
             }
         }
     }
+}
+
+/// Of a stretch no longer than four pixels: the first it touches, and the part of it in that one and
+/// those that follow, as many as are said.
+#[inline(always)]
+fn parts(a: f64, b: f64) -> (i32, [f64; 6], usize) {
+    let (i, j) = (floor(a), floor(b));
+    let mut part = [1.0; 6];
+    if i == j {
+        return (i, part, 1);
+    }
+    let each = 1.0 / (b - a);
+    let n = (j - i) as usize;
+    part[0] = (i as f64 + 1.0 - a) * each;
+    if n == 1 {
+        part[1] = 1.0 - part[0];
+    } else {
+        for p in &mut part[1..n.min(5)] {
+            *p = each;
+        }
+        part[n.min(5)] = (b - j as f64) * each;
+    }
+    (i, part, n.min(5) + 1)
 }
 
 /// Twice the signed area between the origin and the outline of `path`, every subpath closed.
@@ -154,13 +183,24 @@ trait Lengths {
     fn flush(&mut self);
 }
 
-/// The length of line in every pixel of a box.
+/// Lengths are added up in steps of this many to the pixel: whole numbers come to the same whatever the
+/// order they are added in, so it does not matter how a path was cut.
+const STEPS: f64 = (1u64 << 32) as f64;
+
+/// A length within a pixel in steps: the low bits of the number once 2^52 is added to it.
+#[inline(always)]
+fn steps(len: f64) -> u64 {
+    const BIAS: f64 = (1u64 << 52) as f64;
+    (len * STEPS + BIAS).to_bits() & ((1 << 52) - 1)
+}
+
+/// The length of line in every pixel of a box, in steps.
 struct Grid {
     x0: i32,
     y0: i32,
     w: i32,
     h: i32,
-    len: Vec<f32>,
+    len: Vec<u64>,
 }
 
 impl Lengths for Grid {
@@ -168,8 +208,37 @@ impl Lengths for Grid {
     fn add(&mut self, x: i32, y: i32, len: f64) {
         let (cx, cy) = (x.wrapping_sub(self.x0), y.wrapping_sub(self.y0));
         if (cx as u32) < self.w as u32 && (cy as u32) < self.h as u32 {
-            self.len[(cy * self.w + cx) as usize] += len as f32;
+            self.len[cy as usize * self.w as usize + cx as usize] += steps(len);
         }
+    }
+
+    #[inline]
+    fn flush(&mut self) {}
+}
+
+/// Lengths on their way to the grid all the threads share, from lines too far apart to be gathered
+/// in one of their own.
+struct Loose<'g> {
+    grid: &'g Mutex<Grid>,
+    some: Vec<(i32, i32, f64)>,
+}
+
+impl Loose<'_> {
+    fn send(&mut self) {
+        let mut g = self.grid.lock().unwrap_or_else(|e| e.into_inner());
+        for (x, y, len) in self.some.drain(..) {
+            g.add(x, y, len);
+        }
+    }
+}
+
+impl Lengths for Loose<'_> {
+    #[inline]
+    fn add(&mut self, x: i32, y: i32, len: f64) {
+        if self.some.len() == self.some.capacity() {
+            self.send();
+        }
+        self.some.push((x, y, len));
     }
 
     #[inline]
@@ -209,10 +278,30 @@ impl Lengths for Hair<'_> {
         for &(x, y, len) in &self.cells[..self.used] {
             let a = (len * self.weight).min(1.0) as f32 * self.alpha;
             if a > FAINT && x >= self.lim.x0 && x < self.lim.x1 && y >= self.lim.y0 && y < self.lim.y1 {
-                self.tape.dab(Dab { x, y, a, rgb: self.rgb });
+                self.tape.dab(Dab::new(x, y, a, self.rgb));
             }
         }
         self.used = 0;
+    }
+}
+
+/// The stretch from `a` to `b` of a row or a column of pixels: its length in each.
+#[inline(always)]
+fn along(a: f64, b: f64, mut add: impl FnMut(i32, f64)) {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    let (i, j) = (floor(a), floor(b));
+    if i == j {
+        if b > a {
+            add(i, b - a);
+        }
+        return;
+    }
+    add(i, i as f64 + 1.0 - a);
+    for k in i + 1..j {
+        add(k, 1.0);
+    }
+    if b > j as f64 {
+        add(j, b - j as f64);
     }
 }
 
@@ -245,6 +334,14 @@ fn walk(p: Point, q: Point, edge: &[f64; 4], add: &mut impl FnMut(i32, i32, f64)
         (x0, y0) = (x0 + dx * t0, y0 + dy * t0);
     }
     let (dx, dy) = (x1 - x0, y1 - y0);
+    if dy == 0.0 {
+        let iy = floor(y0);
+        return along(x0, x1, |ix, len| add(ix, iy, len));
+    }
+    if dx == 0.0 {
+        let ix = floor(x0);
+        return along(y0, y1, |iy, len| add(ix, iy, len));
+    }
     let len = (dx * dx + dy * dy).sqrt();
     if !(len > 0.0) {
         return;
@@ -256,21 +353,9 @@ fn walk(p: Point, q: Point, edge: &[f64; 4], add: &mut impl FnMut(i32, i32, f64)
     }
     // From pixel to pixel, by the side that comes first.
     let (sx, sy) = (if dx > 0.0 { 1 } else { -1 }, if dy > 0.0 { 1 } else { -1 });
-    let (kx, ky) = (if dx != 0.0 { 1.0 / dx.abs() } else { f64::INFINITY }, if dy != 0.0 { 1.0 / dy.abs() } else { f64::INFINITY });
-    let mut tx = if dx > 0.0 {
-        (ix as f64 + 1.0 - x0) * kx
-    } else if dx < 0.0 {
-        (x0 - ix as f64) * kx
-    } else {
-        f64::INFINITY
-    };
-    let mut ty = if dy > 0.0 {
-        (iy as f64 + 1.0 - y0) * ky
-    } else if dy < 0.0 {
-        (y0 - iy as f64) * ky
-    } else {
-        f64::INFINITY
-    };
+    let (kx, ky) = (1.0 / dx.abs(), 1.0 / dy.abs());
+    let mut tx = if dx > 0.0 { ix as f64 + 1.0 - x0 } else { x0 - ix as f64 } * kx;
+    let mut ty = if dy > 0.0 { iy as f64 + 1.0 - y0 } else { y0 - iy as f64 } * ky;
     let mut t = 0.0;
     let mut left = (jx - ix).unsigned_abs() + (jy - iy).unsigned_abs() + 2;
     loop {
@@ -293,15 +378,20 @@ fn walk(p: Point, q: Point, edge: &[f64; 4], add: &mut impl FnMut(i32, i32, f64)
     }
 }
 
-
 /// A thin stroke to lay: the matrix of its path, where it may fall, and its ink.
-struct HairJob {
+pub(super) struct HairJob {
     m: Matrix,
     lim: IRect,
     /// Opacity per pixel of length.
     weight: f64,
     alpha: f32,
     rgb: [f32; 3],
+}
+
+/// The ink of a long thin stroke, gathered by several threads.
+pub(super) struct HairInk {
+    job: HairJob,
+    grid: Mutex<Grid>,
 }
 
 impl HairJob {
@@ -312,48 +402,78 @@ impl HairJob {
     /// Lays the subpaths `verbs`, whose points are `p`, on `tape`.
     fn lay(&self, tape: &mut Tape, verbs: &[Verb], p: &[Point]) {
         let mut hair = Hair { tape, lim: self.lim, weight: self.weight, alpha: self.alpha, rgb: self.rgb, cells: [(0, 0, 0.0); 8], used: 0 };
-        self.trace(&mut hair, verbs, p);
+        self.trace(&mut hair, verbs, |i| self.m.apply(p[i].x, p[i].y));
+    }
+}
+
+impl HairInk {
+    pub fn new(job: HairJob) -> HairInk {
+        let l = job.lim;
+        let (w, h) = ((l.x1 - l.x0).max(0), (l.y1 - l.y0).max(0));
+        HairInk { job, grid: Mutex::new(Grid { x0: l.x0, y0: l.y0, w, h, len: vec![0; w as usize * h as usize] }) }
     }
 
-    /// The ink of the subpaths `verbs`, whose points are `p`, gathered pixel by pixel: one dab for
-    /// all the line in each, row after row. `None` when the lines are too far apart for that.
-    fn gather(&self, verbs: &[Verb], p: &[Point]) -> Option<Vec<Dab>> {
-        let (m, lim) = (&self.m, self.lim);
-        // The control points of a curve hold it. What is no number is left out by `min` and `max`.
-        let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for q in p {
-            let d = m.apply(q.x, q.y);
-            x0 = x0.min(d.x);
-            y0 = y0.min(d.y);
-            x1 = x1.max(d.x);
-            y1 = y1.max(d.y);
+    /// Adds the subpaths `verbs`, whose points are `p`; leaves these in device space.
+    pub fn gather(&self, verbs: &[Verb], p: &mut [Point]) {
+        let (m, lim) = (&self.job.m, self.job.lim);
+        // The control points of a curve hold it. What is no number fails every comparison.
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for q in p.iter_mut() {
+            *q = m.apply(q.x, q.y);
+            let d = [q.x, q.y];
+            for k in 0..2 {
+                lo[k] = if d[k] < lo[k] { d[k] } else { lo[k] };
+                hi[k] = if d[k] > hi[k] { d[k] } else { hi[k] };
+            }
         }
+        let ([x0, y0], [x1, y1]) = (lo, hi);
         let clamp = |v: f64, lo: i32, hi: i32| v.clamp(lo as f64, hi as f64) as i32;
         let (bx0, by0) = (clamp(x0.floor(), lim.x0, lim.x1), clamp(y0.floor(), lim.y0, lim.y1));
         let (bx1, by1) = (clamp(x1.floor() + 1.0, lim.x0, lim.x1), clamp(y1.floor() + 1.0, lim.y0, lim.y1));
         let (w, h) = ((bx1 - bx0).max(0), (by1 - by0).max(0));
         let area = w as usize * h as usize;
         if area > p.len().saturating_mul(HAIR_CROWD) {
-            return None;
+            let mut loose = Loose { grid: &self.grid, some: Vec::with_capacity(LOOSE) };
+            self.job.trace(&mut loose, verbs, |i| p[i]);
+            loose.send();
+            return;
         }
-        let mut grid = Grid { x0: bx0, y0: by0, w, h, len: vec![0.0; area] };
-        self.trace(&mut grid, verbs, p);
-        let mut dabs = Vec::new();
-        for (i, &len) in grid.len.iter().enumerate() {
-            if len > 0.0 {
-                let a = (len as f64 * self.weight).min(1.0) as f32 * self.alpha;
-                if a > FAINT {
-                    dabs.push(Dab { x: bx0 + i as i32 % w, y: by0 + i as i32 / w, a, rgb: self.rgb });
-                }
+        let mut own = Grid { x0: bx0, y0: by0, w, h, len: vec![0; area] };
+        self.job.trace(&mut own, verbs, |i| p[i]);
+        let mut all = self.grid.lock().unwrap_or_else(|e| e.into_inner());
+        let wide = all.w as usize;
+        let at = (by0 - all.y0) as usize * wide + (bx0 - all.x0) as usize;
+        for (r, row) in own.len.chunks_exact(w.max(1) as usize).enumerate() {
+            for (d, v) in all.len[at + r * wide..].iter_mut().zip(row) {
+                *d += v;
             }
         }
-        Some(dabs)
     }
 
-    /// Walks the subpaths `verbs`, whose points are `p`, and tells `to` the length of line in each
-    /// pixel.
-    fn trace<L: Lengths>(&self, to: &mut L, verbs: &[Verb], p: &[Point]) {
-        let m = &self.m;
+    /// Lays what was gathered: a dab for all the line in each pixel, row after row.
+    pub fn lay(&self, tape: &mut Tape) {
+        let grid = self.grid.lock().unwrap_or_else(|e| e.into_inner());
+        let mut row = Vec::with_capacity(grid.w as usize);
+        for (r, line) in grid.len.chunks_exact(grid.w.max(1) as usize).enumerate() {
+            for (c, &len) in line.iter().enumerate() {
+                if len > 0 {
+                    let a = (len as f64 * (1.0 / STEPS) * self.job.weight).min(1.0) as f32 * self.job.alpha;
+                    if a > FAINT {
+                        row.push(Dab::new(grid.x0 + c as i32, grid.y0 + r as i32, a, self.job.rgb));
+                    }
+                }
+            }
+            tape.dabs(&row);
+            row.clear();
+        }
+    }
+}
+
+impl HairJob {
+    /// Walks the subpaths `verbs`, whose points in device space are given by `p`, and tells `to` the
+    /// length of line in each pixel.
+    #[inline(always)]
+    fn trace<L: Lengths>(&self, to: &mut L, verbs: &[Verb], p: impl Fn(usize) -> Point) {
         let edge = self.edge();
         let guard = Rect::new(edge[0] - 1.0, edge[1] - 1.0, edge[2] + 1.0, edge[3] + 1.0);
         let (mut start, mut cur) = (Point::new(0.0, 0.0), Point::new(0.0, 0.0));
@@ -362,18 +482,18 @@ impl HairJob {
             match v {
                 Verb::Move => {
                     to.flush();
-                    start = m.apply(p[i].x, p[i].y);
+                    start = p(i);
                     cur = start;
                     i += 1;
                 }
                 Verb::Line => {
-                    let q = m.apply(p[i].x, p[i].y);
+                    let q = p(i);
                     walk(cur, q, &edge, &mut |x, y, len| to.add(x, y, len));
                     cur = q;
                     i += 1;
                 }
                 Verb::Quad => {
-                    let (a, b) = (m.apply(p[i].x, p[i].y), m.apply(p[i + 1].x, p[i + 1].y));
+                    let (a, b) = (p(i), p(i + 1));
                     let mut at = cur;
                     flatten_quad(cur, a, b, &guard, TOLERANCE, &mut |x, y| {
                         let q = Point::new(x, y);
@@ -384,7 +504,7 @@ impl HairJob {
                     i += 2;
                 }
                 Verb::Cubic => {
-                    let (a, b, c) = (m.apply(p[i].x, p[i].y), m.apply(p[i + 1].x, p[i + 1].y), m.apply(p[i + 2].x, p[i + 2].y));
+                    let (a, b, c) = (p(i), p(i + 1), p(i + 2));
                     let mut at = cur;
                     flatten_cubic(cur, a, b, c, &guard, TOLERANCE, &mut |x, y| {
                         let q = Point::new(x, y);
@@ -410,14 +530,13 @@ impl Interp<'_> {
     pub(super) fn lod_ok(&self, stroke: bool) -> bool {
         let gs = &self.t.gs;
         let p = if stroke { &gs.stroke } else { &gs.fill };
-        gs.blend == Blend::Normal && gs.smask.is_none() && gs.clip.cov.is_none() && p.pattern.is_none() && self.t.hidden == 0 && self.t.canvas.can_dab()
+        gs.blend == Blend::Normal && gs.smask.is_none() && gs.clip.is_rect() && p.pattern.is_none() && self.t.hidden == 0 && self.t.canvas.can_dab()
     }
 
     /// Lays the path as ink if it is one small outline of straight sides: its area, on the pixels
     /// its box touches. Says whether it did.
     #[inline]
     pub(super) fn fill_tiny(&mut self, lim: IRect) -> bool {
-        let _p = h1_core::prof!("lod.fill");
         let path = &self.t.path;
         let n = path.pts.len();
         let v = &path.verbs;
@@ -452,30 +571,114 @@ impl Interp<'_> {
         true
     }
 
-    /// Lays the stroke of the path as ink if its line is far thinner than a pixel: in every pixel,
-    /// the length of line in it times its width. Says whether it did.
-    pub(super) fn stroke_hair(&mut self, lim: IRect) -> bool {
-        let _p = h1_core::prof!("lod.hair");
+    /// The same for an outline that never was the path: `at` is where it begins, and `ops` and `vals`
+    /// are the operators that follow and their operands. Says how many of each it took, if it did.
+    #[inline]
+    pub(super) fn fill_code(&mut self, at: [u64; 2], ops: &[u32], vals: &[u64]) -> Option<(usize, usize)> {
+        const LINE: u32 = op::LINE as u32 | 2 << 8 | NUMERIC;
+        const CURVE: u32 = op::CURVE as u32 | 6 << 8 | NUMERIC;
+        const CURVE_V: u32 = op::CURVE_V as u32 | 4 << 8 | NUMERIC;
+        const CURVE_Y: u32 = op::CURVE_Y as u32 | 4 << 8 | NUMERIC;
+        const CLOSE: u32 = op::CLOSE as u32 | NUMERIC;
+        const FILL: u32 = op::FILL as u32 | NUMERIC;
+        let m = &self.t.gs.ctm;
+        let (fx, fy) = (f64::from_bits(at[0]), f64::from_bits(at[1]));
+        // In device space from the first point on, as above.
+        let corner = |c: &[u64; 2]| {
+            let (x, y) = (f64::from_bits(c[0]) - fx, f64::from_bits(c[1]) - fy);
+            Point::new(x * m.a + y * m.c, x * m.b + y * m.d)
+        };
+        let cross = |a: Point, b: Point| a.x * b.y - b.x * a.y;
+        let (mut lo, mut hi) = ([0.0f64; 2], [0.0f64; 2]);
+        let mut grow = |p: Point| {
+            let d = [p.x, p.y];
+            for k in 0..2 {
+                lo[k] = if d[k] < lo[k] { d[k] } else { lo[k] };
+                hi[k] = if d[k] > hi[k] { d[k] } else { hi[k] };
+            }
+            hi[0] - lo[0] <= TINY_FILL && hi[1] - lo[1] <= TINY_FILL
+        };
+        let mut cur = Point::new(0.0, 0.0);
+        let (mut twice, mut round) = (0.0, 0.0);
+        let (mut used, mut sides) = (0, 0);
+        for &w in ops.get(..TINY_POINTS).unwrap_or(ops) {
+            let v = &vals[used..];
+            match w {
+                LINE => {
+                    let p = corner(v.first_chunk()?);
+                    if !grow(p) {
+                        return None;
+                    }
+                    twice += cross(cur, p);
+                    cur = p;
+                    used += 2;
+                }
+                CURVE | CURVE_V | CURVE_Y => {
+                    let n = if w == CURVE { 6 } else { 4 };
+                    let v = v.get(..n)?.as_chunks::<2>().0;
+                    let (a, b, c) = match w {
+                        CURVE => (corner(&v[0]), corner(&v[1]), corner(&v[2])),
+                        CURVE_V => (cur, corner(&v[0]), corner(&v[1])),
+                        _ => (corner(&v[0]), corner(&v[1]), corner(&v[1])),
+                    };
+                    if !(grow(a) && grow(b) && grow(c)) {
+                        return None;
+                    }
+                    round += 6.0 * cross(cur, a) + 3.0 * cross(cur, b) + cross(cur, c) + 3.0 * cross(a, b) + 3.0 * cross(a, c) + 6.0 * cross(b, c);
+                    cur = c;
+                    used += n;
+                }
+                CLOSE => {
+                    // Only the last side may be left out.
+                    if ops.get(sides + 1) != Some(&FILL) {
+                        return None;
+                    }
+                }
+                FILL => break,
+                _ => return None,
+            }
+            sides += 1;
+        }
+        if used == 0 || ops.get(sides) != Some(&FILL) || !self.lod_ok(false) {
+            return None;
+        }
+        let twice = twice + round * 0.1;
+        let at = m.apply(fx, fy);
+        if !(twice.is_finite() && at.x.is_finite() && at.y.is_finite()) {
+            return None;
+        }
+        let lim = self.reach();
+        let (alpha, rgb) = (self.t.gs.fill_alpha, self.t.gs.fill.rgb);
+        let ink = (twice.abs() * 0.5).min((hi[0] - lo[0]) * (hi[1] - lo[1]));
+        deposit(self.t.canvas.dabbing()?, &lim, [at.x + lo[0], at.y + lo[1], at.x + hi[0], at.y + hi[1]], ink, alpha, rgb);
+        Some((sides + 1, used))
+    }
+
+    /// How to lay the stroke of the path as ink, if its line is far thinner than a pixel: in every
+    /// pixel, the length of line in it times its width.
+    pub(super) fn hair_job(&self, lim: IRect) -> Option<HairJob> {
         let m = self.t.gs.ctm;
         let line = &self.t.gs.line;
         let (scale, max) = (m.mean_scale(), m.max_scale());
         let width = line.width * max;
         // Zero is the thinnest line of the device, not a thin one; dashes are for the stroker.
         if !(line.width > 0.0 && width <= HAIR && scale > 0.0 && max <= scale * 1.02) || !line.dash.is_empty() || !self.lod_ok(true) {
-            return false;
+            return None;
         }
-        let (alpha, rgb) = (self.t.gs.stroke_alpha, self.t.gs.stroke.rgb);
+        Some(HairJob { m, lim, weight: width, alpha: self.t.gs.stroke_alpha, rgb: self.t.gs.stroke.rgb })
+    }
+
+    /// Lays the stroke of the path as ink if [`Interp::hair_job`] says it can be. Says whether it did.
+    pub(super) fn stroke_hair(&mut self, lim: IRect) -> bool {
+        let _p = h1_core::prof!("lod.hair");
+        let Some(job) = self.hair_job(lim) else { return false };
         let path = &self.t.path;
         let Some(tape) = self.t.canvas.dabbing() else { return false };
-        let job = HairJob { m, lim, weight: width, alpha, rgb };
-        let threads = pool().threads();
-        if path.pts.len() < HAIR_SPLIT || threads < 2 {
+        if path.pts.len() < HAIR_SPLIT {
             job.lay(tape, &path.verbs, &path.pts);
             return true;
         }
-        // A long path, by several threads: parts that begin where a subpath does, a few at a time,
-        // each gathered pixel by pixel or, if its lines are far apart, on a tape of its own; then one
-        // after the other onto the tape, as if laid in order.
+        // A long path, by several threads: parts that begin where a subpath does.
         let mut parts: Vec<(usize, usize)> = vec![(0, 0)];
         let (mut i, mut last) = (0, 0);
         for (k, v) in path.verbs.iter().enumerate() {
@@ -491,39 +694,12 @@ impl Interp<'_> {
             };
         }
         parts.push((path.verbs.len(), path.pts.len()));
-        let part = |k: usize| {
+        let ink = HairInk::new(job);
+        pool().run(parts.len() - 1, |k| {
             let ((v0, p0), (v1, p1)) = (parts[k], parts[k + 1]);
-            (&path.verbs[v0..v1], &path.pts[p0..p1])
-        };
-        let mut at = 0;
-        while at + 1 < parts.len() {
-            let n = (parts.len() - 1 - at).min(threads * 4);
-            let gathered: Vec<Mutex<Option<Vec<Dab>>>> = (0..n).map(|_| Mutex::new(None)).collect();
-            pool().run(n, |k| {
-                let (verbs, pts) = part(at + k);
-                *gathered[k].lock().unwrap_or_else(|e| e.into_inner()) = job.gather(verbs, pts);
-            });
-            let gathered: Vec<Option<Vec<Dab>>> = gathered.into_iter().map(|g| g.into_inner().unwrap_or_else(|e| e.into_inner())).collect();
-            // Those whose lines are far apart.
-            let apart: Vec<usize> = (0..n).filter(|&k| gathered[k].is_none()).collect();
-            let sides: Vec<Mutex<Tape>> = apart.iter().map(|_| Mutex::new(tape.side())).collect();
-            pool().run(apart.len(), |j| {
-                let (verbs, pts) = part(at + apart[j]);
-                job.lay(&mut sides[j].lock().unwrap_or_else(|e| e.into_inner()), verbs, pts);
-            });
-            let mut sides = sides.into_iter();
-            for dabs in gathered {
-                match dabs {
-                    Some(dabs) => tape.dabs(&dabs),
-                    None => {
-                        if let Some(side) = sides.next() {
-                            tape.append(side.into_inner().unwrap_or_else(|e| e.into_inner()));
-                        }
-                    }
-                }
-            }
-            at += n;
-        }
+            ink.gather(&path.verbs[v0..v1], &mut path.pts[p0..p1].to_vec());
+        });
+        ink.lay(tape);
         true
     }
 
@@ -645,6 +821,58 @@ mod tests {
                 assert!((total - want).abs() < 1e-9, "{x0} {y0} {x1} {y1}: {total} {want}");
             }
         }
+    }
+
+    #[test]
+    fn the_cuts_of_a_path_do_not_show() {
+        // Short strokes near each other and all over the place, level, upright and slanted, closed and
+        // open, and curves: whole, and in parts of which some go to a grid of their own and some do not.
+        let mut path = Path::new();
+        let mut cuts = vec![(0, 0)];
+        let mut n = 1u64;
+        let mut some = |max: f64| {
+            n = n.wrapping_mul(0x5851f42d4c957f2d).wrapping_add(0x14057b7ef767814f);
+            (n >> 40) as f64 / (1u64 << 24) as f64 * max
+        };
+        for i in 0..6000 {
+            let near = i / 1000 % 2 == 0;
+            let (x, y) = if near { (30.0 + some(8.0), 20.0 + some(8.0)) } else { (some(130.0) - 10.0, some(130.0) - 10.0) };
+            match i % 4 {
+                0 => path.rect(x, y, some(3.0), some(3.0)),
+                1 => {
+                    path.move_to(x, y);
+                    path.line_to(x + some(5.0), y - some(2.0));
+                    path.line_to(x, y + some(1.0));
+                    path.close();
+                }
+                2 => {
+                    path.move_to(x, y);
+                    path.cubic_to(x + some(4.0), y, x, y + some(4.0), x + 1.0, y + 1.0);
+                }
+                _ => {
+                    path.move_to(x, y);
+                    path.line_to(x, y);
+                    path.line_to(x, y + some(9.0));
+                }
+            }
+            if i % 700 == 699 || some(100.0) < 1.0 {
+                cuts.push((path.verbs.len(), path.pts.len()));
+            }
+        }
+        cuts.push((path.verbs.len(), path.pts.len()));
+        let ink = |cuts: &[(usize, usize)]| {
+            let lim = IRect { x0: 3, y0: 0, x1: 100, y1: 90 };
+            let m = Matrix::new(0.9, 0.1, -0.1, 0.9, 2.0, 1.0);
+            let ink = HairInk::new(HairJob { m, lim, weight: 0.05, alpha: 1.0, rgb: [0.0; 3] });
+            for w in cuts.windows(2) {
+                ink.gather(&path.verbs[w[0].0..w[1].0], &mut path.pts[w[0].1..w[1].1].to_vec());
+            }
+            ink.grid.into_inner().unwrap().len
+        };
+        let whole = ink(&[cuts[0], cuts[cuts.len() - 1]]);
+        assert!(whole.iter().filter(|&&v| v > 0).count() > 5000);
+        assert!(cuts.len() > 40);
+        assert!(whole == ink(&cuts));
     }
 
     #[test]

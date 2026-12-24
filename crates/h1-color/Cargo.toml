@@ -1,0 +1,11 @@
+[package]
+name = "h1-color"
+description = "H1st0ry PDF: espacios de color y funciones"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+h1-core = { path = "../h1-core" }
+h1-ps = { path = "../h1-ps" }

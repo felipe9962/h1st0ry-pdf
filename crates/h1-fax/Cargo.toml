@@ -1,0 +1,9 @@
+
+[package]
+name = "h1-fax"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "From-scratch CCITT Group 3 (1D/2D) and Group 4 fax decoder for PDF /CCITTFaxDecode."
+
+[dependencies]

@@ -1,0 +1,7 @@
+
+[package]
+name = "h1-crypt"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "PDF Standard Security Handler decryption (revisions 2-6) and cryptographic primitives"

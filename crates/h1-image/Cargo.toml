@@ -1,0 +1,15 @@
+[package]
+name = "h1-image"
+description = "H1st0ry PDF: imágenes (decodificación, máscaras y remuestreo exacto por áreas)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+h1-core = { path = "../h1-core" }
+h1-color = { path = "../h1-color" }
+h1-fax = { path = "../h1-fax" }
+h1-jpeg = { path = "../h1-jpeg" }
+h1-jpx = { path = "../h1-jpx" }
+h1-jbig2 = { path = "../h1-jbig2" }

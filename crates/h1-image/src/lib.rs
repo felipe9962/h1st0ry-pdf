@@ -1,0 +1,233 @@
+//! PDF images: from an image XObject or an inline image to the pixels of any rectangle of it, at any size.
+//!
+//! Every output pixel is the exact average of the samples under it, each one converted to device RGB and
+//! weighted by its opacity and by the area that falls inside the pixel. Images whose samples do not fit in
+//! memory are decompressed, filtered and added up in pieces, by several threads, and never held whole.
+
+mod convert;
+mod paint;
+mod reduce;
+mod resident;
+mod source;
+mod stream;
+mod unfilter;
+
+use convert::Blend;
+use h1_core::doc::Document;
+use h1_core::object::{Dict, ObjRef, Object, Stream, StreamData};
+use h1_core::sys::pool;
+use paint::{Alpha, Canvas, Painter};
+use source::{Body, Layer, Role, Samples, expired};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+pub struct Image {
+    /// Samples across and down.
+    pub width: u32,
+    pub height: u32,
+    /// /ImageMask true: a one-bit stencil, painted with the current fill colour.
+    pub is_mask: bool,
+    /// /Interpolate.
+    pub interpolate: bool,
+    /// It has an /SMask, a /Mask (stencil or colour key), or opacity inside its JPEG 2000 data.
+    pub has_alpha: bool,
+    base: Layer,
+    mask: Option<Mask>,
+}
+
+struct Mask {
+    layer: Layer,
+    blend: Blend,
+}
+
+/// Premultiplied RGBA, row-major, top row first, four values per pixel, in device RGB from 0 to 1.
+/// The opacity is the fraction of the pixel covered by the image times that of the image there.
+pub struct Pixmap {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<f32>,
+}
+
+/// The largest pixmap, in pixels.
+const MAX_OUTPUT: u64 = 1 << 27;
+
+impl Image {
+    /// Reads the dictionary, the colour space and those of the mask. Nothing is decoded, but for the
+    /// headers of a codestream when the dictionary lacks the size. `None` if it cannot be drawn.
+    pub fn load(doc: &Document, stream: &Arc<Stream>, res: Option<&Dict>) -> Option<Image> {
+        let mut base = Layer::load(doc, stream, res, None)?;
+        let d = &stream.dict;
+        let is_mask = matches!(base.role, Role::Stencil { .. });
+        let mut mask = None;
+        if !is_mask {
+            let part = |key: &[u8], role: Role| match doc.resolve_key(d, key) {
+                Object::Stream(s) => Layer::load(doc, &s, res, Some(role)).map(|l| (l, s)),
+                _ => None,
+            };
+            if let Some((layer, s)) = part(b"SMask", Role::Opacity) {
+                let matte = doc.key_nums(&s.dict, b"Matte").and_then(|m| base.to_rgb(&m));
+                mask = Some(Mask { layer, blend: matte.map_or(Blend::Straight, Blend::Matte) });
+                base.in_data = 0;
+            } else if base.in_data == 0 {
+                mask = part(b"Mask", Role::Stencil { inverted: false })
+                    .map(|(layer, _)| Mask { layer, blend: Blend::Straight });
+            }
+        }
+        Some(Image {
+            width: base.width,
+            height: base.height,
+            is_mask,
+            interpolate: doc.resolve_key(d, b"Interpolate").as_bool() == Some(true),
+            has_alpha: mask.is_some() || base.in_data != 0 || base.has_key(),
+            base,
+            mask,
+        })
+    }
+
+    /// An inline image. `dict` has the keys and names as written, short or long; `data` is what lies
+    /// between ID and EI; named colour spaces are looked up in `res`.
+    pub fn load_inline(doc: &Document, dict: &Dict, data: &[u8], res: Option<&Dict>) -> Option<Image> {
+        const KEYS: [(&[u8], &[u8]); 9] = [
+            (b"BPC", b"BitsPerComponent"),
+            (b"CS", b"ColorSpace"),
+            (b"D", b"Decode"),
+            (b"DP", b"DecodeParms"),
+            (b"F", b"Filter"),
+            (b"H", b"Height"),
+            (b"IM", b"ImageMask"),
+            (b"I", b"Interpolate"),
+            (b"W", b"Width"),
+        ];
+        let mut full = Dict::new();
+        for (k, v) in dict.iter() {
+            match KEYS.iter().find(|(short, _)| *short == k.as_bytes()) {
+                Some((_, long)) if dict.contains(long) => {}
+                Some((_, long)) => full.insert(long, v.clone()),
+                None => full.insert(k.as_bytes(), v.clone()),
+            }
+        }
+        // Object number 0: these data are never encrypted on their own.
+        let id = ObjRef { num: 0, generation: 0 };
+        let stream = Stream { dict: full, data: StreamData::Owned(Arc::from(data)), id };
+        Image::load(doc, &Arc::new(stream), res)
+    }
+
+    /// Draws the rectangle `src = [x0, y0, x1, y1]` of the image as `w` × `h` pixels, each the exact
+    /// average of the image over its footprint. The rectangle is in samples, from the top left corner of
+    /// the first one, x to the right and y down, and may lie partly or wholly outside the image, where
+    /// there is nothing. `fill` is the colour for stencils. `None` if the image cannot be decoded, if
+    /// the rectangle or the size make no sense, or when `deadline` passes.
+    pub fn render(
+        &self,
+        doc: &Document,
+        src: [f64; 4],
+        w: u32,
+        h: u32,
+        fill: [f32; 3],
+        deadline: Option<Instant>,
+    ) -> Option<Pixmap> {
+        let [x0, y0, x1, y1] = src;
+        let sane = src.iter().all(|v| v.abs() < 1e15) && x0 < x1 && y0 < y1;
+        if !sane || w == 0 || h == 0 || w as u64 * h as u64 > MAX_OUTPUT || expired(deadline) {
+            return None;
+        }
+        let mut data: Vec<f32> = Vec::new();
+        let len = w as usize * h as usize * 4;
+        data.try_reserve_exact(len).ok()?;
+        data.resize(len, 0.0);
+        let mut out = Pixmap { width: w, height: h, data };
+        if x1 <= 0.0 || y1 <= 0.0 || x0 >= self.width as f64 || y0 >= self.height as f64 {
+            return Some(out);
+        }
+
+        // The same rectangle in samples of a layer, and how many of them go into a pixel.
+        let size = [self.width as f64, self.height as f64];
+        let inside = |s: &Samples<'_>| {
+            let k = [s.extent[0] / size[0], s.extent[1] / size[1]];
+            [x0 * k[0], y0 * k[1], x1 * k[0], y1 * k[1]]
+        };
+        let scale = |l: &Layer| {
+            let k = [l.width as f64 / size[0], l.height as f64 / size[1]];
+            ((x1 - x0) * k[0] / w as f64).min((y1 - y0) * k[1] / h as f64)
+        };
+        let base = self.base.samples(doc, scale(&self.base), deadline)?;
+        let base = base.samples();
+        let mask = self.mask.as_ref().and_then(|m| Some((m.layer.samples(doc, scale(&m.layer), deadline)?, m.blend)));
+        if expired(deadline) {
+            return None;
+        }
+
+        let rect = inside(base);
+        let painter = Painter::new(base, rect, w, h, fill);
+        let mut late = None;
+        let painter = match &mask {
+            Some((m, blend)) => {
+                let m = m.samples();
+                let whole = matches!(m.body, Body::Bytes(_));
+                if whole && m.same_grid(base) {
+                    painter.with_alpha(Alpha::Mask(m), *blend)
+                } else if whole && paint::can_cross(base, m, w, h) {
+                    painter.with_mask(m, rect, *blend)
+                } else {
+                    // Too much to match sample by sample: the average colour times the average opacity.
+                    late = Some(m);
+                    painter
+                }
+            }
+            None => match &base.alpha {
+                Some((a, true)) => painter.with_alpha(Alpha::Bytes(a), Blend::Done),
+                Some((a, false)) => painter.with_alpha(Alpha::Bytes(a), Blend::Straight),
+                None if base.conv.key.is_some() => painter.with_alpha(Alpha::Key, Blend::Straight),
+                None => painter,
+            },
+        };
+        paint(&painter, base, &mut out.data, deadline)?;
+        if let Some(m) = late {
+            let mut opacity: Vec<f32> = Vec::new();
+            opacity.try_reserve_exact(len).ok()?;
+            opacity.resize(len, 0.0);
+            let shade = Painter::new(m, inside(m), w, h, fill).opacity();
+            paint(&shade, m, &mut opacity, deadline)?;
+            let px = out.data.as_chunks_mut::<4>().0.iter_mut().zip(opacity.as_chunks::<4>().0);
+            for (i, (o, a)) in px.enumerate() {
+                let cov = shade.coverage(i % w as usize, i / w as usize) as f32;
+                let a = if cov > 0.0 { (a[3] / cov).min(1.0) } else { 0.0 };
+                *o = o.map(|v| v * a);
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Runs the rows of `s` through the painter.
+fn paint(p: &Painter<'_>, s: &Samples<'_>, out: &mut [f32], deadline: Option<Instant>) -> Option<()> {
+    let canvas = Canvas::new(p, out);
+    if p.rows().is_empty() {
+        return Some(());
+    }
+    if let Body::Flate { data, predictor } = &s.body {
+        return stream::run(p, s, data, predictor, &canvas, stream::Cuts::new(pool().threads()), deadline);
+    }
+    // Bands of output rows, each with the rows of samples that it needs.
+    let h = p.size().1;
+    let bands = if p.work() < 1 << 17 { 1 } else { h.min(4 * pool().threads()) };
+    let stop = AtomicBool::new(false);
+    pool().run(bands, |b| {
+        let cells = b * h / bands..(b + 1) * h / bands;
+        let mut worker = p.worker(cells.clone());
+        let mut tmp = Vec::new();
+        for y in p.needs(cells) {
+            if stop.load(Ordering::Relaxed) || expired(deadline) {
+                stop.store(true, Ordering::Relaxed);
+                return;
+            }
+            worker.push(y, s.row(y, &mut tmp), &mut |part| canvas.put(&part));
+        }
+        worker.finish(&mut |part| canvas.put(&part));
+    });
+    (!stop.into_inner()).then_some(())
+}
+
+#[cfg(test)]
+mod tests;

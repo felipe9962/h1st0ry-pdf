@@ -1,0 +1,8 @@
+[package]
+name = "h1-jpx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "From-scratch pure-Rust JPEG 2000 (ITU-T T.800 / ISO 15444-1) decoder"
+

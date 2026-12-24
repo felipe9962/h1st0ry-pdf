@@ -1,0 +1,395 @@
+//! Shadings: function-based, axial, radial and meshes.
+
+use std::sync::Arc;
+
+use h1_core::doc::Document;
+use h1_core::geom::{IRect, Matrix, Rect};
+use h1_core::object::{Dict, Object};
+use h1_core::sys::{SharedMut, pool};
+use h1_mesh::{Limits, MeshParams};
+
+use crate::canvas::Shader;
+use crate::color::ColorSpace;
+use crate::function::{Function, MAX_ARITY};
+use crate::tex::LayerShader;
+
+/// Entries of the colour table of a one-input shading.
+const LUT: usize = 1024;
+
+/// Pixels a shading may be evaluated over in one go.
+const MAX_AREA: i64 = 1 << 28;
+/// Points of a function-based shading worked out in one go.
+const FUNCTION_BLOCK: usize = 1 << 13;
+
+pub enum Kind {
+    Function { domain: [f64; 4], matrix: Matrix },
+    Axial { coords: [f64; 4], extend: [bool; 2] },
+    Radial { coords: [f64; 6], extend: [bool; 2] },
+    Mesh { params: MeshParams, data: Vec<u8> },
+}
+
+pub struct Shading {
+    pub kind: Kind,
+    pub cs: Arc<ColorSpace>,
+    pub func: Option<Function>,
+    /// Domain of the parametric variable (axial, radial, meshes with a function).
+    pub t: [f64; 2],
+    pub background: Option<[f32; 3]>,
+    pub bbox: Option<Rect>,
+}
+
+fn bools(doc: &Document, d: &Dict, key: &[u8]) -> [bool; 2] {
+    let o = doc.resolve_key(d, key);
+    let mut out = [false; 2];
+    if let Some(a) = o.as_array() {
+        for (i, v) in a.iter().take(2).enumerate() {
+            out[i] = doc.resolve(v).as_bool().unwrap_or(false);
+        }
+    }
+    out
+}
+
+impl Shading {
+    pub fn load(doc: &Document, obj: &Object, res: Option<&Dict>) -> Option<Shading> {
+        let obj = doc.resolve(obj);
+        let (dict, stream) = match &obj {
+            Object::Dict(d) => (&**d, None),
+            Object::Stream(s) => (&s.dict, Some(s)),
+            _ => return None,
+        };
+        let ty = doc.key_int(dict, b"ShadingType")?;
+        let cs = ColorSpace::load(doc, &doc.resolve_key(dict, b"ColorSpace"), res)?;
+        if cs.is_pattern() {
+            return None;
+        }
+        let ncomp = cs.ncomp();
+        let fobj = doc.resolve_key(dict, b"Function");
+        let func = if fobj.is_null() { None } else { Some(Function::load(doc, &fobj)?) };
+        // A function of the wrong number of variables cannot be evaluated along the shading: viewers
+        // paint nothing rather than guess.
+        let variables = if ty == 1 { 2 } else { 1 };
+        if func.as_ref().is_some_and(|f| f.n_in != variables) {
+            return None;
+        }
+        let background = doc.key_nums(dict, b"Background").map(|v| {
+            let c: Vec<f32> = v.iter().map(|x| *x as f32).collect();
+            cs.to_rgb(&c)
+        });
+        let bbox = doc.key_nums(dict, b"BBox").filter(|v| v.len() >= 4).map(|v| Rect::from_corners(v[0], v[1], v[2], v[3]));
+        let dom = doc.key_nums(dict, b"Domain").unwrap_or_default();
+        let mut t = [0.0, 1.0];
+        let kind = match ty {
+            1 => {
+                func.as_ref()?;
+                let d = if dom.len() >= 4 { [dom[0], dom[1], dom[2], dom[3]] } else { [0.0, 1.0, 0.0, 1.0] };
+                let matrix = doc.key_nums(dict, b"Matrix").and_then(|v| Matrix::from_slice(&v)).unwrap_or(Matrix::IDENTITY);
+                Kind::Function { domain: d, matrix }
+            }
+            2 | 3 => {
+                func.as_ref()?;
+                if dom.len() >= 2 {
+                    t = [dom[0], dom[1]];
+                }
+                let c = doc.key_nums(dict, b"Coords")?;
+                let extend = bools(doc, dict, b"Extend");
+                if ty == 2 {
+                    if c.len() < 4 {
+                        return None;
+                    }
+                    Kind::Axial { coords: [c[0], c[1], c[2], c[3]], extend }
+                } else {
+                    if c.len() < 6 {
+                        return None;
+                    }
+                    Kind::Radial { coords: [c[0], c[1], c[2], c[3], c[4], c[5]], extend }
+                }
+            }
+            4..=7 => {
+                let s = stream?;
+                let decode: Vec<f32> = doc.key_nums(dict, b"Decode")?.iter().map(|v| *v as f32).collect();
+                if func.is_some() && decode.len() >= 6 {
+                    t = [decode[4] as f64, decode[5] as f64];
+                }
+                let params = MeshParams {
+                    shading_type: ty as u8,
+                    bits_per_coordinate: doc.key_int(dict, b"BitsPerCoordinate").unwrap_or(0).clamp(0, 255) as u8,
+                    bits_per_component: doc.key_int(dict, b"BitsPerComponent").unwrap_or(0).clamp(0, 255) as u8,
+                    bits_per_flag: doc.key_int(dict, b"BitsPerFlag").unwrap_or(8).clamp(0, 255) as u8,
+                    vertices_per_row: doc.key_int(dict, b"VerticesPerRow").unwrap_or(0).clamp(0, u32::MAX as i64) as u32,
+                    decode,
+                    ncomp: if func.is_some() { 1 } else { ncomp },
+                };
+                Kind::Mesh { params, data: doc.stream_bytes(s) }
+            }
+            _ => return None,
+        };
+        if !(t[0].is_finite() && t[1].is_finite()) {
+            return None;
+        }
+        Some(Shading { kind, cs, func, t, background, bbox })
+    }
+
+    /// Colour of the given function inputs (or colour components when the
+    /// shading has no function).
+    fn color(&self, input: &[f64]) -> [f32; 3] {
+        let mut c = [0.0f32; MAX_ARITY];
+        let n = self.cs.ncomp().min(MAX_ARITY);
+        match &self.func {
+            Some(f) => {
+                let mut out = [0.0f64; MAX_ARITY];
+                f.eval(input, &mut out[..n]);
+                for i in 0..n {
+                    c[i] = out[i] as f32;
+                }
+            }
+            None => {
+                for i in 0..n {
+                    c[i] = input.get(i).copied().unwrap_or(0.0) as f32;
+                }
+            }
+        }
+        self.cs.to_rgb(&c[..n])
+    }
+
+    fn lut(&self) -> Vec<[f32; 3]> {
+        (0..LUT)
+            .map(|i| {
+                let t = self.t[0] + (self.t[1] - self.t[0]) * i as f64 / (LUT - 1) as f64;
+                self.color(&[t])
+            })
+            .collect()
+    }
+
+    /// A paint source for `region`; `m` maps shading space to device space.
+    /// With `pattern`, pixels the shading leaves out show its background.
+    pub fn shader(self: &Arc<Self>, m: &Matrix, region: IRect, pattern: bool) -> Option<Arc<dyn Shader>> {
+        if region.is_empty() {
+            return None;
+        }
+        let background = if pattern { self.background } else { None };
+        match &self.kind {
+            Kind::Axial { coords, extend } => {
+                let inv = m.invert()?;
+                Some(Arc::new(Gradient { sh: self.clone(), inv, lut: self.lut(), radial: None, axial: *coords, extend: *extend, background }))
+            }
+            Kind::Radial { coords, extend } => {
+                let inv = m.invert()?;
+                Some(Arc::new(Gradient { sh: self.clone(), inv, lut: self.lut(), radial: Some(*coords), axial: [0.0; 4], extend: *extend, background }))
+            }
+            Kind::Function { domain, matrix } => {
+                let inv = matrix.then(m).invert()?;
+                let binv = if self.bbox.is_some() { m.invert() } else { None };
+                let w = region.width() as usize;
+                let h = region.height() as usize;
+                if (w as i64) * (h as i64) > MAX_AREA {
+                    return None;
+                }
+                let mut data = vec![0.0f32; w * h * 4];
+                {
+                    let shared = SharedMut::new(&mut data[..]);
+                    let this = &**self;
+                    let domain = *domain;
+                    let n = this.cs.ncomp().min(MAX_ARITY);
+                    // A function of the right shape is given whole blocks of
+                    // points, which is what a calculator program wants.
+                    let many = this.func.as_ref().filter(|f| f.n_in == 2 && f.n_out == n && n > 0);
+                    if let Some(p) = many.and_then(|f| f.program()) {
+                        p.prepare();
+                    }
+                    let rows = (FUNCTION_BLOCK / w.max(1)).max(1);
+                    pool().run(h.div_ceil(rows), |block| {
+                        let (r0, r1) = (block * rows, ((block + 1) * rows).min(h));
+                        // SAFETY: each task writes only its own rows.
+                        let all = unsafe { shared.get() };
+                        let out = &mut all[r0 * w * 4..r1 * w * 4];
+                        let mut at: Vec<u32> = Vec::new();
+                        let mut xs: Vec<f64> = Vec::new();
+                        for (k, o) in out.chunks_exact_mut(4).enumerate() {
+                            let fx = (region.x0 + (k % w) as i32) as f64 + 0.5;
+                            let fy = (region.y0 + (r0 + k / w) as i32) as f64 + 0.5;
+                            let p = inv.apply(fx, fy);
+                            let mut inside = p.x >= domain[0] && p.x <= domain[1] && p.y >= domain[2] && p.y <= domain[3];
+                            if inside {
+                                if let (Some(b), Some(bi)) = (&this.bbox, &binv) {
+                                    let q = bi.apply(fx, fy);
+                                    inside = q.x >= b.x0 && q.x <= b.x1 && q.y >= b.y0 && q.y <= b.y1;
+                                }
+                            }
+                            if !inside {
+                                if let Some(bg) = background {
+                                    o.copy_from_slice(&[bg[0], bg[1], bg[2], 1.0]);
+                                }
+                            } else if many.is_some() {
+                                at.push(k as u32);
+                                xs.extend_from_slice(&[p.x, p.y]);
+                            } else {
+                                let c = this.color(&[p.x, p.y]);
+                                o.copy_from_slice(&[c[0], c[1], c[2], 1.0]);
+                            }
+                        }
+                        let Some(f) = many else { return };
+                        let mut ys = vec![0.0f64; at.len() * n];
+                        f.eval_many(&mut xs, &mut ys);
+                        let mut c = [0.0f32; MAX_ARITY];
+                        for (k, y) in at.iter().zip(ys.chunks_exact(n)) {
+                            for (c, y) in c.iter_mut().zip(y) {
+                                *c = *y as f32;
+                            }
+                            let c = this.cs.to_rgb(&c[..n]);
+                            let k = *k as usize * 4;
+                            out[k..k + 4].copy_from_slice(&[c[0], c[1], c[2], 1.0]);
+                        }
+                    });
+                }
+                Some(Arc::new(LayerShader { rect: region, data }))
+            }
+            Kind::Mesh { params, data } => {
+                let w = region.width() as usize;
+                let h = region.height() as usize;
+                if (w as i64) * (h as i64) > MAX_AREA {
+                    return None;
+                }
+                let to_device = [m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32];
+                let mesh = h1_mesh::decode(params, data, to_device, &Limits::default()).ok()?;
+                let nc = mesh.ncomp;
+                let mut vals = vec![0.0f32; w * h * nc];
+                let mut mask = vec![0u8; w * h];
+                h1_mesh::rasterize(&mesh, to_device, region.x0, region.y0, w, h, &mut vals, &mut mask);
+                let lut = if self.func.is_some() { self.lut() } else { Vec::new() };
+                let mut out = vec![0.0f32; w * h * 4];
+                let binv = if self.bbox.is_some() { m.invert() } else { None };
+                for i in 0..w * h {
+                    let o = &mut out[i * 4..i * 4 + 4];
+                    let mut inside = mask[i] != 0;
+                    if inside {
+                        if let (Some(b), Some(bi)) = (&self.bbox, &binv) {
+                            let q = bi.apply((region.x0 + (i % w) as i32) as f64 + 0.5, (region.y0 + (i / w) as i32) as f64 + 0.5);
+                            inside = q.x >= b.x0 && q.x <= b.x1 && q.y >= b.y0 && q.y <= b.y1;
+                        }
+                    }
+                    if inside {
+                        let v = &vals[i * nc..(i + 1) * nc];
+                        let c = if self.func.is_some() {
+                            lut_at(&lut, (v[0] as f64 - self.t[0]) / (self.t[1] - self.t[0]))
+                        } else {
+                            self.cs.to_rgb(v)
+                        };
+                        o.copy_from_slice(&[c[0], c[1], c[2], 1.0]);
+                    } else if let Some(bg) = background {
+                        o.copy_from_slice(&[bg[0], bg[1], bg[2], 1.0]);
+                    }
+                }
+                Some(Arc::new(LayerShader { rect: region, data: out }))
+            }
+        }
+    }
+}
+
+#[inline]
+fn lut_at(lut: &[[f32; 3]], s: f64) -> [f32; 3] {
+    let s = if s.is_nan() { 0.0 } else { s.clamp(0.0, 1.0) };
+    let f = s * (LUT - 1) as f64;
+    let i = (f as usize).min(LUT - 2);
+    let k = (f - i as f64) as f32;
+    let (a, b) = (lut[i], lut[i + 1]);
+    [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]
+}
+
+struct Gradient {
+    sh: Arc<Shading>,
+    /// Device space to shading space.
+    inv: Matrix,
+    lut: Vec<[f32; 3]>,
+    radial: Option<[f64; 6]>,
+    axial: [f64; 4],
+    extend: [bool; 2],
+    background: Option<[f32; 3]>,
+}
+
+impl Gradient {
+    /// Position along the gradient (0 at the start, 1 at the end), or `None`
+    /// where the shading does not paint.
+    #[inline]
+    fn param(&self, x: f64, y: f64) -> Option<f64> {
+        let s = match &self.radial {
+            None => {
+                let [x0, y0, x1, y1] = self.axial;
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let len = dx * dx + dy * dy;
+                if len > 0.0 { ((x - x0) * dx + (y - y0) * dy) / len } else { return None }
+            }
+            Some([x0, y0, r0, x1, y1, r1]) => {
+                // Circles centred at c0 + s·(c1 − c0) with radius r0 + s·(r1 − r0):
+                // the pixel takes the largest valid s whose circle passes through it.
+                let (dx, dy, dr) = (x1 - x0, y1 - y0, r1 - r0);
+                let (px, py) = (x - x0, y - y0);
+                let a = dx * dx + dy * dy - dr * dr;
+                let b = px * dx + py * dy + r0 * dr;
+                let c = px * px + py * py - r0 * r0;
+                let ok = |s: f64| -> bool {
+                    s.is_finite() && r0 + s * dr >= 0.0 && (s >= 0.0 || self.extend[0]) && (s <= 1.0 || self.extend[1])
+                };
+                if a.abs() < 1e-12 * (dx * dx + dy * dy + dr * dr).max(1e-300) {
+                    if b == 0.0 {
+                        return None;
+                    }
+                    let s = c / (2.0 * b);
+                    if ok(s) { s } else { return None }
+                } else {
+                    let disc = b * b - a * c;
+                    if disc < 0.0 {
+                        return None;
+                    }
+                    let q = disc.sqrt();
+                    let (s1, s2) = ((b + q) / a, (b - q) / a);
+                    let (hi, lo) = if s1 >= s2 { (s1, s2) } else { (s2, s1) };
+                    if ok(hi) {
+                        hi
+                    } else if ok(lo) {
+                        lo
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        };
+        if s < 0.0 {
+            if self.extend[0] { Some(0.0) } else { None }
+        } else if s > 1.0 {
+            if self.extend[1] { Some(1.0) } else { None }
+        } else if s.is_nan() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
+impl Shader for Gradient {
+    fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
+        let m = &self.inv;
+        let fy = y as f64 + 0.5;
+        let bbox = self.sh.bbox;
+        for (i, o) in out.chunks_exact_mut(4).enumerate() {
+            let fx = (x0 + i as i32) as f64 + 0.5;
+            let u = m.a * fx + m.c * fy + m.e;
+            let v = m.b * fx + m.d * fy + m.f;
+            let mut s = self.param(u, v);
+            if let Some(b) = &bbox {
+                if !(u >= b.x0 && u <= b.x1 && v >= b.y0 && v <= b.y1) {
+                    s = None;
+                }
+            }
+            match s {
+                Some(s) => {
+                    let c = lut_at(&self.lut, s);
+                    o.copy_from_slice(&[c[0], c[1], c[2], 1.0]);
+                }
+                None => match self.background {
+                    Some(bg) => o.copy_from_slice(&[bg[0], bg[1], bg[2], 1.0]),
+                    None => o.fill(0.0),
+                },
+            }
+        }
+    }
+}

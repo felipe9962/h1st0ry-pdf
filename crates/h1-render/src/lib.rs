@@ -1,0 +1,20 @@
+//! Page rendering: content interpreter, colour, images, shadings and the compositor.
+
+pub mod canvas;
+pub mod code;
+pub use h1_color::color;
+pub mod content;
+pub use h1_color::function;
+pub mod interp;
+pub mod page;
+pub use h1_ps as ps;
+pub mod region;
+pub mod rtl;
+pub mod shade;
+pub mod tape;
+pub mod tex;
+pub mod textpage;
+
+pub use page::{Fine, Rendered, Renderer};
+pub use region::PageFrame;
+pub use textpage::{PageText, TextChar, TextExtractor, TextLine};

@@ -1,0 +1,9 @@
+[package]
+name = "h1-brotli"
+description = "H1st0ry PDF: descodificador Brotli (RFC 7932) propio, para el filtro /BrotliDecode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

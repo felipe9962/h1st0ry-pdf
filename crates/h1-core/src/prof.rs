@@ -1,0 +1,200 @@
+//! Scope timers, to find where the time goes: `let _p = h1_core::prof!("name");` adds the time until
+//! the end of the scope to the slot of that line. With the `prof` feature off it all compiles to nothing.
+//! Times of scopes that run in several threads add up; nested scopes count in both.
+
+#[cfg(feature = "prof")]
+mod on {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Instant;
+
+    pub struct Slot {
+        name: &'static str,
+        ns: AtomicU64,
+        calls: AtomicU64,
+        listed: AtomicBool,
+    }
+
+    static SLOTS: Mutex<Vec<&'static Slot>> = Mutex::new(Vec::new());
+
+    pub struct Scope(&'static Slot, Instant);
+
+    impl Slot {
+        pub const fn new(name: &'static str) -> Slot {
+            Slot { name, ns: AtomicU64::new(0), calls: AtomicU64::new(0), listed: AtomicBool::new(false) }
+        }
+
+        #[inline]
+        pub fn enter(&'static self) -> Scope {
+            if !self.listed.swap(true, Ordering::Relaxed) {
+                if let Ok(mut v) = SLOTS.lock() {
+                    v.push(self);
+                }
+            }
+            Scope(self, Instant::now())
+        }
+    }
+
+    impl Drop for Scope {
+        #[inline]
+        fn drop(&mut self) {
+            self.0.ns.fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            self.0.calls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Writes the table to stderr, slowest first.
+    pub fn report() {
+        super::sampler::report();
+        let Ok(v) = SLOTS.lock() else { return };
+        let mut rows: Vec<(u64, u64, &str)> =
+            v.iter().map(|s| (s.ns.load(Ordering::Relaxed), s.calls.load(Ordering::Relaxed), s.name)).collect();
+        rows.sort_by(|a, b| b.0.cmp(&a.0));
+        for (ns, calls, name) in rows {
+            eprintln!("prof {:>10.3} ms {:>10} x  {}", ns as f64 / 1e6, calls, name);
+        }
+    }
+}
+
+/// A sampling profiler for the same builds: with `H1_SAMPLES=FILE` in the environment, where the
+/// program was each millisecond of processor time is written to FILE at the end, as offsets into the
+/// executable (`addr2line` names them).
+#[cfg(all(feature = "prof", target_os = "linux", target_arch = "x86_64"))]
+mod sampler {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const MOST: usize = 1 << 18;
+    /// Callers written with each sample (found only in builds that keep frame pointers).
+    const DEEP: usize = 8;
+    static PCS: [[AtomicUsize; DEEP]; MOST] = [const { [const { AtomicUsize::new(0) }; DEEP] }; MOST];
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+
+    const SIGPROF: i32 = 27;
+    const ITIMER_PROF: i32 = 2;
+    const SA_SIGINFO: i32 = 4;
+    const SA_RESTART: i32 = 0x1000_0000;
+    /// Where the instruction pointer is in the context a handler gets.
+    const RIP: usize = 40 + 16 * 8;
+    const RBP: usize = 40 + 10 * 8;
+    const RSP: usize = 40 + 15 * 8;
+
+    #[repr(C)]
+    struct Action {
+        handler: usize,
+        mask: [u64; 16],
+        flags: i32,
+        restorer: usize,
+    }
+
+    unsafe extern "C" {
+        fn sigaction(sig: i32, new: *const Action, old: *mut Action) -> i32;
+        fn setitimer(which: i32, new: *const [i64; 4], old: *mut [i64; 4]) -> i32;
+    }
+
+    extern "C" fn tick(_sig: i32, _info: *const u8, context: *const u8) {
+        let i = SEEN.fetch_add(1, Ordering::Relaxed);
+        if i < MOST {
+            // SAFETY: the kernel hands a context of this layout to a handler set with SA_SIGINFO.
+            let (pc, mut bp, sp) = unsafe {
+                (context.add(RIP).cast::<usize>().read(), context.add(RBP).cast::<usize>().read(), context.add(RSP).cast::<usize>().read())
+            };
+            PCS[i][0].store(pc, Ordering::Relaxed);
+            let mut low = sp;
+            for slot in &PCS[i][1..] {
+                // A frame pointer is a place in the stack above the last one.
+                if bp % 8 != 0 || bp < low || bp - sp > 1 << 20 {
+                    break;
+                }
+                // SAFETY: within the megabyte of stack above the stack pointer, which is mapped as far
+                // as the frames that are in use go; a register that only looks like a frame pointer
+                // can still fault, and this is only for measuring.
+                let (next, ret) = unsafe { ((bp as *const usize).read(), (bp as *const usize).add(1).read()) };
+                slot.store(ret, Ordering::Relaxed);
+                low = bp + 16;
+                bp = next;
+            }
+        }
+    }
+
+    pub fn start() {
+        if std::env::var_os("H1_SAMPLES").is_none() {
+            return;
+        }
+        let action = Action { handler: tick as *const () as usize, mask: [0; 16], flags: SA_SIGINFO | SA_RESTART, restorer: 0 };
+        let every = [0i64, 1000, 0, 1000];
+        // SAFETY: plain calls into the C library with arguments of the layout it expects.
+        unsafe {
+            sigaction(SIGPROF, &action, std::ptr::null_mut());
+            setitimer(ITIMER_PROF, &every, std::ptr::null_mut());
+        }
+    }
+
+    pub fn report() {
+        let Some(file) = std::env::var_os("H1_SAMPLES") else { return };
+        let off = [0i64; 4];
+        // SAFETY: as above.
+        unsafe {
+            setitimer(ITIMER_PROF, &off, std::ptr::null_mut());
+        }
+        // The executable is the first thing mapped. The whole map goes beside the samples, for
+        // those that fall in a library.
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        let base = usize::from_str_radix(maps.split('-').next().unwrap_or(""), 16).unwrap_or(0);
+        let mut beside = file.clone();
+        beside.push(".maps");
+        let _ = std::fs::write(beside, &maps);
+        let n = SEEN.load(Ordering::Relaxed).min(MOST);
+        let mut out = String::with_capacity(n * 10);
+        for pcs in &PCS[..n] {
+            for pc in pcs {
+                let pc = pc.load(Ordering::Relaxed);
+                if pc != 0 {
+                    out.push_str(&format!("{:x} ", pc.wrapping_sub(base)));
+                }
+            }
+            out.push('\n');
+        }
+        let _ = std::fs::write(file, out);
+    }
+}
+
+#[cfg(not(all(feature = "prof", target_os = "linux", target_arch = "x86_64")))]
+mod sampler {
+    pub fn start() {}
+    #[cfg(feature = "prof")]
+    pub fn report() {}
+}
+
+/// Starts whatever measures the whole run.
+pub fn start() {
+    sampler::start();
+}
+
+#[cfg(not(feature = "prof"))]
+mod on {
+    pub struct Slot;
+    pub struct Scope;
+
+    impl Slot {
+        pub const fn new(_name: &'static str) -> Slot {
+            Slot
+        }
+
+        #[inline(always)]
+        pub fn enter(&'static self) -> Scope {
+            Scope
+        }
+    }
+
+    pub fn report() {}
+}
+
+pub use on::{Scope, Slot, report};
+
+#[macro_export]
+macro_rules! prof {
+    ($name:literal) => {{
+        static SLOT: $crate::prof::Slot = $crate::prof::Slot::new($name);
+        SLOT.enter()
+    }};
+}

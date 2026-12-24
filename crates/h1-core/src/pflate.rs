@@ -1,0 +1,671 @@
+//! A deflate stream decoded by several threads, in order and in pieces.
+//!
+//! Deflate has no entry points, but a decoder can start at any block without knowing the 32 KiB before
+//! it (see `inflate`). The compressed data are cut in chunks, and
+//!
+//! * *guesses* look for a block near the beginning of a chunk and decode from there, with marks, to the
+//!   first block that starts in the next chunk;
+//! * the *chain* follows the stream in order. A guess that starts exactly where the chain has got to is
+//!   what the chain would have decoded, and is taken whole; any other is dropped, and the chain decodes
+//!   that stretch itself. So the result is always that of decoding in order;
+//! * each piece is then turned into bytes and given to `map`, on whatever thread is free, and what
+//!   `map` makes of it goes to `sink`, in order, on the calling thread.
+//!
+//! Memory stays bounded: no more than a few pieces per thread are alive at a time.
+
+use crate::inflate::{self, Inflater, MARK, Step, WINDOW};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Condvar, Mutex, MutexGuard};
+
+/// How the work is cut.
+#[derive(Clone, Copy, Debug)]
+pub struct Cuts {
+    pub threads: usize,
+    /// Compressed bytes in a chunk.
+    pub chunk: usize,
+    /// The most bytes in a piece decoded in order.
+    pub piece: usize,
+}
+
+impl Cuts {
+    pub fn new(threads: usize) -> Cuts {
+        Cuts { threads, chunk: 1 << 20, piece: 8 << 20 }
+    }
+}
+
+/// Compressed size from which several threads pay for themselves.
+pub const WORTH: usize = 4 << 20;
+
+/// How far into a chunk a block is looked for, in bits, and how many false ones are tried.
+const SEARCH: u64 = 256 << 13;
+const TRIES: usize = 8;
+/// Guesses in a row that come to nothing before giving up on them.
+const PATIENCE: usize = 8;
+/// A guess that decodes to more than this many times its chunk is left to the chain.
+const MOST_RATIO: usize = 64;
+/// Symbols that make an error in a guess one of the stream, and not of a false start.
+const TRUSTED: usize = 128 << 10;
+/// Room past the end of a piece: more than the longest match.
+const SLACK: usize = 640;
+
+/// What was decoded from a block found in a chunk.
+struct Guess {
+    start: u64,
+    end: u64,
+    step: Step,
+    /// `WINDOW` marks, then `len` symbols.
+    syms: Vec<u16>,
+    len: usize,
+}
+
+enum Slot {
+    Running,
+    Ready(Option<Guess>),
+}
+
+/// A piece before it is bytes.
+enum Raw {
+    /// With the bytes that came before it.
+    Marked(Guess, Vec<u8>),
+    Plain(Vec<u8>),
+}
+
+struct Chain<'a> {
+    /// Bit where the next piece starts, when no decoder is open.
+    pos: u64,
+    /// Chunk that piece ends in.
+    chunk: usize,
+    /// The last bytes decoded, `WINDOW` at most.
+    window: Vec<u8>,
+    seq: usize,
+    total: usize,
+    misses: usize,
+    /// A decoder stopped in the middle of the chunk.
+    open: Option<Box<Inflater<'a>>>,
+}
+
+struct State<'a, T> {
+    chain: Option<Box<Chain<'a>>>,
+    /// Chunk the chain is at.
+    chunk: usize,
+    slots: BTreeMap<usize, Slot>,
+    next_guess: usize,
+    raws: VecDeque<(usize, Raw)>,
+    outs: BTreeMap<usize, T>,
+    next_out: usize,
+    /// Pieces that left the chain and have not reached the sink.
+    in_flight: usize,
+    last_seq: Option<usize>,
+    ok: bool,
+    stop: bool,
+    spare: Vec<Vec<u16>>,
+}
+
+enum Task<'a, T> {
+    Sink(T),
+    Map(usize, Raw),
+    Chain(Box<Chain<'a>>, Option<Guess>),
+    Guess(usize, Option<Vec<u16>>),
+}
+
+/// Other work the threads of the pipeline take on: what the sink hands out to be done by whoever is
+/// free. The threads that are not the caller do it first, so that it does not pile up.
+pub trait Side: Sync {
+    /// Whether there is some.
+    fn waiting(&self) -> bool;
+    /// Does one piece of it, if there is one.
+    fn work(&self) -> bool;
+}
+
+struct Pipeline<'a, T, M> {
+    side: Option<&'a dyn Side>,
+    body: &'a [u8],
+    max: usize,
+    /// Bits in a chunk.
+    chunk: u64,
+    chunks: usize,
+    cuts: Cuts,
+    map: M,
+    state: Mutex<State<'a, T>>,
+    news: Condvar,
+}
+
+/// Decodes the raw deflate stream `body` (see `inflate::zlib_body`), `max` bytes of it at most, in
+/// pieces. `map` gets each piece and its number on some thread, and `sink` what `map` returned, in order,
+/// on this one; when it says `false` the rest is dropped. Returns whether the stream was complete and
+/// valid, and all of it was taken.
+pub fn inflate_map<T, M, S>(body: &[u8], max: usize, cuts: Cuts, map: M, sink: S) -> bool
+where
+    T: Send,
+    M: Fn(usize, Vec<u8>) -> T + Sync,
+    S: FnMut(T) -> bool,
+{
+    inflate_map_beside(body, max, cuts, map, sink, None)
+}
+
+/// [`inflate_map`] whose threads also do the work of `side`. What is left of it when the stream ends
+/// is for the caller.
+pub fn inflate_map_beside<T, M, S>(body: &[u8], max: usize, cuts: Cuts, map: M, mut sink: S, side: Option<&dyn Side>) -> bool
+where
+    T: Send,
+    M: Fn(usize, Vec<u8>) -> T + Sync,
+    S: FnMut(T) -> bool,
+{
+    let cuts = Cuts { threads: cuts.threads.max(1), chunk: cuts.chunk.max(1024), piece: cuts.piece.max(WINDOW) };
+    let chunk = cuts.chunk as u64 * 8;
+    let chunks = (body.len() as u64 * 8).div_ceil(chunk).max(1) as usize;
+    let p = Pipeline {
+        side,
+        body,
+        max,
+        chunk,
+        chunks,
+        cuts,
+        map,
+        state: Mutex::new(State {
+            chain: Some(Box::new(Chain {
+                pos: 0,
+                chunk: 0,
+                window: Vec::new(),
+                seq: 0,
+                total: 0,
+                misses: 0,
+                open: None,
+            })),
+            chunk: 0,
+            slots: BTreeMap::new(),
+            // Alone, there is nobody to guess ahead of the chain.
+            next_guess: if cuts.threads > 1 { 1 } else { chunks },
+            raws: VecDeque::new(),
+            outs: BTreeMap::new(),
+            next_out: 0,
+            in_flight: 0,
+            last_seq: None,
+            ok: true,
+            stop: false,
+            spare: Vec::new(),
+        }),
+        news: Condvar::new(),
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..cuts.threads {
+            // Fewer threads than wanted will do.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, || p.work(None));
+        }
+        p.work(Some(&mut sink));
+    });
+    let st = p.lock();
+    st.ok && !st.stop
+}
+
+/// The same for bytes that are already plain: `map` gets each piece of `piece` bytes and its number on
+/// some thread, and `sink` the piece and what `map` returned, in order, on this one; when it says
+/// `false` the rest is dropped. The pieces are cut anywhere. Returns whether all of them were taken.
+pub fn map_beside<T, M, S>(bytes: &[u8], piece: usize, threads: usize, map: M, mut sink: S, side: Option<&dyn Side>) -> bool
+where
+    T: Send,
+    M: Fn(usize, &[u8]) -> T + Sync,
+    S: FnMut(&[u8], T) -> bool,
+{
+    struct Plain<T> {
+        /// The next piece nobody has taken.
+        next: usize,
+        /// The next piece for the sink.
+        out: usize,
+        ready: BTreeMap<usize, T>,
+        stop: bool,
+    }
+    let piece = piece.max(1);
+    let n = bytes.len().div_ceil(piece);
+    let part = |i: usize| &bytes[i * piece..((i + 1) * piece).min(bytes.len())];
+    let state = Mutex::new(Plain { next: 0, out: 0, ready: BTreeMap::new(), stop: false });
+    let news = Condvar::new();
+    let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
+    // How far ahead of the sink the others go.
+    let ahead = 2 * threads.max(1) + 2;
+    /// Lets the others go when the caller is done, or when a thread panics.
+    struct Halt<'a, T>(&'a Mutex<Plain<T>>, &'a Condvar, bool);
+    impl<T> Drop for Halt<'_, T> {
+        fn drop(&mut self) {
+            if self.2 || std::thread::panicking() {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+                self.1.notify_all();
+            }
+        }
+    }
+    let mut all = true;
+    std::thread::scope(|scope| {
+        for _ in 1..threads.min(n) {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, || {
+                let _halt = Halt(&state, &news, false);
+                let mut st = lock();
+                while !st.stop {
+                    if st.next < n && st.next < st.out + ahead {
+                        let i = st.next;
+                        st.next += 1;
+                        drop(st);
+                        let t = map(i, part(i));
+                        st = lock();
+                        st.ready.insert(i, t);
+                        news.notify_all();
+                    } else if side.is_some_and(|s| s.waiting()) {
+                        drop(st);
+                        side.unwrap().work();
+                        st = lock();
+                    } else {
+                        // Side work comes without news.
+                        st = news.wait_timeout(st, std::time::Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
+                    }
+                }
+            });
+        }
+        let _halt = Halt(&state, &news, true);
+        let mut st = lock();
+        while st.out < n && !st.stop {
+            let i = st.out;
+            let t = if let Some(t) = st.ready.remove(&i) {
+                drop(st);
+                t
+            } else if st.next == i {
+                st.next += 1;
+                drop(st);
+                map(i, part(i))
+            } else {
+                st = news.wait(st).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let go = sink(part(i), t);
+            st = lock();
+            st.out += 1;
+            st.stop |= !go;
+            all &= go;
+            news.notify_all();
+        }
+        all &= st.out == n;
+    });
+    all
+}
+
+/// Makes the other threads stop if this one panics, instead of waiting for it.
+struct Alarm<'p, 'a, T, M>(&'p Pipeline<'a, T, M>);
+impl<T, M> Drop for Alarm<'_, '_, T, M> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.lock().stop = true;
+            self.0.news.notify_all();
+        }
+    }
+}
+
+/// What each symbol stands for, given the bytes before the place where decoding began.
+fn meanings(window: &[u8]) -> Box<[u8; 65536]> {
+    let mut t: Box<[u8; 65536]> = vec![0u8; 65536].into_boxed_slice().try_into().unwrap();
+    for (i, v) in t[..256].iter_mut().enumerate() {
+        *v = i as u8;
+    }
+    // A shorter window is the end of one that would begin before the data.
+    let at = MARK as usize + WINDOW - window.len();
+    t[at..at + window.len()].copy_from_slice(window);
+    t
+}
+
+/// The window after `syms`, which come after `window`.
+fn window_after(window: &[u8], syms: &[u16]) -> Vec<u8> {
+    let t = meanings(window);
+    let from = syms.len().saturating_sub(WINDOW);
+    let keep = (WINDOW - (syms.len() - from)).min(window.len());
+    let mut w = Vec::with_capacity(WINDOW);
+    w.extend_from_slice(&window[window.len() - keep..]);
+    w.extend(syms[from..].iter().map(|&m| t[m as usize]));
+    w
+}
+
+impl<'a, T, M> Pipeline<'a, T, M> {
+    fn lock(&self) -> MutexGuard<'_, State<'a, T>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl<'a, T, M> Pipeline<'a, T, M>
+where
+    T: Send,
+    M: Fn(usize, Vec<u8>) -> T + Sync,
+{
+    /// Bit where a chunk ends.
+    fn end_of(&self, chunk: usize) -> u64 {
+        if chunk + 1 >= self.chunks { u64::MAX } else { (chunk as u64 + 1) * self.chunk }
+    }
+
+    fn work(&self, mut sink: Option<&mut dyn FnMut(T) -> bool>) {
+        let _alarm = Alarm(self);
+        let mut st = self.lock();
+        loop {
+            if st.stop || st.last_seq.is_some_and(|l| st.next_out > l) {
+                drop(st);
+                self.news.notify_all();
+                return;
+            }
+            // Asked with the lock held: whoever hands out side work takes the lock before telling.
+            let side = self.side.filter(|s| s.waiting());
+            if let Some(s) = side.filter(|_| sink.is_none()) {
+                drop(st);
+                s.work();
+                st = self.lock();
+                continue;
+            }
+            let Some(task) = self.pick(&mut st, sink.is_some()) else {
+                if let Some(s) = side {
+                    drop(st);
+                    s.work();
+                    st = self.lock();
+                } else {
+                    let _p = crate::prof!("pflate.idle");
+                    st = self.news.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                continue;
+            };
+            match task {
+                Task::Sink(t) => {
+                    drop(st);
+                    let go = sink.as_mut().is_some_and(|s| s(t));
+                    st = self.lock();
+                    st.next_out += 1;
+                    st.in_flight -= 1;
+                    st.stop |= !go;
+                }
+                Task::Map(seq, raw) => {
+                    drop(st);
+                    let (bytes, spare) = match raw {
+                        Raw::Plain(b) => (b, None),
+                        Raw::Marked(g, window) => {
+                            let _p = crate::prof!("pflate.bytes");
+                            let t = meanings(&window);
+                            let b: Vec<u8> = g.syms[WINDOW..WINDOW + g.len].iter().map(|&m| t[m as usize]).collect();
+                            (b, Some(g.syms))
+                        }
+                    };
+                    let out = (self.map)(seq, bytes);
+                    st = self.lock();
+                    st.outs.insert(seq, out);
+                    st.spare.extend(spare);
+                }
+                Task::Chain(mut chain, guess) => {
+                    drop(st);
+                    let seq = chain.seq;
+                    let (raw, last, ok, wasted) = {
+                        let _p = crate::prof!("pflate.follow");
+                        self.follow(&mut chain, guess)
+                    };
+                    st = self.lock();
+                    st.spare.extend(wasted);
+                    st.in_flight += 1;
+                    st.raws.push_back((seq, raw));
+                    st.ok &= ok;
+                    st.chunk = chain.chunk;
+                    // Guesses for chunks left behind.
+                    let ahead = st.slots.split_off(&chain.chunk);
+                    for (_, slot) in std::mem::replace(&mut st.slots, ahead) {
+                        if let Slot::Ready(Some(g)) = slot {
+                            st.spare.push(g.syms);
+                        }
+                    }
+                    if last {
+                        st.last_seq = Some(seq);
+                        st.next_guess = self.chunks;
+                        st.slots.clear();
+                    } else {
+                        if chain.misses >= PATIENCE {
+                            st.next_guess = self.chunks;
+                        }
+                        st.next_guess = st.next_guess.max(chain.chunk);
+                        st.chain = Some(chain);
+                    }
+                }
+                Task::Guess(c, spare) => {
+                    drop(st);
+                    let got = {
+                        let _p = crate::prof!("pflate.guess");
+                        self.guess(c, spare)
+                    };
+                    st = self.lock();
+                    if st.last_seq.is_none() && c >= st.chunk {
+                        st.slots.insert(c, Slot::Ready(got));
+                    } else if let Some(g) = got {
+                        st.spare.push(g.syms);
+                    }
+                }
+            }
+            self.news.notify_all();
+        }
+    }
+
+    /// The most urgent thing to do: what frees memory first.
+    fn pick(&self, st: &mut State<'a, T>, caller: bool) -> Option<Task<'a, T>> {
+        if caller && let Some(t) = st.outs.remove(&st.next_out) {
+            return Some(Task::Sink(t));
+        }
+        if let Some((seq, raw)) = st.raws.pop_front() {
+            return Some(Task::Map(seq, raw));
+        }
+        if st.in_flight < self.cuts.threads + 2
+            && let Some(chain) = &st.chain
+        {
+            let c = chain.chunk;
+            let open = chain.open.is_some();
+            if open || c == 0 || !matches!(st.slots.get(&c), Some(Slot::Running)) {
+                let mut chain = st.chain.take()?;
+                let mut guess = None;
+                if !open && c > 0 {
+                    match st.slots.remove(&c) {
+                        Some(Slot::Ready(g)) => {
+                            chain.misses += g.is_none() as usize;
+                            guess = g;
+                        }
+                        // Nobody will look at it any more.
+                        _ => st.next_guess = st.next_guess.max(c + 1),
+                    }
+                }
+                return Some(Task::Chain(chain, guess));
+            }
+        }
+        if st.last_seq.is_none() && st.next_guess < self.chunks && st.slots.len() < self.cuts.threads + 1 {
+            let c = st.next_guess;
+            st.next_guess += 1;
+            st.slots.insert(c, Slot::Running);
+            return Some(Task::Guess(c, st.spare.pop()));
+        }
+        None
+    }
+
+    /// Decodes from the first block that seems to begin in a chunk to the first one that begins after it.
+    fn guess(&self, c: usize, spare: Option<Vec<u16>>) -> Option<Guess> {
+        let from = c as u64 * self.chunk;
+        let to = (from + self.chunk).min(from + SEARCH);
+        let stop = self.end_of(c);
+        let mut syms = spare.unwrap_or_default();
+        let most = WINDOW + self.cuts.chunk.saturating_mul(MOST_RATIO);
+        let want = (WINDOW + self.cuts.chunk.saturating_mul(6)).min(most);
+        if syms.len() < want {
+            syms.resize(want, 0);
+        }
+        let mut at = from;
+        for _ in 0..TRIES {
+            let start = inflate::find_block(self.body, at, to)?;
+            for (i, m) in syms[..WINDOW].iter_mut().enumerate() {
+                *m = MARK + i as u16;
+            }
+            let mut inf = Inflater::at_bit(self.body, start);
+            let mut op = WINDOW;
+            let step = loop {
+                let step = inf.run_marked(&mut syms, &mut op, stop);
+                if step != Step::OutputFull || syms.len() >= most {
+                    break step;
+                }
+                let n = (syms.len() * 2).min(most);
+                syms.resize(n, 0);
+            };
+            if step == Step::OutputFull {
+                // Too much to hold at once: the chain does it in pieces.
+                return None;
+            }
+            let len = op - WINDOW;
+            if step != Step::Error || len > TRUSTED {
+                return Some(Guess { start, end: inf.bit_pos(), step, syms, len });
+            }
+            // Not a block after all.
+            at = start + 1;
+        }
+        None
+    }
+
+    /// Takes the chain one piece further: the piece, whether it is the last one and whether the stream is
+    /// still good, and the symbols of a guess that was of no use.
+    fn follow(&self, ch: &mut Chain<'a>, guess: Option<Guess>) -> (Raw, bool, bool, Option<Vec<u16>>) {
+        let stop = self.end_of(ch.chunk);
+        let room = self.max - ch.total.min(self.max);
+        let mut wasted = None;
+        ch.seq += 1;
+        if let Some(mut g) = guess {
+            if ch.open.is_none() && g.start == ch.pos {
+                // It decoded what comes next.
+                ch.misses = 0;
+                let mut last = g.step != Step::Boundary;
+                let mut ok = g.step != Step::Error;
+                if g.len > room {
+                    g.len = room;
+                    (last, ok) = (true, false);
+                }
+                let window = window_after(&ch.window, &g.syms[WINDOW..WINDOW + g.len]);
+                let before = std::mem::replace(&mut ch.window, window);
+                ch.pos = g.end;
+                ch.chunk += 1;
+                ch.total += g.len;
+                return (Raw::Marked(g, before), last, ok, None);
+            }
+            ch.misses += 1;
+            wasted = Some(g.syms);
+        }
+        let mut inf = ch.open.take().unwrap_or_else(|| Box::new(Inflater::at_bit(self.body, ch.pos)));
+        let pre = ch.window.len();
+        // The decoder stops short of the end when a whole match does not fit: with some slack, it always
+        // gets somewhere.
+        let mut buf = vec![0u8; pre + self.cuts.piece.min(room) + SLACK];
+        buf[..pre].copy_from_slice(&ch.window);
+        let mut op = pre;
+        let mut step = inf.run_until(&mut buf, &mut op, stop);
+        if op - pre > room || (op - pre == room && step != Step::Done) {
+            (op, step) = (pre + room, Step::OutputFull);
+        }
+        buf.truncate(op);
+        ch.window = buf[op.saturating_sub(WINDOW)..].to_vec();
+        buf.drain(..pre);
+        ch.total += buf.len();
+        let (last, ok) = match step {
+            Step::Done => (true, true),
+            Step::Error => (true, false),
+            Step::Boundary => {
+                ch.pos = inf.bit_pos();
+                ch.chunk += 1;
+                (false, true)
+            }
+            Step::OutputFull if ch.total >= self.max => (true, false),
+            Step::OutputFull => {
+                ch.open = Some(inf);
+                (false, true)
+            }
+        };
+        (Raw::Plain(buf), last, ok, wasted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inflate::tests::sample;
+
+    fn decode(z: &[u8], max: usize, cuts: Cuts) -> (Vec<u8>, bool, usize) {
+        let mut out = Vec::new();
+        let mut seqs = Vec::new();
+        let ok = inflate_map(
+            z,
+            max,
+            cuts,
+            |seq, bytes| (seq, bytes),
+            |(seq, bytes)| {
+                seqs.push(seq);
+                out.extend_from_slice(&bytes);
+                true
+            },
+        );
+        assert!(seqs.iter().enumerate().all(|(i, &s)| i == s));
+        (out, ok, seqs.len())
+    }
+
+    #[test]
+    fn same_as_in_order() {
+        for (i, matches) in [0u32, 60, 200, 254].into_iter().enumerate() {
+            let (z, plain, _) = sample(31 + i as u32, 60, 3000, matches);
+            for threads in [1, 2, 4, 7] {
+                for chunk in [1024, 3000, 20_000, 1 << 20] {
+                    for piece in [WINDOW, 100_000] {
+                        let (out, ok, _) = decode(&z, 1 << 30, Cuts { threads, chunk, piece });
+                        assert!(ok && out == plain, "{matches} {threads} {chunk} {piece}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guesses_are_taken() {
+        let (z, plain, _) = sample(3, 80, 3000, 180);
+        let (out, ok, pieces) = decode(&z, 1 << 30, Cuts { threads: 4, chunk: 4096, piece: 1 << 30 });
+        assert!(ok && out == plain);
+        // Had the chain decoded it all, there would be a piece per chunk at most; guesses make as many.
+        assert!(pieces > z.len() / 4096 / 2, "{pieces}");
+    }
+
+    #[test]
+    fn capped_truncated_and_stopped() {
+        let (z, plain, _) = sample(8, 40, 3000, 200);
+        for threads in [1, 3] {
+            let cuts = Cuts { threads, chunk: 2048, piece: 50_000 };
+            let (out, ok, _) = decode(&z, 70_001, cuts);
+            assert!(!ok && out == plain[..70_001]);
+            let (out, ok, _) = decode(&z[..z.len() / 2], 1 << 30, cuts);
+            assert!(!ok && plain.starts_with(&out) && out.len() > plain.len() / 3);
+            let mut n = 0;
+            let ok = inflate_map(
+                &z,
+                1 << 30,
+                cuts,
+                |_, b| b,
+                |_| {
+                    n += 1;
+                    n < 3
+                },
+            );
+            assert!(!ok && n == 3);
+            let (out, ok, _) = decode(&[], 1 << 30, cuts);
+            assert!(!ok && out.is_empty());
+        }
+    }
+
+    #[test]
+    fn garbage() {
+        let mut x = 99u32;
+        for len in [0usize, 1, 7, 100, 5000, 40_000] {
+            let v: Vec<u8> = (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect();
+            let (plain, _) = inflate::inflate(&v, false, 0, 1 << 20);
+            let (out, _, _) = decode(&v, 1 << 20, Cuts { threads: 3, chunk: 1024, piece: WINDOW });
+            assert!(out == plain, "{len}");
+        }
+    }
+}

@@ -132,8 +132,9 @@ con dos semillas de pruebas y el corpus de pdf.js:
 | Eje | Resultado |
 |---|---|
 | Monstruos | las 16 sesiones dentro del límite, con sus testigos |
-| Conformidad | 56 de 56 |
-| Estabilidad (PDFs hostiles) | 187 de 187 sin caerse ni colgarse |
+| Conformidad | 68 de 68, con las siete rejillas de JBIG2 enteras |
+| Estabilidad | los 58 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
+| Páginas corrientes | 144 de 144 |
 | PDFs reales (pdf.js, 816 páginas con consenso) | 811 como los lectores maduros |
 | ARM64 (binario estático bajo QEMU) | los mismos píxeles que en x86-64 en 18 páginas de los monstruos |
 

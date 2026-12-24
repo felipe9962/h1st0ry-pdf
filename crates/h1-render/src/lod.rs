@@ -29,7 +29,7 @@ const TINY_FILL: f64 = 1.0;
 /// Points of an outline that may be laid as ink.
 const TINY_POINTS: usize = 40;
 /// A stroke is laid as ink along its path when it is no wider than this, in pixels.
-const HAIR: f64 = 1.0 / 16.0;
+pub(crate) const HAIR: f64 = 1.0 / 16.0;
 /// Points from which the stroke of a path is laid by several threads, and those of each part.
 const HAIR_SPLIT: usize = 1 << 15;
 const HAIR_PART: usize = 1 << 15;

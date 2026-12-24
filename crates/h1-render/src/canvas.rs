@@ -629,6 +629,46 @@ impl Canvas {
         }
     }
 
+    /// Paints a fill and the stroke of the same path as the one object they are (ISO 32000-2,
+    /// 11.7.4.4): under the stroke only the stroke shows, over what was there before, however
+    /// much it lets through. Both of plain colour, laid the usual way and with no soft mask: then
+    /// laying the two one after the other gives just that if the fill is first made thinner
+    /// under the stroke (see [`Cov::under_rows`]), and no group is needed.
+    pub fn fill_both(&mut self, fill: Mask, stroke: Mask, clip: &Clip, pf: &Paint<'_>, ps: &Paint<'_>) {
+        if fill.is_empty() {
+            return self.fill_mask(stroke, clip, ps);
+        }
+        if stroke.is_empty() {
+            return self.fill_mask(fill, clip, pf);
+        }
+        let cov = |m: Mask| match m {
+            Mask::Cov(c) => c,
+            Mask::Shape(s) => {
+                let b = s.bounds();
+                s.rows(&mut h1_core::raster::Scratch::default(), b.y0, b.y1)
+            }
+        };
+        let (under, over) = match (fill, stroke) {
+            (Mask::Shape(f), Mask::Shape(s)) if self.tape.is_some() => return self.tape.as_mut().unwrap().both(f, s, clip, pf, ps),
+            (f, s) => (cov(f), cov(s)),
+        };
+        self.fill_covs(Some(under), Some(over), clip, pf, ps);
+    }
+
+    /// [`Canvas::fill_both`] with the coverage of each, if it has any.
+    pub fn fill_covs(&mut self, under: Option<Cov>, over: Option<Cov>, clip: &Clip, pf: &Paint<'_>, ps: &Paint<'_>) {
+        match (under, over) {
+            (Some(f), Some(s)) => {
+                let f = Cov::under_rows(&f, &s, ps.alpha.clamp(0.0, 1.0), f.y0, f.y1());
+                self.fill(&f, clip, pf);
+                self.fill(&s, clip, ps);
+            }
+            (Some(f), None) => self.fill(&f, clip, pf),
+            (None, Some(s)) => self.fill(&s, clip, ps),
+            (None, None) => {}
+        }
+    }
+
     /// Paints `cov` (already limited to `clip.rect`) through the clip.
     pub fn fill(&mut self, cov: &Cov, clip: &Clip, p: &Paint<'_>) {
         if let Some(t) = &mut self.tape {

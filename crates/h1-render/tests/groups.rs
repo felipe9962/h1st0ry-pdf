@@ -1,4 +1,4 @@
-//! Transparency groups inside knockout groups.
+//! Transparency groups inside knockout groups, and what is painted as one.
 
 use h1_core::doc::Document;
 use h1_render::{Fine, Renderer};
@@ -78,4 +78,53 @@ fn a_plain_form_in_a_knockout_group_is_each_of_its_marks() {
         assert!(near(at(50, 50), BLUE), "{outer} {:?}", at(50, 50));
         assert!(near(at(20, 20), RED), "{outer} {:?}", at(20, 20));
     }
+}
+
+/// A page of 100 by 100 points with a red square filled and stroked in blue at once, 20 points
+/// wide, under the graphics state `gs`.
+fn filled_and_stroked(gs: &str) -> impl Fn(usize, usize) -> [u8; 3] + use<> {
+    let content = "/G gs 1 0 0 rg 0 0 1 RG 20 w 20 20 60 60 re B";
+    let pdf = format!(
+        "%PDF-1.7
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents 4 0 R/Resources<</ExtGState<</G<<{gs}>>>>>>>>endobj
+4 0 obj<</Length {}>>stream
+{content}
+endstream endobj
+trailer<</Root 1 0 R>>
+%%EOF",
+        content.len(),
+    );
+    let mut renderer = Renderer::new(Document::from_bytes(pdf.into_bytes()).unwrap());
+    renderer.fine = Fine::Never;
+    let image = renderer.render(0, 100, None).unwrap();
+    move |x, y| {
+        let at = ((99 - y) * image.width + x) * 3;
+        [image.rgb[at], image.rgb[at + 1], image.rgb[at + 2]]
+    }
+}
+
+#[test]
+fn a_path_filled_and_stroked_at_once_is_one_thing_painted() {
+    // Where the stroke falls on the fill only the stroke shows, over what was there before.
+    let at = filled_and_stroked("/CA 0.5/ca 0.5");
+    assert!(near(at(50, 50), RED), "{:?}", at(50, 50));
+    assert!(near(at(15, 50), BLUE), "{:?}", at(15, 50));
+    assert!(near(at(25, 50), BLUE), "{:?}", at(25, 50));
+    assert!(near(at(50, 75), BLUE), "{:?}", at(50, 75));
+    assert_eq!(at(5, 5), [255, 255, 255]);
+    // With another blend mode too: each of the two against the page, not against the other.
+    let at = filled_and_stroked("/CA 0.5/ca 0.5/BM/Multiply");
+    assert!(near(at(50, 50), RED), "{:?}", at(50, 50));
+    assert!(near(at(25, 50), BLUE), "{:?}", at(25, 50));
+    // A stroke that lets nothing through hides the fill as it always did.
+    let at = filled_and_stroked("/ca 0.5");
+    assert!(near(at(50, 50), RED), "{:?}", at(50, 50));
+    assert!(near(at(25, 50), [0, 0, 255]), "{:?}", at(25, 50));
+    assert!(near(at(15, 50), [0, 0, 255]), "{:?}", at(15, 50));
+    // And one that cannot be seen leaves a hole in it.
+    let at = filled_and_stroked("/CA 0/ca 0.5");
+    assert!(near(at(50, 50), RED), "{:?}", at(50, 50));
+    assert_eq!(at(25, 50), [255, 255, 255]);
 }

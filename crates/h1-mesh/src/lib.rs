@@ -18,18 +18,27 @@ mod raster;
 #[cfg(test)]
 mod testutil;
 
-pub use decode::decode;
-pub use raster::rasterize;
+pub use decode::{decode, decode_on};
+pub use raster::{Placed, rasterize};
 
 use std::fmt;
+
+/// Something that calls a function with every number below another, on as many threads as it likes,
+/// and returns when all of them are done.
+pub type Each<'a> = &'a (dyn Fn(usize, &(dyn Fn(usize) + Sync)) + 'a);
+
+/// An [`Each`] of a single thread.
+pub(crate) fn in_order(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    (0..n).for_each(f);
+}
 
 /// Largest number of colour values per vertex that [`decode`] accepts.
 pub const MAX_COMPONENTS: usize = 32;
 
-/// Hard cap on the number of floats that [`decode`] stores in [`Mesh::verts`] (256 MiB), on top of
+/// Hard cap on the number of floats that [`decode`] stores in [`Mesh::verts`] (1 GiB), on top of
 /// [`Limits::max_triangles`]. A mesh that needs more is tessellated more coarsely (types 6 and 7)
 /// and, if that is not enough, truncated.
-pub const MAX_VERTEX_FLOATS: usize = 1 << 26;
+pub const MAX_VERTEX_FLOATS: usize = 1 << 28;
 
 /// What the shading dictionary says (the caller extracts it).
 #[derive(Clone, Debug)]
@@ -55,15 +64,16 @@ pub struct MeshParams {
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Output triangles (after tessellation). Patch meshes that would exceed it are tessellated
-    /// more coarsely; what still does not fit is dropped from the end of the mesh.
+    /// more coarsely; what still does not fit is dropped from the end of the mesh. Lattices, whose
+    /// triangles take no room, are bounded by their vertices alone.
     pub max_triangles: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        // Triangle meshes grow with the data, so this only stops absurd files; the density of patch
-        // meshes has a lower target of its own (see `patch::TARGET_TRIANGLES`).
-        Limits { max_triangles: 8_000_000 }
+        // Triangle meshes grow with the data, so this only stops absurd files (it is 1 GB); the
+        // density of patch meshes has a lower target of its own (see `patch::TARGET_TRIANGLES`).
+        Limits { max_triangles: 1 << 26 }
     }
 }
 
@@ -73,7 +83,24 @@ impl Default for Limits {
 pub struct Mesh {
     pub ncomp: usize,
     pub verts: Vec<f32>,
+    /// The corners of each triangle. Empty in a lattice.
     pub tris: Vec<[u32; 3]>,
+    /// Vertices in each row of a lattice, or 0 if this is not one. Each cell between two rows and
+    /// two columns, row by row, is two triangles, V(i,j) V(i,j+1) V(i+1,j) and then V(i,j+1)
+    /// V(i+1,j) V(i+1,j+1), as long as there are vertices for them.
+    pub per_row: usize,
+}
+
+impl Mesh {
+    /// How many vertices there are.
+    pub fn vertices(&self) -> usize {
+        self.ncomp.checked_add(2).map_or(0, |stride| self.verts.len() / stride)
+    }
+
+    /// There is nothing to paint.
+    pub fn is_empty(&self) -> bool {
+        self.tris.is_empty() && (self.per_row < 2 || self.vertices() < self.per_row + 2)
+    }
 }
 
 /// The parameters are unusable. Problems in the data are never reported as errors.

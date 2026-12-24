@@ -6,7 +6,7 @@ use h1_core::doc::PageInfo;
 use h1_core::error::{Error, Result};
 use h1_core::geom::{IRect, Matrix, Rect};
 
-use crate::page::{Rendered, Renderer, fit};
+use crate::page::{Pass, Rendered, Renderer, fit};
 
 /// Largest side of the page a region can be cut from.
 pub const MAX_REGION_SIDE: u32 = 1 << 18;
@@ -95,7 +95,7 @@ impl Renderer {
         }
         // Whole pixels, so everything lands on the same fractions of a pixel as in the full page.
         let ctm = frame.pixel_matrix(side).then(&Matrix::translate(-f64::from(r.x0), -f64::from(r.y0)));
-        let (partial, canvas) = self.draw(&page, rw, rh, ctm, 1.0, deadline, false);
-        Ok(Rendered { width: rw, height: rh, rgb: canvas.into_rgb8(), pt: frame.size(), partial, met: 0, fine: false })
+        let (partial, canvas) = self.draw(&page, rw, rh, ctm, 1.0, deadline, Pass::Plain);
+        Ok(Rendered { width: rw, height: rh, rgb: canvas.into_rgb8(), pt: frame.size(), partial, met: 0, work: 0, fine: false })
     }
 }

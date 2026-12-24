@@ -12,7 +12,9 @@
 //! file with thousands of triangles that cover the page cannot make the cost explode. What is left,
 //! looking for free pixels on every row of every triangle, is bounded by [`BASE_WORK`].
 
-use crate::Mesh;
+use std::sync::Mutex;
+
+use crate::{Each, Mesh, in_order};
 
 /// Triangles with a vertex farther than this from the origin of device space are skipped: beyond
 /// it a pixel is too close to the resolution of `f64` for the coverage to mean anything.
@@ -22,6 +24,14 @@ const MAX_COORDINATE: f64 = 1e12;
 /// that paints over itself hundreds of times gets there, and what it loses are its first triangles,
 /// the ones that the rest cover.
 const BASE_WORK: usize = 1 << 27;
+/// The share of it that each row of a small canvas has: a picture painted in many pieces must not
+/// take many times the work of one painted whole.
+const ROW_WORK: usize = 1 << 18;
+
+/// Triangles, or cells of a row of a lattice, whose bounds are kept together.
+const GROUP: usize = 32;
+/// Groups whose bounds are worked out in one go.
+const GROUP_BLOCK: usize = 1 << 11;
 
 /// Rasterises the mesh into `out`, a buffer of `width × height × ncomp` floats that covers the
 /// device rectangle whose top-left pixel is (x0, y0); `mask` (`width × height` bytes) is set to 1
@@ -46,59 +56,187 @@ pub fn rasterize(
     out: &mut [f32],
     mask: &mut [u8],
 ) {
-    let ncomp = mesh.ncomp;
-    let (Some(stride), Some(row_len)) = (ncomp.checked_add(2), ncomp.checked_mul(width)) else { return };
-    if row_len == 0 {
-        return;
-    }
-    let height = height.min(out.len() / row_len).min(mask.len() / width);
-    if height == 0 {
-        return;
-    }
+    Placed::new(&in_order, mesh, to_device).rasterize(x0, y0, width, height, out, mask);
+}
 
-    let m = to_device.map(f64::from);
-    let points: Vec<[f64; 2]> = mesh
-        .verts
-        .chunks_exact(stride)
-        .map(|v| {
-            let (x, y) = (f64::from(v[0]), f64::from(v[1]));
-            let p = [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
-            let usable = p[0].abs() <= MAX_COORDINATE && p[1].abs() <= MAX_COORDINATE;
-            if usable { p } else { [f64::NAN; 2] }
-        })
-        .collect();
+/// A mesh with its place on the device worked out, to be rasterised in pieces, which can be painted
+/// on several threads and are just what they would be in the whole.
+pub struct Placed<'a> {
+    mesh: &'a Mesh,
+    m: [f64; 6],
+    /// Floats per vertex; 0 if the mesh cannot be painted.
+    stride: usize,
+    groups: Vec<Bounds>,
+}
 
-    let mut canvas = Canvas {
-        width,
-        x0: i64::from(x0),
-        y0: i64::from(y0),
-        out,
-        mask,
-        words: width.div_ceil(64),
-        painted: vec![0; width.div_ceil(64) * height],
-        free: vec![width; height],
-        open: 0..height,
-        work: width.saturating_mul(height).saturating_mul(4).saturating_add(BASE_WORK),
-    };
-    for tri in mesh.tris.iter().rev() {
-        if canvas.open.is_empty() || canvas.work == 0 {
-            break;
+/// What the corners of a group of triangles that can be painted take up on the device.
+#[derive(Clone, Copy)]
+struct Bounds {
+    min: [f64; 2],
+    max: [f64; 2],
+}
+
+const NOTHING: Bounds = Bounds { min: [f64::INFINITY; 2], max: [f64::NEG_INFINITY; 2] };
+
+impl<'a> Placed<'a> {
+    pub fn new(each: Each, mesh: &'a Mesh, to_device: [f32; 6]) -> Self {
+        let stride = if mesh.ncomp == 0 { 0 } else { mesh.ncomp.checked_add(2).unwrap_or(0) };
+        let mut placed = Placed { mesh, m: to_device.map(f64::from), stride, groups: Vec::new() };
+        if stride == 0 {
+            return placed;
         }
-        let corner = |i: u32| {
-            let i = usize::try_from(i).ok()?;
-            let &[x, y] = points.get(i)?;
-            Some(Corner { x, y, colour: i * stride + 2 })
+        let mut groups = vec![NOTHING; placed.group_count()];
+        {
+            let blocks: Vec<_> = groups.chunks_mut(GROUP_BLOCK).map(Mutex::new).collect();
+            each(blocks.len(), &|b| {
+                let Ok(mut block) = blocks[b].lock() else { return };
+                for (i, bounds) in block.iter_mut().enumerate() {
+                    *bounds = placed.bounds(b * GROUP_BLOCK + i);
+                }
+            });
+        }
+        placed.groups = groups;
+        placed
+    }
+
+    /// The part of the device that holds everything the mesh paints: left, top, right and bottom,
+    /// or `None` if it paints nothing.
+    pub fn extent(&self) -> Option<[f64; 4]> {
+        let all = self.groups.iter().fold(NOTHING, |a, b| Bounds {
+            min: [a.min[0].min(b.min[0]), a.min[1].min(b.min[1])],
+            max: [a.max[0].max(b.max[0]), a.max[1].max(b.max[1])],
+        });
+        (all.min[0] <= all.max[0]).then_some([all.min[0], all.min[1], all.max[0], all.max[1]])
+    }
+
+    /// Cells of a lattice in a row, and groups they make.
+    fn lattice_row(&self) -> (usize, usize) {
+        let cells = self.mesh.per_row - 1;
+        (cells, cells.div_ceil(GROUP))
+    }
+
+    fn group_count(&self) -> usize {
+        if self.mesh.per_row < 2 {
+            return self.mesh.tris.len().div_ceil(GROUP);
+        }
+        self.mesh.vertices().div_ceil(self.mesh.per_row).saturating_sub(1) * self.lattice_row().1
+    }
+
+    /// Of a group of a lattice: the vertex at the start of its first cell and how many cells it has.
+    fn cells(&self, group: usize) -> (usize, usize) {
+        let (cells, groups) = self.lattice_row();
+        let (row, at) = (group / groups, group % groups * GROUP);
+        let first = row * self.mesh.per_row + at;
+        // The last row may be short of vertices: a cell needs the one below and to the right.
+        let below = self.mesh.vertices().saturating_sub(first + self.mesh.per_row + 1);
+        (first, below.min(cells - at).min(GROUP))
+    }
+
+    fn triangles(&self, group: usize) -> &'a [[u32; 3]] {
+        let tris = &self.mesh.tris;
+        &tris[(group * GROUP).min(tris.len())..((group + 1) * GROUP).min(tris.len())]
+    }
+
+    /// Where a vertex falls, if it exists and is somewhere usable.
+    #[inline(always)]
+    fn corner(&self, i: usize) -> Option<Corner> {
+        let at = i.checked_mul(self.stride)?;
+        let &[x, y] = self.mesh.verts.get(at..at + self.stride)?.first_chunk()?;
+        let (x, y, m) = (f64::from(x), f64::from(y), &self.m);
+        let (x, y) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+        (x.abs() <= MAX_COORDINATE && y.abs() <= MAX_COORDINATE).then_some(Corner { x, y, colour: at + 2 })
+    }
+
+    fn bounds(&self, group: usize) -> Bounds {
+        let mut b = NOTHING;
+        let mut add = |i: usize| {
+            if let Some(c) = self.corner(i) {
+                b.min = [b.min[0].min(c.x), b.min[1].min(c.y)];
+                b.max = [b.max[0].max(c.x), b.max[1].max(c.y)];
+            }
         };
-        let [Some(a), Some(b), Some(c)] = tri.map(corner) else { continue };
-        if (a.x + b.x + c.x).is_nan() {
-            continue;
+        if self.mesh.per_row >= 2 {
+            let (first, n) = self.cells(group);
+            if n > 0 {
+                (first..=first + n).for_each(|i| {
+                    add(i);
+                    add(i + self.mesh.per_row);
+                });
+            }
+        } else {
+            self.triangles(group).iter().flatten().for_each(|&i| add(usize::try_from(i).unwrap_or(usize::MAX)));
         }
+        b
+    }
+
+    /// See [`rasterize`].
+    pub fn rasterize(&self, x0: i32, y0: i32, width: usize, height: usize, out: &mut [f32], mask: &mut [u8]) {
+        let Some(row_len) = self.mesh.ncomp.checked_mul(width) else { return };
+        if row_len == 0 {
+            return;
+        }
+        let height = height.min(out.len() / row_len).min(mask.len() / width);
+        if height == 0 {
+            return;
+        }
+        let canvas = Canvas {
+            width,
+            x0: i64::from(x0),
+            y0: i64::from(y0),
+            out,
+            mask,
+            words: width.div_ceil(64),
+            painted: vec![0; width.div_ceil(64) * height],
+            free: vec![width; height],
+            open: 0..height,
+            work: width.saturating_mul(height).saturating_mul(4).saturating_add(height.saturating_mul(ROW_WORK).min(BASE_WORK)),
+        };
         // A constant number of components lets the compiler specialise the inner loops.
-        match ncomp {
-            1 => canvas.triangle(&mesh.verts, a, b, c, 1),
-            3 => canvas.triangle(&mesh.verts, a, b, c, 3),
-            4 => canvas.triangle(&mesh.verts, a, b, c, 4),
-            n => canvas.triangle(&mesh.verts, a, b, c, n),
+        match self.mesh.ncomp {
+            1 => self.paint(canvas, 1),
+            3 => self.paint(canvas, 3),
+            4 => self.paint(canvas, 4),
+            n => self.paint(canvas, n),
+        }
+    }
+
+    #[inline(always)]
+    fn paint(&self, mut canvas: Canvas, n: usize) {
+        let verts = &self.mesh.verts[..];
+        let per_row = self.mesh.per_row;
+        for (group, bounds) in self.groups.iter().enumerate().rev() {
+            if canvas.open.is_empty() || canvas.work == 0 {
+                break;
+            }
+            if !canvas.has_room(bounds) {
+                continue;
+            }
+            if per_row < 2 {
+                for tri in self.triangles(group).iter().rev() {
+                    let [Some(a), Some(b), Some(c)] = tri.map(|i| self.corner(usize::try_from(i).ok()?)) else { continue };
+                    canvas.triangle(verts, a, b, c, n);
+                }
+                continue;
+            }
+            let (first, cells) = self.cells(group);
+            if cells == 0 {
+                continue;
+            }
+            // The right side of a cell is the left one of the cell painted before.
+            let side = |k: usize| [self.corner(first + k), self.corner(first + k + per_row)];
+            let mut right = side(cells);
+            for k in (0..cells).rev() {
+                let left = side(k);
+                if let (Some(b), Some(c)) = (right[0], left[1]) {
+                    if let Some(d) = right[1] {
+                        canvas.triangle(verts, b, c, d, n);
+                    }
+                    if let Some(a) = left[0] {
+                        canvas.triangle(verts, a, b, c, n);
+                    }
+                }
+                right = left;
+            }
         }
     }
 }
@@ -193,6 +331,37 @@ impl Canvas<'_> {
     #[inline(always)]
     fn column(&self, x: f64) -> usize {
         (first_centre(x, self.x0..self.x0 + self.width as i64) - self.x0) as usize
+    }
+
+    /// Whether something within these bounds may be left to paint.
+    #[inline]
+    fn has_room(&self, b: &Bounds) -> bool {
+        let rows = self.row(b.min[1])..self.row(b.max[1]);
+        if rows.is_empty() {
+            return false;
+        }
+        let (start, end) = (self.column(b.min[0]), self.column(b.max[0]));
+        if start >= end {
+            return false;
+        }
+        if rows.len() > 16 {
+            return true;
+        }
+        let (first, last) = (start / 64, (end - 1) / 64);
+        rows.into_iter().any(|row| {
+            let words = &self.painted[row * self.words + first..=row * self.words + last];
+            self.free[row] > 0
+                && words.iter().enumerate().any(|(i, w)| {
+                    let mut free = !w;
+                    if i == 0 {
+                        free &= u64::MAX << (start % 64);
+                    }
+                    if first + i == last {
+                        free &= u64::MAX >> (63 - (end - 1) % 64);
+                    }
+                    free != 0
+                })
+        })
     }
 
     /// Paints a triangle where nothing has been painted. The coordinates are finite, and `n` is
@@ -314,11 +483,11 @@ impl Canvas<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{IDENTITY, Picture, Rng};
+    use crate::testutil::{IDENTITY, Picture, Rng, triangles};
 
     /// A mesh with one colour value per vertex.
     fn grey(verts: &[[f32; 3]], tris: &[[u32; 3]]) -> Mesh {
-        Mesh { ncomp: 1, verts: verts.concat(), tris: tris.to_vec() }
+        Mesh { ncomp: 1, verts: verts.concat(), tris: tris.to_vec(), per_row: 0 }
     }
 
     fn only(mesh: &Mesh, k: usize) -> Mesh {
@@ -347,7 +516,7 @@ mod tests {
             verts.extend(plane(x, y));
         }
         for tris in [vec![[0, 1, 2], [0, 2, 3]], vec![[3, 1, 0], [1, 3, 2]]] {
-            let mesh = Mesh { ncomp: 3, verts: verts.clone(), tris };
+            let mesh = Mesh { ncomp: 3, verts: verts.clone(), tris, per_row: 0 };
             assert!(hits(&mesh, 40, 30).iter().all(|&n| n == 1));
             let p = Picture::new(&mesh, IDENTITY, 0, 0, 40, 30);
             for y in 0..30 {
@@ -553,10 +722,67 @@ mod tests {
     }
 
     #[test]
+    fn lattices_and_pieces_of_them() {
+        // A lattice paints what its triangles, written out, paint; and so do the pieces of either.
+        let mut rng = Rng(77);
+        for round in 0..150 {
+            let (w, h) = (1 + rng.below(90) as usize, 1 + rng.below(70) as usize);
+            let (across, down) = (2 + rng.below(80) as usize, 2 + rng.below(30) as usize);
+            // Up to folded over itself, some vertices nowhere, and the last row not whole.
+            let fold = [0.1, 1.0, 6.0][round % 3];
+            let mut verts = Vec::new();
+            for k in 0..(across * down).saturating_sub(rng.below(across as u64) as usize) {
+                let (x, y) = ((k % across) as f64 / (across - 1) as f64, (k / across) as f64 / (down - 1) as f64);
+                let wave = |a: f64, b: f64| fold * 10.0 * (a * 7.0 + b * 3.0).sin();
+                let x = if rng.below(300) == 0 { f64::NAN } else { x * w as f64 * 1.2 - 5.0 + wave(x, y) };
+                verts.extend([x as f32, (y * h as f64 * 1.2 - 5.0 + wave(y, x)) as f32, rng.unit() as f32]);
+            }
+            let lattice = Mesh { ncomp: 1, verts, tris: Vec::new(), per_row: across };
+            let loose = Mesh { tris: triangles(&lattice), per_row: 0, ..lattice.clone() };
+            let whole = Picture::new(&loose, IDENTITY, 0, 0, w, h);
+            let same = Picture::new(&lattice, IDENTITY, 0, 0, w, h);
+            assert_eq!(whole.mask, same.mask);
+            assert!(whole.out.iter().zip(&same.out).all(|(a, b)| (a - b).abs() < 1e-5));
+            for mesh in [&loose, &lattice] {
+                let placed = Placed::new(&in_order, mesh, IDENTITY);
+                let mut bands = Picture { w, n: 1, out: vec![-1.0; w * h], mask: vec![0; w * h] };
+                let rows = 1 + rng.below(9) as usize;
+                for (i, (out, mask)) in bands.out.chunks_mut(rows * w).zip(bands.mask.chunks_mut(rows * w)).enumerate() {
+                    placed.rasterize(0, (i * rows) as i32, w, out.len() / w, out, mask);
+                }
+                assert_eq!(whole.mask, bands.mask);
+                assert_eq!(same.out, bands.out);
+                if let Some([x0, y0, x1, y1]) = placed.extent() {
+                    let inside = |i: usize| (x0..=x1).contains(&((i % w) as f64 + 0.5)) && (y0..=y1).contains(&((i / w) as f64 + 0.5));
+                    assert!(whole.mask.iter().enumerate().all(|(i, &m)| m == 0 || inside(i)));
+                } else {
+                    assert_eq!(whole.painted(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn overdraw_is_cheap() {
         // Without the painted-pixel bookkeeping this would write 4e12 floats.
         let verts = [[-10.0, -10.0, 0.0], [9000.0, -10.0, 0.5], [-10.0, 9000.0, 1.0]];
         let mesh = grey(&verts, &vec![[0, 1, 2]; 1_000_000]);
         assert_eq!(Picture::new(&mesh, IDENTITY, 0, 0, 2000, 2000).painted(), 4_000_000);
+    }
+
+    #[test]
+    fn pieces_do_not_multiply_the_work() {
+        // Slanted, so there is always room in the box around them, and one below that would fill it.
+        let verts = [[0.0, 0.0, 0.5], [9.0, 0.0, 0.5], [9.0, 16.0, 0.5], [-9.0, -9.0, 1.0], [90.0, -9.0, 1.0], [-9.0, 90.0, 1.0]];
+        let below = |count: usize| {
+            let mut tris = vec![[0, 1, 2]; count];
+            tris[0] = [3, 4, 5];
+            let mesh = grey(&verts, &tris);
+            let mut p = Picture { w: 9, n: 1, out: vec![0.0; 9 * 16], mask: vec![0; 9 * 16] };
+            Placed::new(&in_order, &mesh, IDENTITY).rasterize(0, 0, 9, 16, &mut p.out, &mut p.mask);
+            p.out.contains(&1.0)
+        };
+        assert!(below(100_000));
+        assert!(!below(1_000_000));
     }
 }

@@ -629,6 +629,39 @@ impl Raster {
         self.reset();
         Some(shape)
     }
+
+    /// Like [`Raster::finish_shape`], but keeps exact outline geometry even for tiny shapes instead
+    /// of collapsing them to per-pixel coverage cells.
+    pub fn finish_outline(&mut self, rule: FillRule) -> Option<Shape> {
+        self.close();
+        if self.bands != 0 {
+            self.points();
+        }
+        if let Held::Rect(r, b) = self.held {
+            self.held = Held::None;
+            self.contour.clear();
+            self.reset();
+            return Some(Shape { clip: b, body: Body::Rect(r) });
+        }
+        self.points();
+        let clip = self.prepare()?;
+        fn take<T: Copy>(v: &mut Vec<T>) -> Vec<T> {
+            if size_of_val(&v[..]) < 1 << 20 { v.to_vec() } else { std::mem::take(v) }
+        }
+        let shape = Shape {
+            clip,
+            body: Body::Outline {
+                pts: take(&mut self.pts),
+                chains: take(&mut self.chains),
+                reach: take(&mut self.reach),
+                even_odd: rule == FillRule::EvenOdd,
+                bands: self.bands,
+                scale: key_scale(clip.width()),
+            },
+        };
+        self.reset();
+        Some(shape)
+    }
 }
 
 /// Rasterises a large shape on several threads.
@@ -674,6 +707,12 @@ enum Body {
     Cells([f32; SHAPE_CELLS]),
 }
 
+impl std::fmt::Debug for Shape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shape").field("clip", &self.clip).field("bytes", &self.bytes()).finish_non_exhaustive()
+    }
+}
+
 impl Shape {
     /// The pixels the shape can touch.
     pub fn bounds(&self) -> IRect {
@@ -687,6 +726,54 @@ impl Shape {
                 Body::Outline { pts, chains, reach, .. } => size_of_val(&pts[..]) + size_of_val(&chains[..]) + size_of_val(&reach[..]),
                 _ => 0,
             }
+    }
+
+    /// Corners `[x0, y0, x1, y1]` if this shape is an axis-aligned rectangle.
+    pub fn as_rect(&self) -> Option<[f64; 4]> {
+        match &self.body {
+            Body::Rect(r) => Some(*r),
+            _ => None,
+        }
+    }
+
+    /// Visits every directed edge `(p, q)` of an outline shape overlapping rows `y0..y1`,
+    /// returning its fill rule. Returns `None` for non-outline shapes.
+    pub fn each_edge(&self, y0: i32, y1: i32, f: &mut dyn FnMut([f64; 2], [f64; 2])) -> Option<FillRule> {
+        let Body::Outline { pts, chains, reach, even_odd, .. } = &self.body else { return None };
+        let (y0f, y1f) = (y0 as f64, y1 as f64);
+        let mut visit = |c: &Chain| {
+            let (start, end) = (c.start as usize, c.end as usize);
+            let mut i = start;
+            if c.top < y0f && end > start + 1 {
+                i += pts[start + 1..end].partition_point(|p| p[1] <= y0f);
+            }
+            while i < end {
+                let p = pts[i];
+                if p[1] >= y1f {
+                    break;
+                }
+                let q = pts[i + 1];
+                if c.up { f(q, p) } else { f(p, q) }
+                i += 1;
+            }
+        };
+        let next = chains.partition_point(|c| c.top < y0f);
+        for (bi, block) in chains[..next].chunks(REACH).enumerate() {
+            if reach.get(bi).is_none_or(|&r| r > y0f) {
+                for c in block {
+                    if c.bot > y0f {
+                        visit(c);
+                    }
+                }
+            }
+        }
+        for c in &chains[next..] {
+            if c.top >= y1f {
+                break;
+            }
+            visit(c);
+        }
+        Some(if *even_odd { FillRule::EvenOdd } else { FillRule::NonZero })
     }
 
     /// Coverage of rows `y0..y1`, which must lie inside [`Shape::bounds`].

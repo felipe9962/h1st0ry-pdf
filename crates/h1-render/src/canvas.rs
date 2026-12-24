@@ -7,14 +7,15 @@
 //! sparse coverage mask ([`Cov`]) plus a colour source, so the work done is
 //! proportional to what is actually covered.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use h1_core::cov::{Cov, Span};
 use h1_core::geom::IRect;
-use h1_core::raster::Shape;
-use h1_core::sys::pool;
+use h1_core::raster::{Raster, Shape};
 
-use crate::tape::{Dab, Tape};
+pub use crate::clip::Clip;
+use crate::clip::{ClipNode, ClipWork, Marks};
+use crate::tape::{Dab, Painted, Tape};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Blend {
@@ -38,8 +39,15 @@ pub enum Blend {
 }
 
 impl Blend {
+    /// The mode a name stands for; any other name is as good as none.
     pub fn from_name(n: &[u8]) -> Blend {
-        match n {
+        Blend::known(n).unwrap_or(Blend::Normal)
+    }
+
+    /// The mode a name stands for, if it is one.
+    pub fn known(n: &[u8]) -> Option<Blend> {
+        Some(match n {
+            b"Normal" | b"Compatible" => Blend::Normal,
             b"Multiply" => Blend::Multiply,
             b"Screen" => Blend::Screen,
             b"Overlay" => Blend::Overlay,
@@ -55,8 +63,8 @@ impl Blend {
             b"Saturation" => Blend::Saturation,
             b"Color" => Blend::Color,
             b"Luminosity" => Blend::Luminosity,
-            _ => Blend::Normal,
-        }
+            _ => return None,
+        })
     }
 
     #[inline]
@@ -171,106 +179,8 @@ pub fn blend_rgb(mode: Blend, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
 }
 
 
-/// Rows a thread takes at least when a clip is intersected by several.
-const CLIP_ROWS: usize = 96;
-
 thread_local! {
-    static SWEEP: std::cell::RefCell<h1_core::raster::Scratch> = std::cell::RefCell::new(h1_core::raster::Scratch::default());
-}
-
-/// A clip region: a device rectangle, optionally refined by a mask that
-/// lies inside it.
-#[derive(Clone, Debug)]
-pub struct Clip {
-    pub rect: IRect,
-    pub cov: Option<Arc<Cov>>,
-}
-
-impl Clip {
-    pub fn rect(r: IRect) -> Clip {
-        Clip { rect: r, cov: None }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rect.is_empty()
-    }
-
-    /// Intersects with a mask that was rasterised inside `self.rect`.
-    pub fn intersect(&self, mask: Cov) -> Clip {
-        if mask.is_empty() {
-            return Clip { rect: IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, cov: None };
-        }
-        if let Some(r) = mask.as_rect() {
-            let rect = self.rect.intersect(&r);
-            return match &self.cov {
-                None => Clip { rect, cov: None },
-                Some(c) => Clip::from_cov(c.clip_rect(rect)),
-            };
-        }
-        match &self.cov {
-            None => Clip::from_cov(mask.clip_rect(self.rect)),
-            Some(c) => Clip::from_cov(Cov::intersect(c, &mask)),
-        }
-    }
-
-    /// Intersects with a shape still to be rasterised, when that is work for several threads:
-    /// a clip many rows high with coverage of its own. `None` when it is not, and the shape is
-    /// to be rasterised and given to [`Clip::intersect`].
-    pub fn intersect_shape(&self, shape: &Shape) -> Option<Clip> {
-        let old = self.cov.as_ref()?;
-        let r = shape.bounds().intersect(&self.rect);
-        let (y0, y1) = (r.y0.max(old.y0), r.y1.min(old.y1()));
-        let threads = pool().threads();
-        let rows = (y1 - y0).max(0) as usize;
-        if threads < 2 || rows < 2 * CLIP_ROWS {
-            return None;
-        }
-        let parts = threads.min(rows / CLIP_ROWS);
-        let step = rows.div_ceil(parts);
-        let pieces: Vec<Mutex<Cov>> = (0..parts).map(|_| Mutex::new(Cov::new(0))).collect();
-        pool().run(parts, |i| {
-            let a = y0 + (i * step) as i32;
-            let b = (a + step as i32).min(y1);
-            let piece = SWEEP.with(|ws| {
-                let mask = shape.rows(&mut ws.borrow_mut(), a, b);
-                Cov::intersect_rows(old, &mask, a, b)
-            });
-            *pieces[i].lock().unwrap_or_else(|e| e.into_inner()) = piece;
-        });
-        let mut all = Cov::new(y0);
-        for p in pieces {
-            all.append(&p.into_inner().unwrap_or_else(|e| e.into_inner()));
-        }
-        all.trim();
-        Some(Clip::from_cov(all))
-    }
-
-    fn from_cov(c: Cov) -> Clip {
-        if c.is_empty() {
-            return Clip { rect: IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, cov: None };
-        }
-        if let Some(r) = c.as_rect() {
-            return Clip { rect: r, cov: None };
-        }
-        Clip { rect: c.bounds(), cov: Some(Arc::new(c)) }
-    }
-
-    pub fn intersect_rect(&self, r: IRect) -> Clip {
-        let rect = self.rect.intersect(&r);
-        if rect.is_empty() {
-            return Clip::rect(IRect { x0: 0, y0: 0, x1: 0, y1: 0 });
-        }
-        match &self.cov {
-            None => Clip { rect, cov: None },
-            Some(c) => {
-                if rect == self.rect {
-                    self.clone()
-                } else {
-                    Clip::from_cov(c.clip_rect(rect))
-                }
-            }
-        }
-    }
+    static CLIP_EVAL: std::cell::RefCell<(Raster, ClipWork)> = std::cell::RefCell::new((Raster::new(), ClipWork::default()));
 }
 
 /// A rendered soft mask: one opacity value per pixel of `rect`, `outside`
@@ -305,6 +215,10 @@ pub trait Shader: Send + Sync {
     /// Writes straight (not premultiplied) RGBA for the pixels of row `y`
     /// starting at `x0`; `out.len()` is four times the pixel count.
     fn row(&self, y: i32, x0: i32, out: &mut [f32]);
+
+    /// Tells of the large buffers it keeps alive: something that tells each from the others, and its
+    /// size in bytes.
+    fn holds(&self, _note: &mut dyn FnMut(usize, usize)) {}
 }
 
 pub enum Source<'a> {
@@ -469,6 +383,9 @@ pub struct Canvas {
     scratch: Scratch,
     probe: Option<Probe>,
     behind: Option<Behind>,
+    /// Last evaluated clip mask on a direct (non-taping) canvas, to avoid re-rasterising it.
+    clip_cache: Option<(Arc<ClipNode>, IRect, Arc<Cov>)>,
+    clip_marks: Marks,
     /// When set, nothing is painted here: the operations go to the tape, which paints them
     /// later band by band.
     tape: Option<Box<Tape>>,
@@ -479,13 +396,13 @@ impl Canvas {
     pub fn new(w: i32, h: i32) -> Canvas {
         let mut base = Layer::new(IRect { x0: 0, y0: 0, x1: w, y1: h });
         base.px.fill(1.0);
-        Canvas { layers: vec![base], scratch: Scratch::default(), probe: None, behind: None, tape: None }
+        Canvas { layers: vec![base], scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), tape: None }
     }
 
     /// A white page of `w × h` pixels whose paint is recorded and rendered by
     /// [`Canvas::into_rgb8`], in bands and on every thread.
     pub fn recording(w: i32, h: i32) -> Canvas {
-        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, tape: Some(Box::new(Tape::new(w, h))) }
+        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), tape: Some(Box::new(Tape::new(w, h))) }
     }
 
     /// True when paint is being recorded instead of applied.
@@ -511,7 +428,7 @@ impl Canvas {
 
     /// A canvas that records what is painted on it.
     pub fn taped(tape: Tape) -> Canvas {
-        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, tape: Some(Box::new(tape)) }
+        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), tape: Some(Box::new(tape)) }
     }
 
     /// Whether [`Canvas::dabbing`] gives a tape.
@@ -539,6 +456,8 @@ impl Canvas {
         l.px.resize(l.w * rect.height().max(0) as usize * 4, 1.0);
         self.probe = None;
         self.behind = None;
+        self.clip_cache = None;
+        self.clip_marks.clear();
     }
 
     /// Watches the canvas as it is now for edges that meet (see [`Probe`]).
@@ -589,7 +508,86 @@ impl Canvas {
 
     /// A canvas whose bottom layer is transparent (pattern cells, masks).
     pub fn transparent(rect: IRect) -> Canvas {
-        Canvas { layers: vec![Layer::new(rect)], scratch: Scratch::default(), probe: None, behind: None, tape: None }
+        Canvas { layers: vec![Layer::new(rect)], scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), tape: None }
+    }
+
+    /// Evaluates `clip` over `lim` on a direct (non-taping) canvas, caching the last mask.
+    fn resolve_clip(&mut self, clip: &Clip, lim: IRect) -> Option<Arc<Cov>> {
+        let node = clip.mask.as_ref()?;
+        let lim = lim.intersect(&clip.rect);
+        if lim.is_empty() {
+            return Some(Arc::new(Cov::new(lim.y0)));
+        }
+        if let Some((cached, r, cov)) = &self.clip_cache
+            && Arc::ptr_eq(cached, node)
+            && *r == lim
+        {
+            return Some(cov.clone());
+        }
+        let whole = self.top().rect;
+        let cov = CLIP_EVAL.with(|cell| {
+            let (raster, work) = &mut *cell.borrow_mut();
+            work.clear_cache();
+            std::mem::swap(&mut work.marks, &mut self.clip_marks);
+            let c = clip.eval_cov(lim, whole, raster, work);
+            std::mem::swap(&mut work.marks, &mut self.clip_marks);
+            work.clear_cache();
+            c
+        });
+        if let Some(c) = &cov {
+            self.clip_cache = Some((node.clone(), lim, c.clone()));
+        }
+        cov
+    }
+
+    /// Composites premultiplied RGBA `acc` (resolved at 8×8 samples over `rect`, matching the top
+    /// layer) onto the top layer without flagging edge conflation on [`Probe`].
+    pub(crate) fn composite_acc(&mut self, rect: IRect, acc: &[[f32; 4]]) {
+        let is_base = self.layers.len() == 1;
+        let layer = self.layers.last_mut().unwrap();
+        debug_assert_eq!(layer.rect, rect);
+        let w = layer.w;
+        let h = rect.height().max(0) as usize;
+        for r in 0..h {
+            let y = rect.y0 + r as i32;
+            let row_off = r * w;
+            let px_row = &mut layer.px[row_off * 4..(row_off + w) * 4];
+            let acc_row = &acc[row_off..row_off + w];
+            for (d, s) in px_row.chunks_exact_mut(4).zip(acc_row) {
+                let a = s[3];
+                if a >= 1.0 {
+                    d.copy_from_slice(s);
+                } else if a > 0.0 {
+                    let k = 1.0 - a;
+                    for j in 0..4 {
+                        d[j] = d[j] * k + s[j];
+                    }
+                }
+            }
+            if let Some(ga) = layer.ga.as_mut() {
+                for (g, s) in ga[row_off..row_off + w].iter_mut().zip(acc_row) {
+                    let a = s[3];
+                    if a >= 1.0 {
+                        *g = 1.0;
+                    } else if a > 0.0 {
+                        *g = *g * (1.0 - a) + a;
+                    }
+                }
+            }
+            if is_base
+                && watched(y)
+                && let Some(pr) = self.probe.as_mut()
+            {
+                let at = ((y - pr.y0) >> 3) as usize * pr.w + (rect.x0 - pr.x0) as usize;
+                if let Some(marks) = pr.marks.get_mut(at..at + w) {
+                    for (m, s) in marks.iter_mut().zip(acc_row) {
+                        if s[3] >= 1.0 {
+                            *m = 0;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[inline]
@@ -669,6 +667,20 @@ impl Canvas {
         }
     }
 
+    /// [`Canvas::fill_covs`] with an already evaluated clip coverage mask.
+    pub(crate) fn fill_covs_with_cov(&mut self, under: Option<Cov>, over: Option<Cov>, clip_rect: IRect, clip_cov: Option<&Cov>, pf: &Paint<'_>, ps: &Paint<'_>) {
+        match (under, over) {
+            (Some(f), Some(s)) => {
+                let f = Cov::under_rows(&f, &s, ps.alpha.clamp(0.0, 1.0), f.y0, f.y1());
+                self.fill_with_cov(&f, clip_rect, clip_cov, pf);
+                self.fill_with_cov(&s, clip_rect, clip_cov, ps);
+            }
+            (Some(f), None) => self.fill_with_cov(&f, clip_rect, clip_cov, pf),
+            (None, Some(s)) => self.fill_with_cov(&s, clip_rect, clip_cov, ps),
+            (None, None) => {}
+        }
+    }
+
     /// Paints `cov` (already limited to `clip.rect`) through the clip.
     pub fn fill(&mut self, cov: &Cov, clip: &Clip, p: &Paint<'_>) {
         if let Some(t) = &mut self.tape {
@@ -678,9 +690,22 @@ impl Canvas {
         if cov.is_empty() || p.alpha <= 0.0 && !self.top().knockout {
             return;
         }
+        let lim = self.top().rect.intersect(&clip.rect);
+        if lim.is_empty() {
+            return;
+        }
+        let resolved = self.resolve_clip(clip, lim);
+        self.fill_with_cov(cov, clip.rect, resolved.as_deref(), p);
+    }
+
+    /// Paints `cov` through a clip whose coverage mask has already been evaluated.
+    pub(crate) fn fill_with_cov(&mut self, cov: &Cov, clip_rect: IRect, clip_cov: Option<&Cov>, p: &Paint<'_>) {
+        if cov.is_empty() || p.alpha <= 0.0 && !self.top().knockout {
+            return;
+        }
         let Canvas { layers, scratch, probe, behind, .. } = self;
         let layer = layers.last_mut().unwrap();
-        let lim = layer.rect.intersect(&clip.rect);
+        let lim = layer.rect.intersect(&clip_rect);
         let y0 = cov.y0.max(lim.y0);
         let y1 = cov.y1().min(lim.y1);
         let fast = p.blend == Blend::Normal
@@ -726,9 +751,10 @@ impl Canvas {
                     Span::Aa(v) => Span::Aa(&v[(cx0 - x0) as usize..(cx1 - x0) as usize]),
                 };
                 if let Some((row, left)) = &mut open {
-                    span_behind(layer, row, y, cx0, cx1, s, rgb, p.alpha, probe.as_deref_mut());
-                    if row.is_empty() {
-                        **left -= 1;
+                    // The stretch before may have been all that was left of the row.
+                    if !row.is_empty() {
+                        span_behind(layer, row, y, cx0, cx1, s, rgb, p.alpha, probe.as_deref_mut());
+                        **left -= row.is_empty() as usize;
                     }
                     return;
                 }
@@ -741,7 +767,7 @@ impl Canvas {
                     span_general(layer, scratch, y, cx0, cx1, s, p);
                 }
             };
-            match &clip.cov {
+            match clip_cov {
                 None => {
                     for r in runs {
                         emit(r.x0, r.x1, cov.span(r));
@@ -767,15 +793,27 @@ impl Canvas {
         if lim.is_empty() {
             return;
         }
-        match &clip.cov {
+        match self.resolve_clip(clip, lim) {
             None => {
                 let c = Cov::rect(lim);
-                self.fill(&c, &Clip::rect(lim), p);
+                self.fill_with_cov(&c, lim, None, p);
             }
-            Some(c) => {
-                let c = c.clone();
-                self.fill(&c, &Clip::rect(lim), p);
+            Some(c) => self.fill_with_cov(&c, lim, None, p),
+        }
+    }
+
+    /// Paints the whole clip region using an already evaluated clip coverage mask.
+    pub(crate) fn fill_clip_with_cov(&mut self, clip_rect: IRect, clip_cov: Option<&Cov>, p: &Paint<'_>) {
+        let lim = self.rect().intersect(&clip_rect);
+        if lim.is_empty() {
+            return;
+        }
+        match clip_cov {
+            None => {
+                let c = Cov::rect(lim);
+                self.fill_with_cov(&c, lim, None, p);
             }
+            Some(c) => self.fill_with_cov(c, lim, None, p),
         }
     }
 
@@ -838,11 +876,29 @@ impl Canvas {
         self.draw_layer(&child, clip, alpha, blend, smask.map(|m| &**m));
     }
 
+    /// [`Canvas::pop_group`] with an already evaluated clip coverage mask.
+    pub(crate) fn pop_group_with_cov(&mut self, clip_rect: IRect, clip_cov: Option<&Cov>, alpha: f32, blend: Blend, smask: Option<&Arc<SoftMask>>) {
+        if self.layers.len() < 2 {
+            return;
+        }
+        let child = self.layers.pop().unwrap();
+        self.draw_layer_with_cov(&child, clip_rect, clip_cov, alpha, blend, smask.map(|m| &**m));
+    }
+
     /// Composites `child` (at its own position) into the top layer.
     pub fn draw_layer(&mut self, child: &Layer, clip: &Clip, alpha: f32, blend: Blend, smask: Option<&SoftMask>) {
+        let lim = child.rect.intersect(&clip.rect).intersect(&self.layers.last().unwrap().rect);
+        if lim.is_empty() {
+            return;
+        }
+        let resolved = self.resolve_clip(clip, lim);
+        self.draw_layer_with_cov(child, clip.rect, resolved.as_deref(), alpha, blend, smask);
+    }
+
+    fn draw_layer_with_cov(&mut self, child: &Layer, clip_rect: IRect, clip_cov: Option<&Cov>, alpha: f32, blend: Blend, smask: Option<&SoftMask>) {
         let Canvas { layers, scratch, .. } = self;
         let parent = layers.last_mut().unwrap();
-        let lim = child.rect.intersect(&clip.rect).intersect(&parent.rect);
+        let lim = child.rect.intersect(&clip_rect).intersect(&parent.rect);
         if lim.is_empty() {
             return;
         }
@@ -852,7 +908,7 @@ impl Canvas {
             let cov = &mut scratch.cov;
             cov.clear();
             cov.resize(n, 0.0);
-            match &clip.cov {
+            match clip_cov {
                 None => cov.fill(1.0),
                 Some(c) => {
                     for r in c.row(y) {
@@ -964,12 +1020,12 @@ impl Canvas {
         }
     }
 
-    /// The page as 8-bit RGB, each pixel the mean of `k × k` of the canvas, and how many edges
-    /// met in a thousand of its watched pixels, if its tape watched (see [`Probe`]).
-    pub fn into_rgb8_of(mut self, k: usize) -> (Vec<u8>, u32) {
+    /// The page as 8-bit RGB, each pixel the mean of `k × k` of the canvas, and what its tape has
+    /// to tell.
+    pub fn into_rgb8_of(mut self, k: usize) -> Painted {
         match self.tape.take() {
             Some(t) => t.finish_of(k),
-            None => (self.into_rgb8(), 0),
+            None => Painted { rgb: self.into_rgb8(), met: 0, work: 0, late: false },
         }
     }
 
@@ -1091,9 +1147,9 @@ pub(crate) fn dabs(layer: &mut Layer, dabs: &[Dab]) {
         let o = ((d.y - y0) as usize * w + (d.x - x0) as usize) * 4;
         let Some(p) = layer.px.get_mut(o..o + 4) else { continue };
         let k = 1.0 - d.a;
-        p[0] = p[0] * k + d.rgb[0] * d.a;
-        p[1] = p[1] * k + d.rgb[1] * d.a;
-        p[2] = p[2] * k + d.rgb[2] * d.a;
+        p[0] = p[0] * k + d.ink[0];
+        p[1] = p[1] * k + d.ink[1];
+        p[2] = p[2] * k + d.ink[2];
         p[3] = p[3] * k + d.a;
     }
 }

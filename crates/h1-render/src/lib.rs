@@ -1,9 +1,11 @@
 //! Page rendering: content interpreter, colour, images, shadings and the compositor.
 
 pub mod canvas;
+pub mod clip;
 pub mod code;
 pub use h1_color::color;
 pub mod content;
+mod digits;
 pub use h1_color::function;
 pub mod interp;
 pub mod page;

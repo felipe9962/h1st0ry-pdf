@@ -137,21 +137,25 @@ unsafe fn combined_match<S: Sym>(outp: *mut S, op: &mut usize, c: u32, bb: &mut 
 unsafe fn copy_match<S: Sym>(dst: *mut S, dist: usize, len: usize) {
     unsafe {
         let src = dst.sub(dist) as *const S;
-        if dist >= 8 {
+        let next = if dist >= 8 {
             std::ptr::write_unaligned(dst as *mut [S; 8], std::ptr::read_unaligned(src as *const [S; 8]));
+            src.add(8)
         } else {
             // Spelled out: short overlapping matches of any length then cost no misprediction.
             for i in 0..8 {
                 *dst.add(i) = *src.add(i);
             }
-        }
-        if len > 8 {
+            dst.add(8).sub(SPREAD[dist] as usize) as *const S
+        };
+        // Most matches end here, and which ones go beyond eight symbols is hard to foresee.
+        std::ptr::write_unaligned(dst.add(8) as *mut [S; 8], std::ptr::read_unaligned(next as *const [S; 8]));
+        if len > 16 {
             copy_rest(dst, dist, len);
         }
     }
 }
 
-/// The part of a match after its first eight symbols.
+/// The part of a match after its first sixteen symbols.
 ///
 /// # Safety
 /// As for `copy_match`.
@@ -159,9 +163,9 @@ unsafe fn copy_match<S: Sym>(dst: *mut S, dist: usize, len: usize) {
 unsafe fn copy_rest<S: Sym>(dst: *mut S, dist: usize, len: usize) {
     unsafe {
         let end = dst.add(len);
-        let mut dst = dst.add(8);
+        let mut dst = dst.add(16);
         if dist == 1 {
-            std::slice::from_raw_parts_mut(dst, len - 8).fill(*dst.sub(1));
+            std::slice::from_raw_parts_mut(dst, len - 16).fill(*dst.sub(1));
             return;
         }
         // Eight symbols on, a short pattern also repeats at a distance of 8 or more.
@@ -440,41 +444,77 @@ pub fn find_block(input: &[u8], from: u64, to: u64) -> Option<u64> {
     while bit < end {
         let at = (bit >> 3) as usize;
         let word = |i: usize| u64::from_le_bytes(input[i..i + 8].try_into().unwrap());
-        // 57 bits or more from `bit` on, tried at each of the 8 bits of a byte.
-        let first = (bit & 7) as u32;
-        let w0 = word(at);
-        for sh in first..8 {
-            let w = w0 >> sh;
-            // Not the last block, type 2, at most 286 literal/length codes and 30 distance codes.
-            if w & 7 != 4 || (w >> 3) & 31 > 29 || (w >> 8) & 31 > 29 {
-                continue;
-            }
-            // The code of the code lengths must be complete.
-            let n = ((w >> 13) & 15) as u32 + 4;
-            let mut l = (word(at + 2) >> (sh + 1)) & ((1u64 << (3 * n.min(18))) - 1);
-            if n == 19 {
-                l |= ((word(at + 8) >> (sh + 7)) & 7) << 54;
-            }
-            let mut sum = 0u32;
-            while l != 0 {
-                let v = (l & 7) as u32;
-                sum += (128 >> v) & !(((v == 0) as u32) << 7);
-                l >>= 3;
-            }
-            if sum != 128 {
-                continue;
-            }
-            let pos = at as u64 * 8 + sh as u64;
-            let inf = inf.get_or_insert_with(|| Inflater::new(input));
-            inf.seek(pos);
-            if inf.read_header() && inf.codes[256].0 != 0 && inf.complete {
-                return Some(pos);
-            }
+        // 57 bits or more from `bit` on.
+        let sh = (bit & 7) as u32;
+        let w = word(at) >> sh;
+        let far = AHEAD[(w & (AHEAD.len() as u64 - 1)) as usize];
+        if far != 0 {
+            bit += far as u64;
+            continue;
         }
-        bit = (at as u64 + 1) * 8;
+        let pos = bit;
+        bit += 1;
+        // The code of the code lengths must be complete.
+        let n = ((w >> 13) & 15) as u32 + 4;
+        let mut l = (word(at + 2) >> (sh + 1)) & ((1u64 << (3 * n.min(18))) - 1);
+        if n == 19 {
+            l |= ((word(at + 8) >> (sh + 7)) & 7) << 54;
+        }
+        let mut sum = 0u32;
+        for i in 0..7 {
+            sum += SPACE[(l >> (9 * i)) as usize & 511] as u32;
+        }
+        if sum != 128 {
+            continue;
+        }
+        let inf = inf.get_or_insert_with(|| Inflater::new(input));
+        inf.seek(pos);
+        if inf.read_header() && inf.codes[256].0 != 0 && inf.complete {
+            return Some(pos);
+        }
     }
     None
 }
+
+/// By the next 13 bits, how many of them to skip to get to the first one where such a block may start:
+/// one that is not the last, of type 2, with at most 286 literal/length codes and 30 distance codes.
+static AHEAD: [u8; 1 << 13] = {
+    let mut t = [0u8; 1 << 13];
+    let mut w = 0;
+    while w < t.len() {
+        let mut k = 0;
+        while k < 13 {
+            // The bits past the end may be anything, so they count as zeros where that helps.
+            let v = w >> k;
+            let known = 13 - k;
+            let kind = v & 7 == 4 || known == 2 && v == 0 || known == 1 && v == 0;
+            if kind && (v >> 3) & 31 <= 29 && (v >> 8) & 31 <= 29 {
+                break;
+            }
+            k += 1;
+        }
+        t[w] = k as u8;
+        w += 1;
+    }
+    t
+};
+
+/// The room that three code lengths of code lengths take, in parts of 128.
+static SPACE: [u8; 512] = {
+    let mut t = [0u8; 512];
+    let mut i = 0;
+    while i < 512 {
+        let mut l = i;
+        while l != 0 {
+            if l & 7 != 0 {
+                t[i] += 128 >> (l & 7);
+            }
+            l >>= 3;
+        }
+        i += 1;
+    }
+    t
+};
 
 /// Where the decoding of a block is: input and output positions, and the bits read ahead.
 struct Cur {
@@ -489,8 +529,37 @@ const DMASK: u64 = (1 << DIST_TB) - 1;
 
 /// Decodes symbol by symbol while input and output are far from their ends, for `steps` rounds at most.
 /// `None` when it stops for one of those reasons.
-#[inline(never)]
 fn plain_loop<S: Sym>(
+    inp: &[u8],
+    out: &mut [S],
+    lit: &[u32; LIT_SIZE],
+    dist: &[u32; DIST_SIZE],
+    cur: &mut Cur,
+    steps: u32,
+) -> Option<BlockRes> {
+    /// The same code with the shifts of later processors, which are most of the work.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi1,bmi2")]
+    fn fast<S: Sym>(
+        inp: &[u8],
+        out: &mut [S],
+        lit: &[u32; LIT_SIZE],
+        dist: &[u32; DIST_SIZE],
+        cur: &mut Cur,
+        steps: u32,
+    ) -> Option<BlockRes> {
+        plain_steps(inp, out, lit, dist, cur, steps)
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("bmi1") && std::is_x86_feature_detected!("bmi2") {
+        // SAFETY: the processor has them.
+        return unsafe { fast(inp, out, lit, dist, cur, steps) };
+    }
+    plain_steps(inp, out, lit, dist, cur, steps)
+}
+
+#[inline(always)]
+fn plain_steps<S: Sym>(
     inp: &[u8],
     out: &mut [S],
     lit: &[u32; LIT_SIZE],
@@ -576,7 +645,10 @@ fn plain_loop<S: Sym>(
         let len = ((e >> 16) + (((bb & ((1u64 << total) - 1)) >> cl) as u32)) as usize;
         bb >>= total;
         bc -= total;
-        refill!();
+        // A distance takes 28 bits at most, and they are nearly always there.
+        if bc < 28 {
+            refill!();
+        }
         let mut d = dist[(bb & DMASK) as usize];
         if d & D_EXC != 0 {
             if d & D_INVALID != 0 {

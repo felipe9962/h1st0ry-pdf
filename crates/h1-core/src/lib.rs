@@ -13,6 +13,7 @@ pub mod path;
 pub mod pflate;
 pub mod prof;
 pub mod raster;
+pub mod scan;
 pub mod simd;
 pub mod stroke;
 pub mod sys;

@@ -108,7 +108,7 @@ fn run(args: Vec<OsString>) -> i32 {
                     n, secs, img.pt[0], img.pt[1], img.width, img.height
                 ));
                 if std::env::var_os("H1ST0RY_TRAZA").is_some() {
-                    eprintln!("pagina {n}: cruces {} por mil, pase fino {}", img.met, if img.fine { "sí" } else { "no" });
+                    eprintln!("pagina {n}: cruces {} por mil, trabajo {}, pase fino {}", img.met, img.work, if img.fine { "sí" } else { "no" });
                 }
                 let name = format!("{prefix}_p{n}.ppm");
                 let head = format!("P6\n{} {}\n255\n", img.width, img.height);

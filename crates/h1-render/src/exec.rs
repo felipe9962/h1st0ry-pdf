@@ -7,11 +7,12 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use h1_core::doc::Document;
-use h1_core::geom::{Matrix, Point};
+use h1_core::geom::{IRect, Matrix, Point};
 use h1_core::object::{Dict, Name, ObjRef, Object};
 use h1_core::path::Path;
 use h1_core::pflate::Side;
@@ -19,10 +20,11 @@ use h1_core::raster::FillRule;
 use h1_core::sys::pool;
 use h1_font::Font;
 
+use super::lod::{HAIR_PART, HAIR_SPLIT, HairInk};
 use super::text::{Bit, finite};
 use super::{Cache, Cat, GState, Interp, Layers, Res};
 use crate::canvas::Canvas;
-use crate::code::{Code, KEYWORDS, NUMERIC, Pos, REF, Val, op};
+use crate::code::{self, Code, KEYWORDS, NUMERIC, Pos, REF, Val, op, tokenize_into};
 use crate::content::ContentLexer;
 use crate::tape::Tape;
 
@@ -39,14 +41,16 @@ const UNIT_RESOURCES: usize = 4096;
 
 /// The content of a page on its way in.
 #[derive(Default)]
-pub struct Feed<'f> {
+pub struct Feed<'f, 'd> {
     /// What the pieces so far left unrun: the start of an operator whose end has not come.
     carry: Vec<u8>,
+    /// How many bytes of it have been read again, beyond those that came with it each time.
+    again: usize,
     /// Set once the pieces can no longer be told apart (an inline image, operands without end):
     /// all that is left, to be run when it is complete.
     rest: Option<Vec<u8>>,
     /// Who runs the stretches of code that can be run out of order.
-    fleet: Option<&'f Fleet<'f>>,
+    fleet: Option<&'f Fleet<'d>>,
     /// The tape of the page while some of what goes on it is still being run…
     main: Option<Tape>,
     /// … and what goes on it, in order.
@@ -60,10 +64,19 @@ enum Pending {
     Unit(usize),
 }
 
-impl<'f> Feed<'f> {
+impl<'f, 'd> Feed<'f, 'd> {
     /// A feed that hands the stretches of code that allow it to `fleet`.
-    pub fn with(fleet: &'f Fleet<'f>) -> Feed<'f> {
+    pub fn with(fleet: &'f Fleet<'d>) -> Feed<'f, 'd> {
         Feed { fleet: Some(fleet), ..Feed::default() }
+    }
+
+    /// Keeps what was painted in order until now; what comes from now on goes after what is pending.
+    fn painted(&mut self, so_far: Tape) {
+        if self.main.is_none() {
+            self.main = Some(so_far);
+        } else {
+            self.pending.push_back(Pending::Tape(so_far));
+        }
     }
 
     /// The line feed that goes between two content streams.
@@ -71,6 +84,24 @@ impl<'f> Feed<'f> {
         match &mut self.rest {
             Some(r) => r.push(b'\n'),
             None => self.carry.push(b'\n'),
+        }
+    }
+
+    /// Whether these bytes only join the rest. Small pieces after a long operand without its operator
+    /// would read it again for each of them: past a point they wait for the end, too.
+    fn waits(&mut self, bytes: &[u8]) -> bool {
+        if self.rest.is_none() {
+            self.again = (self.again + self.carry.len()).saturating_sub(bytes.len());
+            if self.again > 16 * MAX_CARRY {
+                self.rest = Some(std::mem::take(&mut self.carry));
+            }
+        }
+        match &mut self.rest {
+            Some(r) => {
+                r.extend_from_slice(bytes);
+                true
+            }
+            None => false,
         }
     }
 }
@@ -112,14 +143,65 @@ struct Done {
     stopped: bool,
 }
 
+/// A stretch of a path: built, or the code that builds it, one or more of [`Code::parts`].
+pub enum Seg {
+    Built(Path),
+    Code(Arc<Code>, Pos, Pos),
+}
+
+impl Seg {
+    /// The operators it takes to build it.
+    fn ops(&self) -> usize {
+        match self {
+            Seg::Built(p) => p.verbs.len(),
+            Seg::Code(_, from, to) => (to.0 - from.0) as usize,
+        }
+    }
+}
+
+/// A long thin stroke that others lay: the ink, and the path in stretches.
+pub struct Stroke {
+    ink: HairInk,
+    path: Vec<Seg>,
+}
+
+/// The same on its way: what each thread takes of it, and how many are not done.
+struct Lines {
+    slot: usize,
+    ink: HairInk,
+    groups: Vec<Mutex<Vec<Seg>>>,
+    left: AtomicUsize,
+    tape: Mutex<Option<Tape>>,
+}
+
+/// Something to be done by whoever is free.
+enum Job<'d> {
+    Unit(usize, Box<Unit>),
+    /// One of the groups of a stroke.
+    Lines(Arc<Lines>, usize),
+    Errand(Box<dyn FnOnce() + Send + 'd>),
+}
+
+/// What an errand brings back, or the panic it ended in.
+type Brought<T> = Arc<Mutex<Option<std::thread::Result<T>>>>;
+
+/// Something asked of the fleet, on its way (see [`Fleet::send`]).
+pub struct Errand<T>(Brought<T>);
+
 /// Units waiting for a thread, and those that were run.
 pub struct Fleet<'d> {
     doc: &'d Document,
     layers: &'d Layers,
-    queue: Mutex<VecDeque<(usize, Unit)>>,
+    queue: Mutex<VecDeque<Job<'d>>>,
     done: Mutex<HashMap<usize, Done>>,
     news: Condvar,
+    /// Pieces that were run, for the room they take: their bytes and their code.
+    bytes: Mutex<Vec<Vec<u8>>>,
+    codes: Mutex<Vec<Code>>,
 }
+
+/// Bytes a buffer may have grown to and be kept for another piece.
+const MAX_ROOM: usize = 32 << 20;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -127,15 +209,92 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl<'d> Fleet<'d> {
     pub fn new(doc: &'d Document, layers: &'d Layers) -> Fleet<'d> {
-        Fleet { doc, layers, queue: Mutex::new(VecDeque::new()), done: Mutex::new(HashMap::new()), news: Condvar::new() }
+        Fleet {
+            doc,
+            layers,
+            queue: Mutex::new(VecDeque::new()),
+            done: Mutex::new(HashMap::new()),
+            news: Condvar::new(),
+            bytes: Mutex::new(Vec::new()),
+            codes: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Reads a piece as [`tokenize_into`] does, in the room of one that was run.
+    pub fn read(&self, d: &[u8], first: bool, last: bool) -> Arc<Code> {
+        let mut code = self.blank();
+        tokenize_into(&mut code, d, first, last);
+        Arc::new(code)
+    }
+
+    /// A code with nothing in it, but room maybe.
+    pub fn blank(&self) -> Code {
+        lock(&self.codes).pop().unwrap_or_default()
+    }
+
+    /// Takes back the bytes of a piece.
+    pub fn spent(&self, b: Vec<u8>) {
+        if b.capacity() <= MAX_ROOM {
+            lock(&self.bytes).push(b);
+        }
+    }
+
+    /// Lets go of a piece: whoever is the last to do it leaves its room for another.
+    pub fn done_with(&self, code: Arc<Code>) {
+        if let Some(c) = Arc::into_inner(code)
+            && c.room() <= MAX_ROOM
+        {
+            lock(&self.codes).push(c);
+        }
+    }
+
+    /// Asks whoever is free first to do `f`.
+    pub fn send<T: Send + 'd>(&self, f: impl FnOnce() -> T + Send + 'd) -> Errand<T> {
+        let out: Brought<T> = Arc::new(Mutex::new(None));
+        let to = out.clone();
+        lock(&self.queue).push_back(Job::Errand(Box::new(move || {
+            let r = catch_unwind(AssertUnwindSafe(f));
+            *lock(&to) = Some(r);
+        })));
+        Errand(out)
+    }
+
+    /// What an errand brings, once it is done; meanwhile this thread helps.
+    pub fn wait<T>(&self, e: Errand<T>) -> T {
+        loop {
+            let got = lock(&e.0).take();
+            match got {
+                Some(Ok(t)) => return t,
+                Some(Err(panic)) => std::panic::resume_unwind(panic),
+                None => {
+                    if !self.help() {
+                        let done = lock(&self.done);
+                        if lock(&e.0).is_none() {
+                            drop(self.news.wait_timeout(done, Duration::from_micros(500)));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Runs a unit that waits, if there is one.
     pub fn help(&self) -> bool {
-        let Some((slot, unit)) = lock(&self.queue).pop_front() else { return false };
-        let done = catch_unwind(AssertUnwindSafe(|| unit.run(self.doc, self.layers))).unwrap_or(Done { tape: None, lost: true, stopped: false });
-        lock(&self.done).insert(slot, done);
-        self.news.notify_all();
+        let Some(job) = lock(&self.queue).pop_front() else { return false };
+        let failed = Done { tape: None, lost: true, stopped: false };
+        let (slot, done) = match job {
+            Job::Unit(slot, unit) => (slot, Some(catch_unwind(AssertUnwindSafe(|| unit.run(self))).unwrap_or(failed))),
+            Job::Lines(l, k) => (l.slot, catch_unwind(AssertUnwindSafe(|| l.gather(k, self))).unwrap_or(Some(failed))),
+            Job::Errand(run) => {
+                run();
+                self.news.notify_all();
+                return true;
+            }
+        };
+        if let Some(done) = done {
+            lock(&self.done).insert(slot, done);
+            self.news.notify_all();
+        }
         true
     }
 
@@ -167,17 +326,47 @@ impl Side for Fleet<'_> {
     fn work(&self) -> bool {
         self.help()
     }
+
+    fn room(&self) -> Vec<u8> {
+        lock(&self.bytes).pop().unwrap_or_default()
+    }
+}
+
+impl Lines {
+    /// Gathers the ink of a group; the last one to finish lays all of it.
+    fn gather(&self, k: usize, fleet: &Fleet<'_>) -> Option<Done> {
+        let _p = h1_core::prof!("feed.lines");
+        let segs = std::mem::take(&mut *lock(&self.groups[k]));
+        let mut path = Path::new();
+        for s in segs {
+            match s {
+                Seg::Built(mut p) => self.ink.gather(&p.verbs, &mut p.pts),
+                Seg::Code(code, from, to) => {
+                    path.clear();
+                    build_onto(&mut path, &code, from, to);
+                    fleet.done_with(code);
+                    self.ink.gather(&path.verbs, &mut path.pts);
+                }
+            }
+        }
+        if self.left.fetch_sub(1, Ordering::AcqRel) > 1 {
+            return None;
+        }
+        let mut tape = lock(&self.tape).take()?;
+        self.ink.lay(&mut tape);
+        Some(Done { tape: Some(tape), lost: false, stopped: false })
+    }
 }
 
 impl Unit {
-    fn run(self, doc: &Document, layers: &Layers) -> Done {
+    fn run(self, fleet: &Fleet<'_>) -> Done {
         let _p = h1_core::prof!("feed.unit");
         let Unit { code, from, to, snap } = self;
         let mut cache = Cache::default();
         cache.fonts = snap.fonts;
         cache.fallback_font = snap.fallback_font;
         cache.next_key = snap.next_key;
-        let mut it = Interp::new(doc, &mut cache, layers, Canvas::taped(snap.tape), snap.base, snap.deadline);
+        let mut it = Interp::new(fleet.doc, &mut cache, fleet.layers, Canvas::taped(snap.tape), snap.base, snap.deadline);
         it.t.gs = snap.gs;
         it.t.saved = snap.saved;
         it.t.unsaved = snap.unsaved;
@@ -193,6 +382,7 @@ impl Unit {
         // A unit ends where it began: with no path and outside any text.
         let lost = it.lost || !it.t.path.is_empty() || it.text.inside || !it.t.canvas.can_dab();
         let stopped = it.stopped && !it.lost;
+        fleet.done_with(code);
         Done { tape: if lost { None } else { it.into_canvas().into_tape() }, lost, stopped }
     }
 }
@@ -456,8 +646,7 @@ impl Interp<'_> {
         if self.stopped {
             return;
         }
-        if let Some(r) = &mut feed.rest {
-            r.extend_from_slice(bytes);
+        if feed.waits(bytes) {
             return;
         }
         let mut buf = std::mem::take(&mut feed.carry);
@@ -482,15 +671,15 @@ impl Interp<'_> {
 
     /// Takes the next bytes of the content with their code (see [`crate::code::tokenize`]).
     pub fn feed_code(&mut self, feed: &mut Feed, bytes: &[u8], code: &Arc<Code>) {
+        self.fleeted = feed.fleet.is_some();
         self.settle(feed, false);
         if self.stopped {
             return;
         }
-        if let Some(r) = &mut feed.rest {
-            r.extend_from_slice(bytes);
+        let Some(&(last, ..)) = code.sync.last() else { return self.feed(feed, bytes) };
+        if feed.waits(bytes) {
             return;
         }
-        let Some(&(last, ..)) = code.sync.last() else { return self.feed(feed, bytes) };
         // Up to the last place the code knows, and one byte more for the word before it to be whole.
         let head = (last + 1).min(bytes.len());
         let mut buf = std::mem::take(&mut feed.carry);
@@ -522,20 +711,97 @@ impl Interp<'_> {
                 feed.rest = Some(r);
             }
         }
+        self.release(feed);
     }
 
     /// Runs what is left once the content is complete.
     pub fn feed_end(&mut self, feed: &mut Feed) {
+        self.finish(feed);
+        let buf = feed.rest.take().unwrap_or_else(|| std::mem::take(&mut feed.carry));
+        if !self.stopped {
+            self.run(&buf);
+            self.finish(feed);
+        }
+        self.lazy.clear();
+    }
+
+    /// Waits for all that others are doing, and lends every thread to it.
+    fn finish(&mut self, feed: &mut Feed) {
+        self.release(feed);
         if let Some(fleet) = feed.fleet {
-            // Whatever units are left, on every thread.
             let _p = h1_core::prof!("feed.settle");
             let n = pool().threads();
             pool().run(n, |_| while fleet.help() {});
         }
         self.settle(feed, true);
-        let buf = feed.rest.take().unwrap_or_else(|| std::mem::take(&mut feed.carry));
-        if !self.stopped {
-            self.run(&buf);
+    }
+
+    /// Builds what the path begins with, by several threads: from here on it is a path like any other.
+    pub(super) fn weave(&mut self) {
+        let _p = h1_core::prof!("feed.build");
+        let segs = std::mem::take(&mut self.lazy);
+        let built: Vec<Mutex<Option<Path>>> = segs.iter().map(|_| Mutex::new(None)).collect();
+        pool().run(segs.len(), |i| {
+            if let Seg::Code(code, from, to) = &segs[i] {
+                *lock(&built[i]) = Some(build(code, *from, *to));
+            }
+        });
+        let tail = std::mem::take(&mut self.t.path);
+        for (b, s) in built.into_iter().zip(segs) {
+            let b = b.into_inner().unwrap_or_else(|e| e.into_inner());
+            let p = match s {
+                Seg::Built(p) => p,
+                Seg::Code(code, from, to) => b.unwrap_or_else(|| build(&code, from, to)),
+            };
+            if self.t.path.verbs.is_empty() { self.t.path = p } else { self.t.path.extend(&p) }
+        }
+        self.t.path.extend(&tail);
+    }
+
+    /// Leaves the stroke of a path whose beginning has not been built for others to lay, if it is long
+    /// and thin enough. Says whether it did; the path is gone then.
+    pub(super) fn stroke_later(&mut self, lim: IRect) -> bool {
+        // A path as long as this is laid as one, whoever does it (see `stroke_hair`).
+        if !self.fleeted || self.lazy.iter().map(Seg::ops).sum::<usize>() < 2 * HAIR_SPLIT {
+            return false;
+        }
+        let Some(job) = self.hair_job(lim) else { return false };
+        let Some(side) = self.t.canvas.tape().map(|t| t.side()) else { return false };
+        let Some(before) = self.t.canvas.swap_tape(side) else { return false };
+        let mut path = std::mem::take(&mut self.lazy);
+        path.push(Seg::Built(std::mem::take(&mut self.t.path)));
+        self.strokes.push((before, Stroke { ink: HairInk::new(job), path }));
+        true
+    }
+
+    /// Hands to the fleet the strokes left for later.
+    fn release(&mut self, feed: &mut Feed) {
+        if self.strokes.is_empty() {
+            return;
+        }
+        let Some(fleet) = feed.fleet else { return };
+        for (before, stroke) in std::mem::take(&mut self.strokes) {
+            let tape = before.side();
+            feed.painted(before);
+            let mut groups = Vec::new();
+            let (mut group, mut ops) = (Vec::new(), 0);
+            for s in stroke.path {
+                ops += s.ops();
+                group.push(s);
+                if ops >= HAIR_PART {
+                    groups.push(Mutex::new(std::mem::take(&mut group)));
+                    ops = 0;
+                }
+            }
+            if !group.is_empty() {
+                groups.push(Mutex::new(group));
+            }
+            let slot = feed.units;
+            feed.units += 1;
+            let n = groups.len();
+            let lines = Arc::new(Lines { slot, ink: stroke.ink, groups, left: AtomicUsize::new(n), tape: Mutex::new(Some(tape)) });
+            lock(&fleet.queue).extend((0..n).map(|k| Job::Lines(lines.clone(), k)));
+            feed.pending.push_back(Pending::Unit(slot));
         }
     }
 
@@ -547,6 +813,7 @@ impl Interp<'_> {
             && self.active.is_empty()
             && t.floor == 0
             && t.path.is_empty()
+            && self.lazy.is_empty()
             && t.pending_clip.is_none()
             && !t.no_color
             && !self.text.inside
@@ -570,7 +837,7 @@ impl Interp<'_> {
                 if at.0 < code.plan.0 {
                     at = self.run_ops(code, &mut cx, at, code.plan.0 as usize);
                 }
-                if let Some((e, l)) = s.ends(self.t.path.is_empty(), !self.text.inside)
+                if let Some((e, l)) = s.ends(self.t.path.is_empty() && self.lazy.is_empty(), !self.text.inside)
                     && l.0 >= e.0.saturating_add(UNIT_OPS)
                     && e.0 >= at.0
                 {
@@ -645,6 +912,7 @@ impl Interp<'_> {
     }
 
     fn snap(&self, tape: Tape) -> Snap {
+        let _p = h1_core::prof!("plan.snap");
         Snap {
             gs: self.t.gs.clone(),
             saved: self.t.saved.clone(),
@@ -667,17 +935,14 @@ impl Interp<'_> {
 
     /// Hands a unit to the fleet. What is painted from now on goes after what the unit paints.
     fn launch(&mut self, feed: &mut Feed, unit: Unit) {
+        self.release(feed);
         let Some(fleet) = feed.fleet else { return };
         let Some(side) = self.t.canvas.tape().map(|t| t.side()) else { return };
         let Some(so_far) = self.t.canvas.swap_tape(side) else { return };
-        if feed.main.is_none() {
-            feed.main = Some(so_far);
-        } else {
-            feed.pending.push_back(Pending::Tape(so_far));
-        }
+        feed.painted(so_far);
         let slot = feed.units;
         feed.units += 1;
-        lock(&fleet.queue).push_back((slot, unit));
+        lock(&fleet.queue).push_back(Job::Unit(slot, Box::new(unit)));
         feed.pending.push_back(Pending::Unit(slot));
         // No more waiting than there are hands for.
         let most = 2 * pool().threads() + 2;
@@ -692,8 +957,10 @@ impl Interp<'_> {
     /// Puts on the tape of the page what the units that are over painted, in order; with `wait`,
     /// all of them.
     fn settle(&mut self, feed: &mut Feed, wait: bool) {
+        self.release(feed);
         let Some(fleet) = feed.fleet else { return };
         let Some(main) = &mut feed.main else { return };
+        let _p = h1_core::prof!("feed.join");
         loop {
             match feed.pending.front() {
                 None => break,
@@ -728,9 +995,9 @@ impl Interp<'_> {
         }
     }
 
-    /// Runs the code as [`Interp::run_ops`] does, with the long runs of operators that only build
-    /// a path built by several threads, a part each.
-    fn run_built(&mut self, code: &Code, cx: &mut Cx, mut at: Pos, to: usize) -> Pos {
+    /// Runs the code as [`Interp::run_ops`] does, but for the long runs of operators that only build a
+    /// path: those are noted, to be built when it is known what for.
+    fn run_built(&mut self, code: &Arc<Code>, cx: &mut Cx, mut at: Pos, to: usize) -> Pos {
         let parts = &code.parts;
         let mut k = parts.partition_point(|p| p.0.0 < at.0);
         while k < parts.len() && parts[k].1.0 as usize <= to && pool().threads() > 1 {
@@ -748,14 +1015,15 @@ impl Interp<'_> {
             if at != run[0].0 || self.stopped {
                 break;
             }
-            let _p = h1_core::prof!("feed.build");
-            let built: Vec<Mutex<Option<Path>>> = run.iter().map(|_| Mutex::new(None)).collect();
-            pool().run(n, |i| *lock(&built[i]) = Some(build(code, run[i].0, run[i].1)));
-            for (b, &(from, end)) in built.into_iter().zip(run) {
-                let b = b.into_inner().unwrap_or_else(|e| e.into_inner());
-                self.t.path.extend(&b.unwrap_or_else(|| build(code, from, end)));
-                at = end;
+            let path = std::mem::take(&mut self.t.path);
+            if !path.verbs.is_empty() {
+                self.lazy.push(Seg::Built(path));
             }
+            // Some parts together, for the memory they share.
+            for few in run.chunks(PARTS) {
+                self.lazy.push(Seg::Code(code.clone(), few[0].0, few[few.len() - 1].1));
+            }
+            at = run[n - 1].1;
         }
         self.run_ops(code, cx, at, to)
     }
@@ -781,9 +1049,23 @@ impl Interp<'_> {
                 // A word that is no operator.
                 continue;
             }
+            if !self.lazy.is_empty() && !code::builds(o) && o != op::STROKE {
+                self.weave();
+            }
             if w & NUMERIC != 0 {
                 match o {
                     op::MOVE if n >= 2 => {
+                        // Some outlines are nothing but ink, and there may be millions.
+                        if n == 2
+                            && self.t.path.is_empty()
+                            && self.lazy.is_empty()
+                            && self.t.pending_clip.is_none()
+                            && let Some((o, v)) = self.fill_code([a[0], a[1]], &ops[oi..], &vals[vi..])
+                        {
+                            oi += o;
+                            vi += v;
+                            continue;
+                        }
                         self.t.path.move_to(f(a[n - 2]), f(a[n - 1]));
                         continue;
                     }
@@ -820,13 +1102,50 @@ impl Interp<'_> {
                         self.paint_path(Some(FillRule::NonZero), false, false);
                         continue;
                     }
+                    op::EO_FILL => {
+                        self.paint_path(Some(FillRule::EvenOdd), false, false);
+                        continue;
+                    }
+                    op::END_PATH => {
+                        self.paint_path(None, false, false);
+                        continue;
+                    }
+                    op::CLIP => {
+                        self.t.pending_clip = Some(FillRule::NonZero);
+                        continue;
+                    }
+                    op::EO_CLIP => {
+                        self.t.pending_clip = Some(FillRule::EvenOdd);
+                        continue;
+                    }
+                    op::SAVE => {
+                        if self.t.saved.len() >= super::MAX_SAVED {
+                            self.t.unsaved += 1;
+                        } else {
+                            self.t.saved.push(self.t.gs.clone());
+                        }
+                        continue;
+                    }
+                    op::RESTORE => {
+                        if self.t.unsaved > 0 {
+                            self.t.unsaved -= 1;
+                        } else if self.t.saved.len() > self.t.floor {
+                            self.t.gs = self.t.saved.pop().unwrap();
+                        }
+                        continue;
+                    }
                     op::STROKE => {
                         self.paint_path(None, true, false);
                         continue;
                     }
                     op::RGB | op::RGB_S if n >= 3 => {
                         let v = [f(a[n - 3]) as f32, f(a[n - 2]) as f32, f(a[n - 1]) as f32];
-                        self.set_color(o == op::RGB_S, self.rgb.clone(), &v);
+                        self.set_rgb(o == op::RGB_S, &v);
+                        continue;
+                    }
+                    op::SC | op::SCN if n == 3 && !self.t.no_color && Arc::ptr_eq(&self.t.gs.fill.cs, &self.rgb) => {
+                        let v = [f(a[0]) as f32, f(a[1]) as f32, f(a[2]) as f32];
+                        self.set_rgb(false, &v);
                         continue;
                     }
                     op::GRAY | op::GRAY_S if n >= 1 => {

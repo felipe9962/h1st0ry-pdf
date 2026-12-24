@@ -285,6 +285,10 @@ impl TexShader {
 }
 
 impl Shader for TexShader {
+    fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
+        note(Arc::as_ptr(&self.tex) as usize, self.tex.bytes());
+    }
+
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
         let m = &self.inv;
         let fy = y as f64 + 0.5;
@@ -339,6 +343,10 @@ impl LayerShader {
 }
 
 impl Shader for LayerShader {
+    fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
+        note(self.data.as_ptr() as usize, std::mem::size_of_val(&self.data[..]));
+    }
+
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
         let r = &self.rect;
         let n = out.len() / 4;

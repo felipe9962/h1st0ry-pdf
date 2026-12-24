@@ -340,8 +340,12 @@ fn soft_masks() {
     for round in 0..60 {
         let (w, h) = (1 + rng.below(9), 1 + rng.below(9));
         let (data, flat) = picture(&mut rng, w, h);
-        // Half of the times on the same grid.
-        let (mw, mh) = if round % 2 == 0 { (w, h) } else { (1 + rng.below(13), 1 + rng.below(13)) };
+        // Half of the times on the same grid, and some on a much finer one.
+        let (mw, mh) = match round % 6 {
+            1 => (1 + rng.below(500), 1 + rng.below(40)),
+            3 | 5 => (1 + rng.below(13), 1 + rng.below(13)),
+            _ => (w, h),
+        };
         let bpc = [1u32, 2, 4, 8, 16][round % 5];
         let max = (1u32 << bpc) - 1;
         let v: Vec<u32> = (0..mw * mh).map(|_| rng.next() as u32 & max).collect();

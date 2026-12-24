@@ -1,118 +1,300 @@
 #!/usr/bin/env python3
 """Generates crates/h1-font/src/data.rs: the standard PDF encodings and the Adobe Glyph List.
 
-Input: a directory with PostScript encoding resources in the layout Ghostscript ships
-(gs_std_e.ps, gs_il1_e.ps, gs_wan_e.ps, gs_mro_e.ps, gs_mex_e.ps, gs_sym_e.ps, gs_dbt_e.ps, gs_agl.ps).
-Only the tables (plain facts from the PDF specification and Adobe's glyph list) are read.
+Sources (all plain data, no Ghostscript files):
+  - Adobe Glyph List (glyphlist.txt, zapfdingbats.txt, aglfn.txt; BSD-3-Clause):
+    https://github.com/adobe-type-tools/agl-aglfn
+  - Unicode Consortium vendor mapping tables (stdenc.txt, symbol.txt, zdingbat.txt,
+    APPLE/ROMAN.TXT, MICSFT/WINDOWS/CP1252.TXT):
+    https://www.unicode.org/Public/MAPPINGS/VENDORS/
+  - ISO 32000-1, Annex D (PDF-specific rules for WinAnsiEncoding, MacRomanEncoding,
+    ZapfDingbats, and the MacExpertEncoding table in Annex D.4).
 
-  python3 tools/gen_fontdata.py RESOURCE_INIT_DIR > crates/h1-font/src/data.rs
+Usage:
+  python3 -I tools/gen_fontdata.py [--offline] SRC_DIR > crates/h1-font/src/data.rs
+
+Missing files are downloaded into SRC_DIR unless --offline is given.
 """
+import os
 import re
 import sys
+import urllib.request
 
-src = sys.argv[1]
-encs = {}
+AGL_BASE = "https://raw.githubusercontent.com/adobe-type-tools/agl-aglfn/master"
+UNI_BASE = "https://www.unicode.org/Public/MAPPINGS/VENDORS"
+
+SOURCES = {
+    "glyphlist.txt": f"{AGL_BASE}/glyphlist.txt",
+    "zapfdingbats.txt": f"{AGL_BASE}/zapfdingbats.txt",
+    "aglfn.txt": f"{AGL_BASE}/aglfn.txt",
+    "stdenc.txt": f"{UNI_BASE}/ADOBE/stdenc.txt",
+    "symbol.txt": f"{UNI_BASE}/ADOBE/symbol.txt",
+    "zdingbat.txt": f"{UNI_BASE}/ADOBE/zdingbat.txt",
+    "macroman.txt": f"{UNI_BASE}/APPLE/ROMAN.TXT",
+    "cp1252.txt": f"{UNI_BASE}/MICSFT/WINDOWS/CP1252.TXT",
+}
+
+MAX_DOWNLOAD_BYTES = 2 << 20
+NAME_RE = re.compile(r"^[A-Za-z0-9]+$")
+HEX_RE = re.compile(r"^[0-9A-Fa-f]{4,6}$")
+
+# ISO 32000-1, Annex D.2 & Table 115: Mac OS Roman codes omitted from PDF MacRomanEncoding.
+MAC_ROMAN_OMITTED = {
+    0xAD, 0xB0, 0xB2, 0xB3, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBD, 0xC3, 0xC5, 0xC6, 0xD7, 0xF0,
+}
+
+# ISO 32000-1, Annex D.4: MacExpertEncoding code -> glyph name (facts from the PDF specification).
+MAC_EXPERT_ANNEX_D4 = {
+    0x20: "space", 0x21: "exclamsmall", 0x22: "Hungarumlautsmall", 0x23: "centoldstyle", 0x24: "dollaroldstyle", 0x25: "dollarsuperior",
+    0x26: "ampersandsmall", 0x27: "Acutesmall", 0x28: "parenleftsuperior", 0x29: "parenrightsuperior", 0x2A: "twodotenleader", 0x2B: "onedotenleader",
+    0x2C: "comma", 0x2D: "hyphen", 0x2E: "period", 0x2F: "fraction", 0x30: "zerooldstyle", 0x31: "oneoldstyle",
+    0x32: "twooldstyle", 0x33: "threeoldstyle", 0x34: "fouroldstyle", 0x35: "fiveoldstyle", 0x36: "sixoldstyle", 0x37: "sevenoldstyle",
+    0x38: "eightoldstyle", 0x39: "nineoldstyle", 0x3A: "colon", 0x3B: "semicolon", 0x3D: "threequartersemdash", 0x3F: "questionsmall",
+    0x44: "Ethsmall", 0x47: "onequarter", 0x48: "onehalf", 0x49: "threequarters", 0x4A: "oneeighth", 0x4B: "threeeighths",
+    0x4C: "fiveeighths", 0x4D: "seveneighths", 0x4E: "onethird", 0x4F: "twothirds", 0x56: "ff", 0x57: "fi",
+    0x58: "fl", 0x59: "ffi", 0x5A: "ffl", 0x5B: "parenleftinferior", 0x5D: "parenrightinferior", 0x5E: "Circumflexsmall",
+    0x5F: "hypheninferior", 0x60: "Gravesmall", 0x61: "Asmall", 0x62: "Bsmall", 0x63: "Csmall", 0x64: "Dsmall",
+    0x65: "Esmall", 0x66: "Fsmall", 0x67: "Gsmall", 0x68: "Hsmall", 0x69: "Ismall", 0x6A: "Jsmall",
+    0x6B: "Ksmall", 0x6C: "Lsmall", 0x6D: "Msmall", 0x6E: "Nsmall", 0x6F: "Osmall", 0x70: "Psmall",
+    0x71: "Qsmall", 0x72: "Rsmall", 0x73: "Ssmall", 0x74: "Tsmall", 0x75: "Usmall", 0x76: "Vsmall",
+    0x77: "Wsmall", 0x78: "Xsmall", 0x79: "Ysmall", 0x7A: "Zsmall", 0x7B: "colonmonetary", 0x7C: "onefitted",
+    0x7D: "rupiah", 0x7E: "Tildesmall", 0x81: "asuperior", 0x82: "centsuperior", 0x87: "Aacutesmall", 0x88: "Agravesmall",
+    0x89: "Acircumflexsmall", 0x8A: "Adieresissmall", 0x8B: "Atildesmall", 0x8C: "Aringsmall", 0x8D: "Ccedillasmall", 0x8E: "Eacutesmall",
+    0x8F: "Egravesmall", 0x90: "Ecircumflexsmall", 0x91: "Edieresissmall", 0x92: "Iacutesmall", 0x93: "Igravesmall", 0x94: "Icircumflexsmall",
+    0x95: "Idieresissmall", 0x96: "Ntildesmall", 0x97: "Oacutesmall", 0x98: "Ogravesmall", 0x99: "Ocircumflexsmall", 0x9A: "Odieresissmall",
+    0x9B: "Otildesmall", 0x9C: "Uacutesmall", 0x9D: "Ugravesmall", 0x9E: "Ucircumflexsmall", 0x9F: "Udieresissmall", 0xA1: "eightsuperior",
+    0xA2: "fourinferior", 0xA3: "threeinferior", 0xA4: "sixinferior", 0xA5: "eightinferior", 0xA6: "seveninferior", 0xA7: "Scaronsmall",
+    0xA9: "centinferior", 0xAA: "twoinferior", 0xAC: "Dieresissmall", 0xAE: "Caronsmall", 0xAF: "osuperior", 0xB0: "fiveinferior",
+    0xB2: "commainferior", 0xB3: "periodinferior", 0xB4: "Yacutesmall", 0xB6: "dollarinferior", 0xB9: "Thornsmall", 0xBB: "nineinferior",
+    0xBC: "zeroinferior", 0xBD: "Zcaronsmall", 0xBE: "AEsmall", 0xBF: "Oslashsmall", 0xC0: "questiondownsmall", 0xC1: "oneinferior",
+    0xC2: "Lslashsmall", 0xC9: "Cedillasmall", 0xCF: "OEsmall", 0xD0: "figuredash", 0xD1: "hyphensuperior", 0xD6: "exclamdownsmall",
+    0xD8: "Ydieresissmall", 0xDA: "onesuperior", 0xDB: "twosuperior", 0xDC: "threesuperior", 0xDD: "foursuperior", 0xDE: "fivesuperior",
+    0xDF: "sixsuperior", 0xE0: "sevensuperior", 0xE1: "ninesuperior", 0xE2: "zerosuperior", 0xE4: "esuperior", 0xE5: "rsuperior",
+    0xE6: "tsuperior", 0xE9: "isuperior", 0xEA: "ssuperior", 0xEB: "dsuperior", 0xF1: "lsuperior", 0xF2: "Ogoneksmall",
+    0xF3: "Brevesmall", 0xF4: "Macronsmall", 0xF5: "bsuperior", 0xF6: "nsuperior", 0xF7: "msuperior", 0xF8: "commasuperior",
+    0xF9: "periodsuperior", 0xFA: "Dotaccentsmall", 0xFB: "Ringsmall",
+}
 
 
-def tokens(name):
-    out = []
-    for line in open(f"{src}/{name}", encoding="latin-1"):
-        line = line.split("%", 1)[0]
-        out += line.split()
+def ensure_sources(src_dir, offline):
+    if not offline:
+        os.makedirs(src_dir, exist_ok=True)
+    for fname, url in SOURCES.items():
+        path = os.path.join(src_dir, fname)
+        if os.path.exists(path):
+            continue
+        if offline:
+            raise SystemExit(f"missing {path} (run without --offline to download)")
+        print(f"downloading {url} -> {path}", file=sys.stderr)
+        req = urllib.request.Request(url, headers={"User-Agent": "h1st0ry-pdf-gen_fontdata"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = resp.read(MAX_DOWNLOAD_BYTES + 1)
+        if len(data) > MAX_DOWNLOAD_BYTES:
+            raise SystemExit(f"{url}: response exceeds {MAX_DOWNLOAD_BYTES} bytes")
+        tmp = path + ".part"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+
+
+def check_name(name, where):
+    if not NAME_RE.match(name):
+        raise ValueError(f"{where}: unexpected glyph name {name!r}")
+    return name
+
+
+def parse_agl(path):
+    """Reads Adobe glyphlist.txt or zapfdingbats.txt, keeping single-codepoint mappings."""
+    out = {}
+    with open(path, encoding="ascii") as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(";")
+            if len(parts) != 2:
+                raise ValueError(f"{path}:{lineno}: expected 2 fields")
+            name, codes = parts[0].strip(), parts[1].strip()
+            check_name(name, f"{path}:{lineno}")
+            if " " in codes:
+                continue
+            if not HEX_RE.match(codes):
+                raise ValueError(f"{path}:{lineno}: bad code point {codes!r}")
+            out[name] = int(codes, 16)
     return out
 
 
-def encoding(fname, ename):
-    t = tokens(fname)
-    i = t.index("/" + ename) + 1
-    names = []
-    while i < len(t) and len(names) < 256:
-        tok = t[i]
-        if tok.startswith("/"):
-            names.append(tok[1:])
-            i += 1
-        elif tok in encs and t[i + 3] == "getinterval":
-            a, n = int(t[i + 1]), int(t[i + 2])
-            names += encs[tok][a:a + n]
-            i += 6
-        else:
-            break
-    assert len(names) == 256, (ename, len(names))
-    encs[ename] = names
+def parse_aglfn(path):
+    """Reads Adobe aglfn.txt -> {code_point: canonical_glyph_name}."""
+    out = {}
+    with open(path, encoding="ascii") as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(";")
+            if len(parts) != 3:
+                raise ValueError(f"{path}:{lineno}: expected 3 fields")
+            code_hex, name = parts[0].strip(), parts[1].strip()
+            if not HEX_RE.match(code_hex):
+                raise ValueError(f"{path}:{lineno}: bad code point {code_hex!r}")
+            check_name(name, f"{path}:{lineno}")
+            out[int(code_hex, 16)] = name
+    return out
+
+
+def unicode_to_name_map(agl, aglfn):
+    """Maps Unicode scalar values to PostScript glyph names, preferring AGLFN and non-afii names."""
+    u2name = {}
+    for name, cp in sorted(agl.items()):
+        cur = u2name.get(cp)
+        if cur is None or (cur.startswith("afii") and not name.startswith("afii")):
+            u2name[cp] = name
+    u2name.update(aglfn)
+    return u2name
+
+
+def parse_adobe_vendor_encoding(path, skip_cus=False):
+    """Reads Unicode Consortium ADOBE/{stdenc,symbol,zdingbat}.txt (PostScript name in field 4)."""
+    names = [""] * 256
+    with open(path, encoding="ascii") as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split("\t")
+            if len(fields) < 4:
+                raise ValueError(f"{path}:{lineno}: expected 4 tab-separated fields")
+            code = int(fields[1].strip(), 16)
+            if not (0 <= code < 256):
+                raise ValueError(f"{path}:{lineno}: code out of range {code:#x}")
+            ps_field = fields[3].lstrip("#").strip()
+            if skip_cus and "(CUS)" in ps_field:
+                continue
+            ps_name = check_name(ps_field.split()[0], f"{path}:{lineno}")
+            if names[code] and names[code] != ps_name:
+                raise ValueError(f"{path}:{lineno}: conflicting names for {code:#x}: {names[code]} vs {ps_name}")
+            names[code] = ps_name
     return names
 
 
-encoding("gs_std_e.ps", "StandardEncoding")
-encoding("gs_il1_e.ps", "ISOLatin1Encoding")
-encoding("gs_wan_e.ps", "WinAnsiEncoding")
-encoding("gs_mro_e.ps", "MacRomanEncoding")
-encoding("gs_mex_e.ps", "MacExpertEncoding")
-encoding("gs_sym_e.ps", "SymbolEncoding")
-encoding("gs_dbt_e.ps", "DingbatsEncoding")
+def parse_vendor_codepage(path):
+    """Reads Unicode Consortium 2-column code -> Unicode tables (CP1252.TXT, APPLE/ROMAN.TXT)."""
+    out = {}
+    with open(path, encoding="ascii") as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            cols = line.split()
+            if len(cols) < 2:
+                continue
+            code = int(cols[0], 16)
+            cp = int(cols[1], 16)
+            if not (0 <= code < 256):
+                raise ValueError(f"{path}:{lineno}: code out of range {code:#x}")
+            out[code] = cp
+    return out
 
-agl = {}
-for m in re.finditer(r"^/(\S+)\s+16#([0-9A-Fa-f]+)\s*$", open(f"{src}/gs_agl.ps", encoding="latin-1").read(), re.M):
-    agl[m.group(1)] = int(m.group(2), 16)
 
-# ZapfDingbats glyph names (Adobe's zapfdingbats.txt): code point per name, by the font's own encoding order.
-DINGBATS = {
-    "a1": 0x2701, "a2": 0x2702, "a202": 0x2703, "a3": 0x2704, "a4": 0x260E, "a5": 0x2706, "a119": 0x2707,
-    "a118": 0x2708, "a117": 0x2709, "a11": 0x261B, "a12": 0x261E, "a13": 0x270C, "a14": 0x270D, "a15": 0x270E,
-    "a16": 0x270F, "a105": 0x2710, "a17": 0x2711, "a18": 0x2712, "a19": 0x2713, "a20": 0x2714, "a21": 0x2715,
-    "a22": 0x2716, "a23": 0x2717, "a24": 0x2718, "a25": 0x2719, "a26": 0x271A, "a27": 0x271B, "a28": 0x271C,
-    "a6": 0x271D, "a7": 0x271E, "a8": 0x271F, "a9": 0x2720, "a10": 0x2721, "a29": 0x2722, "a30": 0x2723,
-    "a31": 0x2724, "a32": 0x2725, "a33": 0x2726, "a34": 0x2727, "a35": 0x2605, "a36": 0x2729, "a37": 0x272A,
-    "a38": 0x272B, "a39": 0x272C, "a40": 0x272D, "a41": 0x272E, "a42": 0x272F, "a43": 0x2730, "a44": 0x2731,
-    "a45": 0x2732, "a46": 0x2733, "a47": 0x2734, "a48": 0x2735, "a49": 0x2736, "a50": 0x2737, "a51": 0x2738,
-    "a52": 0x2739, "a53": 0x273A, "a54": 0x273B, "a55": 0x273C, "a56": 0x273D, "a57": 0x273E, "a58": 0x273F,
-    "a59": 0x2740, "a60": 0x2741, "a61": 0x2742, "a62": 0x2743, "a63": 0x2744, "a64": 0x2745, "a65": 0x2746,
-    "a66": 0x2747, "a67": 0x2748, "a68": 0x2749, "a69": 0x274A, "a70": 0x274B, "a71": 0x25CF, "a72": 0x274D,
-    "a73": 0x25A0, "a74": 0x274F, "a203": 0x2750, "a75": 0x2751, "a204": 0x2752, "a76": 0x25B2, "a77": 0x25BC,
-    "a78": 0x25C6, "a79": 0x2756, "a81": 0x25D7, "a82": 0x2758, "a83": 0x2759, "a84": 0x275A, "a97": 0x275B,
-    "a98": 0x275C, "a99": 0x275D, "a100": 0x275E, "a101": 0x2761, "a102": 0x2762, "a103": 0x2763,
-    "a104": 0x2764, "a106": 0x2765, "a107": 0x2766, "a108": 0x2767, "a112": 0x2663, "a111": 0x2666,
-    "a110": 0x2665, "a109": 0x2660, "a120": 0x2460, "a121": 0x2461, "a122": 0x2462, "a123": 0x2463,
-    "a124": 0x2464, "a125": 0x2465, "a126": 0x2466, "a127": 0x2467, "a128": 0x2468, "a129": 0x2469,
-    "a130": 0x2776, "a131": 0x2777, "a132": 0x2778, "a133": 0x2779, "a134": 0x277A, "a135": 0x277B,
-    "a136": 0x277C, "a137": 0x277D, "a138": 0x277E, "a139": 0x277F, "a140": 0x2780, "a141": 0x2781,
-    "a142": 0x2782, "a143": 0x2783, "a144": 0x2784, "a145": 0x2785, "a146": 0x2786, "a147": 0x2787,
-    "a148": 0x2788, "a149": 0x2789, "a150": 0x278A, "a151": 0x278B, "a152": 0x278C, "a153": 0x278D,
-    "a154": 0x278E, "a155": 0x278F, "a156": 0x2790, "a157": 0x2791, "a158": 0x2792, "a159": 0x2793,
-    "a160": 0x2794, "a161": 0x2192, "a163": 0x2194, "a164": 0x2195, "a196": 0x2798, "a165": 0x2799,
-    "a192": 0x279A, "a166": 0x279B, "a167": 0x279C, "a168": 0x279D, "a169": 0x279E, "a170": 0x279F,
-    "a171": 0x27A0, "a172": 0x27A1, "a173": 0x27A2, "a162": 0x27A3, "a174": 0x27A4, "a175": 0x27A5,
-    "a176": 0x27A6, "a177": 0x27A7, "a178": 0x27A8, "a179": 0x27A9, "a193": 0x27AA, "a180": 0x27AB,
-    "a199": 0x27AC, "a181": 0x27AD, "a200": 0x27AE, "a182": 0x27AF, "a201": 0x27B1, "a183": 0x27B2,
-    "a184": 0x27B3, "a197": 0x27B4, "a185": 0x27B5, "a194": 0x27B6, "a198": 0x27B7, "a186": 0x27B8,
-    "a195": 0x27B9, "a187": 0x27BA, "a188": 0x27BB, "a189": 0x27BC, "a190": 0x27BD, "a191": 0x27BE,
-    "a89": 0x2768, "a90": 0x2769, "a93": 0x276A, "a94": 0x276B, "a91": 0x276C, "a92": 0x276D, "a205": 0x276E,
-    "a85": 0x276F, "a206": 0x2770, "a86": 0x2771, "a87": 0x2772, "a88": 0x2773, "a95": 0x2774, "a96": 0x2775,
-}
+def build_win_ansi(cp1252, u2name):
+    """ISO 32000-1, Annex D.2 WinAnsiEncoding from CP1252 plus PDF Annex D.2 notes 3, 5 and 6."""
+    names = [""] * 256
+    for code in range(0x20, 0x100):
+        if code == 0xA0:
+            # Annex D.2, note 6: octal 240 maps to space.
+            names[code] = "space"
+        elif code == 0xAD:
+            # Annex D.2, note 5: octal 255 maps to hyphen.
+            names[code] = "hyphen"
+        elif code == 0x7F or code not in cp1252:
+            # Annex D.2, note 3: unused codes above octal 040 map to bullet.
+            names[code] = "bullet"
+        else:
+            names[code] = u2name[cp1252[code]]
+    return names
 
-print("//! Standard PDF encodings and the Adobe Glyph List. Generated by tools/gen_fontdata.py: do not edit.")
-print("//!")
-print("//! The glyph list is Adobe's (Adobe Glyph List 2.0 and zapfdingbats.txt, BSD 3-clause licence).")
-print()
-for rust, ename in (("STANDARD", "StandardEncoding"), ("WIN_ANSI", "WinAnsiEncoding"),
-                    ("MAC_ROMAN", "MacRomanEncoding"), ("MAC_EXPERT", "MacExpertEncoding"),
-                    ("SYMBOL", "SymbolEncoding"), ("ZAPF_DINGBATS", "DingbatsEncoding")):
-    print(f"/// {ename}: glyph name per code; \"\" where the code is not defined.")
-    print(f"pub static {rust}: [&str; 256] = [")
-    names = encs[ename]
-    for i in range(0, 256, 8):
-        print("    " + " ".join('"%s",' % ("" if n == ".notdef" else n) for n in names[i:i + 8]))
+
+def build_mac_roman(apple_roman, u2name):
+    """ISO 32000-1, Annex D.2 MacRomanEncoding from Apple Roman plus PDF Annex D.2 notes 1 and 6."""
+    names = [""] * 256
+    for code in range(0x20, 0x100):
+        if code == 0x7F or code in MAC_ROMAN_OMITTED:
+            continue
+        if code == 0xCA:
+            # Annex D.2, note 6: octal 312 maps to space.
+            names[code] = "space"
+        elif code == 0xDB:
+            # Annex D.2, note 1: octal 333 remains currency (changed to Euro in Mac OS 8.5).
+            names[code] = "currency"
+        else:
+            names[code] = u2name[apple_roman[code]]
+    return names
+
+
+def build_mac_expert():
+    names = [""] * 256
+    for code, name in MAC_EXPERT_ANNEX_D4.items():
+        names[code] = check_name(name, f"MAC_EXPERT_ANNEX_D4[{code:#x}]")
+    return names
+
+
+def main(argv):
+    offline = False
+    args = []
+    for a in argv:
+        if a == "--offline":
+            offline = True
+        else:
+            args.append(a)
+    if len(args) != 1:
+        raise SystemExit("usage: python3 -I tools/gen_fontdata.py [--offline] SRC_DIR > crates/h1-font/src/data.rs")
+    src_dir = args[0]
+    ensure_sources(src_dir, offline)
+
+    agl = parse_agl(os.path.join(src_dir, "glyphlist.txt"))
+    dingbats = parse_agl(os.path.join(src_dir, "zapfdingbats.txt"))
+    aglfn = parse_aglfn(os.path.join(src_dir, "aglfn.txt"))
+    u2name = unicode_to_name_map(agl, aglfn)
+
+    encs = {
+        "StandardEncoding": parse_adobe_vendor_encoding(os.path.join(src_dir, "stdenc.txt")),
+        "WinAnsiEncoding": build_win_ansi(parse_vendor_codepage(os.path.join(src_dir, "cp1252.txt")), u2name),
+        "MacRomanEncoding": build_mac_roman(parse_vendor_codepage(os.path.join(src_dir, "macroman.txt")), u2name),
+        "MacExpertEncoding": build_mac_expert(),
+        "SymbolEncoding": parse_adobe_vendor_encoding(os.path.join(src_dir, "symbol.txt")),
+        # ISO 32000-1, Annex D.6 omits the 14 NeXT/DPS Corporate Use Subarea codes (0x80..=0x8D).
+        "DingbatsEncoding": parse_adobe_vendor_encoding(os.path.join(src_dir, "zdingbat.txt"), skip_cus=True),
+    }
+
+    print("//! Standard PDF encodings and the Adobe Glyph List. Generated by tools/gen_fontdata.py: do not edit.")
+    print("//!")
+    print("//! The glyph list is Adobe's (Adobe Glyph List 2.0 and zapfdingbats.txt, BSD 3-clause licence).")
+    print()
+    for rust, ename in (("STANDARD", "StandardEncoding"), ("WIN_ANSI", "WinAnsiEncoding"),
+                        ("MAC_ROMAN", "MacRomanEncoding"), ("MAC_EXPERT", "MacExpertEncoding"),
+                        ("SYMBOL", "SymbolEncoding"), ("ZAPF_DINGBATS", "DingbatsEncoding")):
+        print(f"/// {ename}: glyph name per code; \"\" where the code is not defined.")
+        print(f"pub static {rust}: [&str; 256] = [")
+        names = encs[ename]
+        for i in range(0, 256, 8):
+            print("    " + " ".join('"%s",' % n for n in names[i:i + 8]))
+        print("];")
+        print()
+    print("/// Adobe Glyph List: (glyph name, code point), sorted by name (byte order) for binary search.")
+    items = sorted(agl.items(), key=lambda kv: kv[0].encode())
+    print(f"pub static GLYPH_LIST: [(&str, u32); {len(items)}] = [")
+    for n, c in items:
+        print(f'    ("{n}", 0x{c:04X}),')
     print("];")
     print()
-print("/// Adobe Glyph List: (glyph name, code point), sorted by name (byte order) for binary search.")
-items = sorted(agl.items(), key=lambda kv: kv[0].encode())
-print(f"pub static GLYPH_LIST: [(&str, u32); {len(items)}] = [")
-for n, c in items:
-    print(f'    ("{n}", 0x{c:04X}),')
-print("];")
-print()
-print("/// ZapfDingbats glyph names: (name, code point), sorted by name (byte order).")
-items = sorted(DINGBATS.items(), key=lambda kv: kv[0].encode())
-print(f"pub static DINGBATS: [(&str, u32); {len(items)}] = [")
-for n, c in items:
-    print(f'    ("{n}", 0x{c:04X}),')
-print("];")
+    print("/// ZapfDingbats glyph names: (name, code point), sorted by name (byte order).")
+    items = sorted(dingbats.items(), key=lambda kv: kv[0].encode())
+    print(f"pub static DINGBATS: [(&str, u32); {len(items)}] = [")
+    for n, c in items:
+        print(f'    ("{n}", 0x{c:04X}),')
+    print("];")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

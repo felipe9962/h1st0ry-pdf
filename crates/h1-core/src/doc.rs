@@ -184,13 +184,77 @@ impl Section {
 struct Xref {
     /// Newest first.
     sections: Vec<Section>,
+    /// The entries of all of them, once there were too many to look through and too few for the
+    /// numbers they go up to.
+    sparse: Option<IntMap<u32, XEntry>>,
     /// One past the largest object number described.
     size: u32,
+    /// How many entries there are.
+    total: usize,
+    /// Bytes the cross-reference streams decode to, which are kept.
+    decoded: usize,
 }
 
+/// Sections from which they are made into one.
+const MANY_SECTIONS: usize = 24;
+/// The most entries that are held apart from the file, and the most sections that are looked through
+/// when there are more.
+const MAX_ENTRIES: usize = 1 << 25;
+const MAX_SECTIONS: usize = 1024;
+
 impl Xref {
+    /// Makes many small sections into one table where newer entries win. Returns false if there is too
+    /// much of everything for that.
+    fn flatten(&mut self, file: &[u8]) -> bool {
+        for s in &self.sections {
+            let (first, count) = s.range();
+            self.size = self.size.max(first.saturating_add(count));
+            self.total = self.total.saturating_add(count as usize);
+        }
+        if self.sections.len() <= MANY_SECTIONS {
+            return true;
+        }
+        if self.total > MAX_ENTRIES {
+            return self.sections.len() <= MAX_SECTIONS;
+        }
+        // Numbers may be anything: a table with a place for each is not always at hand.
+        let size = self.size as usize;
+        if size <= (2 * self.total + (1 << 16)).min(MAX_ENTRIES) {
+            let mut entries = vec![XEntry::Free; size];
+            self.each(file, |n, e| entries[n as usize] = e);
+            self.sections = vec![Section::Table { first: 0, entries }];
+        } else {
+            let mut entries = IntMap::default();
+            self.each(file, |n, e| {
+                entries.insert(n, e);
+            });
+            self.sections.clear();
+            self.sparse = Some(entries);
+        }
+        true
+    }
+
+    /// Gives every entry in use to `f`, those of older sections first.
+    fn each(&self, file: &[u8], mut f: impl FnMut(u32, XEntry)) {
+        for s in self.sections.iter().rev() {
+            let (first, count) = s.range();
+            for n in first..first.saturating_add(count) {
+                let e = s.get(n, file);
+                if e != XEntry::Free {
+                    f(n, e);
+                }
+            }
+        }
+        for (&n, &e) in self.sparse.iter().flatten() {
+            f(n, e);
+        }
+    }
+
     #[inline]
     fn get(&self, num: u32, file: &[u8]) -> XEntry {
+        if let Some(t) = &self.sparse {
+            return t.get(&num).copied().unwrap_or(XEntry::Free);
+        }
         for s in &self.sections {
             let e = s.get(num, file);
             if e != XEntry::Free {
@@ -306,9 +370,45 @@ fn ends_stream_at(data: &[u8], mut p: usize) -> bool {
     data[p.min(data.len())..].starts_with(b"endstream") || data[p.min(data.len())..].starts_with(b"endobj")
 }
 
+/// Bounds what is read of objects that have no end. A string that is never closed takes the rest of
+/// the file, and a file may hold hundreds of thousands of them: once they have cost many times the
+/// size of the file, each one is given only a few bytes more.
+struct Meter {
+    /// Bytes read so far of objects that went on to the end of the data.
+    spent: AtomicUsize,
+}
+
+impl Meter {
+    const FREE: usize = 16 << 20;
+    const LEAST: usize = 1024;
+
+    const fn new() -> Meter {
+        Meter { spent: AtomicUsize::new(0) }
+    }
+
+    /// As much of `data` as an object at `pos` may take.
+    fn view<'a>(&self, data: &'a [u8], pos: usize) -> &'a [u8] {
+        let spent = self.spent.load(Ordering::Relaxed);
+        if spent == 0 {
+            return data;
+        }
+        let left = (Meter::FREE + 4 * data.len()).saturating_sub(spent).max(Meter::LEAST);
+        &data[..pos.saturating_add(left).min(data.len())]
+    }
+
+    /// Takes note of an object at `pos` whose reading ended at `end` of what [`Meter::view`] gave.
+    #[inline]
+    fn note(&self, view: &[u8], pos: usize, end: usize) {
+        if end >= view.len() {
+            self.spent.fetch_add(end.saturating_sub(pos), Ordering::Relaxed);
+        }
+    }
+}
+
 /// Parses `num gen obj ... [stream]` at `pos`. `resolve_len` supplies indirect /Length values.
 fn parse_indirect(
     data: &[u8],
+    meter: &Meter,
     pos: usize,
     expect: Option<u32>,
     resolve_len: &dyn Fn(ObjRef) -> Option<i64>,
@@ -316,7 +416,8 @@ fn parse_indirect(
     if pos >= data.len() {
         return None;
     }
-    let mut p = Parser::new(data, pos);
+    let view = meter.view(data, pos);
+    let mut p = Parser::new(view, pos);
     let Tok::Int(n) = p.next_tok() else { return None };
     let Tok::Int(g) = p.next_tok() else { return None };
     let t = p.next_tok();
@@ -333,6 +434,7 @@ fn parse_indirect(
     }
     let id = ObjRef { num: n as u32, generation: g.clamp(0, 65535) as u16 };
     let obj = p.object().unwrap_or(Object::Null);
+    meter.note(view, pos, p.pos());
     if let Object::Dict(d) = &obj {
         let save = p.pos();
         let t = p.next_tok();
@@ -350,12 +452,14 @@ fn parse_indirect(
                 }
             }
             let end = end.unwrap_or_else(|| {
-                let mut e = match find(&data[s..], b"endstream") {
+                let view = meter.view(data, s);
+                let rest = view.get(s..).unwrap_or_default();
+                let mut e = match find(rest, b"endstream").or_else(|| find(rest, b"endobj")) {
                     Some(q) => s + q,
-                    None => match find(&data[s..], b"endobj") {
-                        Some(q) => s + q,
-                        None => data.len(),
-                    },
+                    None => {
+                        meter.note(view, s, view.len());
+                        view.len().max(s)
+                    }
                 };
                 // One end-of-line before the keyword belongs to the syntax, not to the data.
                 if e > s && data[e - 1] == b'\n' {
@@ -489,26 +593,30 @@ impl Ctx<'_> {
     }
 
     /// What a Brotli stream may copy from before its own bytes: the stream at /D of its parameters.
-    fn brotli_prefix(&self, parms: &Option<Arc<Dict>>, depth: usize) -> Vec<u8> {
+    fn brotli_prefix(&self, parms: &Option<Arc<Dict>>, max: usize, depth: usize) -> Vec<u8> {
         let Some(d) = parms.as_ref().and_then(|p| p.get(b"D")) else { return Vec::new() };
         match (self.resolve)(d) {
             // A dictionary may be compressed with one of its own, and that is as far as it goes.
-            Object::Stream(s) if depth < 2 => self.decode_at(&s, depth + 1).data.into_owned(),
+            Object::Stream(s) if depth < 2 => self.decode_at(&s, depth + 1, max).data.into_owned(),
             _ => Vec::new(),
         }
     }
 
     fn brotli(&self, data: &[u8], parms: &Option<Arc<Dict>>, max: usize, depth: usize) -> (Vec<u8>, bool) {
-        let prefix = self.brotli_prefix(parms, depth);
+        let prefix = self.brotli_prefix(parms, max, depth);
         let out = h1_brotli::decode_with_prefix(data, &prefix, max);
         (out.bytes, out.complete)
     }
 
     fn decode<'b>(&'b self, s: &'b Stream) -> Decoded<'b> {
-        self.decode_at(s, 0)
+        self.decode_at(s, 0, filters::MAX_DECODED)
     }
 
-    fn decode_at<'b>(&'b self, s: &'b Stream, depth: usize) -> Decoded<'b> {
+    fn decode_max<'b>(&'b self, s: &'b Stream, max: usize) -> Decoded<'b> {
+        self.decode_at(s, 0, max)
+    }
+
+    fn decode_at<'b>(&'b self, s: &'b Stream, depth: usize, max: usize) -> Decoded<'b> {
         let mut data = self.raw(s);
         let mut ok = true;
         for (name, parms) in self.filters(&s.dict) {
@@ -523,25 +631,36 @@ impl Ctx<'_> {
             if let Some(f) = image {
                 return Decoded { data, image: Some((f, parms)), ok };
             }
+            let mut capped = false;
             let out: Vec<u8> = match n {
                 b"FlateDecode" | b"Fl" => {
-                    let (v, good) = inflate::inflate(&data, true, 0, filters::MAX_DECODED);
+                    let (v, good) = inflate::inflate(&data, true, 0, max);
                     ok &= good;
+                    capped = !good && v.len() >= max;
                     filters::unpredict(v, &self.predictor(&parms))
                 }
                 b"LZWDecode" | b"LZW" => {
                     let early = parms.as_ref().map(|d| self.int(d, b"EarlyChange", 1) != 0).unwrap_or(true);
-                    let v = filters::lzw(&data, early, filters::MAX_DECODED);
+                    let v = filters::lzw(&data, early, max);
+                    capped = v.len() >= max;
                     filters::unpredict(v, &self.predictor(&parms))
                 }
                 b"BrotliDecode" | b"Br" => {
-                    let (v, good) = self.brotli(&data, &parms, filters::MAX_DECODED, depth);
+                    let (v, good) = self.brotli(&data, &parms, max, depth);
                     ok &= good;
+                    capped = !good && v.len() >= max;
                     filters::unpredict(v, &self.predictor(&parms))
                 }
                 b"ASCII85Decode" | b"A85" => filters::ascii85(&data),
                 b"ASCIIHexDecode" | b"AHx" => filters::ascii_hex(&data),
-                b"RunLengthDecode" | b"RL" => filters::run_length(&data, filters::MAX_DECODED),
+                b"RunLengthDecode" | b"RL" => {
+                    let v = filters::run_length(&data, max);
+                    if v.len() >= max {
+                        ok = false;
+                        capped = true;
+                    }
+                    v
+                }
                 b"Crypt" => continue,
                 _ => {
                     ok = false;
@@ -549,6 +668,9 @@ impl Ctx<'_> {
                 }
             };
             data = Cow::Owned(out);
+            if capped {
+                break;
+            }
         }
         Decoded { data, image: None, ok }
     }
@@ -589,10 +711,32 @@ struct Frame {
 
 #[derive(Default)]
 struct Walk {
+    /// The nodes from the root to the last page looked for.
     stack: Vec<Frame>,
+    /// Those same nodes.
+    on_path: IntMap<u32, ()>,
     /// (depth of the defining node in `stack`, attributes in effect from there on).
     attrs: Vec<(usize, Attrs)>,
     kids_cache: IntMap<u32, Arc<Vec<u32>>>,
+}
+
+impl Walk {
+    /// Goes down to a node; says `false` if the path goes through it already.
+    fn push(&mut self, f: Frame) -> bool {
+        self.stack.push(f);
+        self.on_path.insert(f.num, ()).is_none()
+    }
+
+    fn pop(&mut self) {
+        if let Some(f) = self.stack.pop() {
+            self.on_path.remove(&f.num);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.stack.clear();
+        self.on_path.clear();
+    }
 }
 
 const K_KIDS: usize = 0;
@@ -636,13 +780,14 @@ fn skip_value(lex: &mut Lexer<'_>, arena: &mut Vec<u8>) {
     }
 }
 
-/// Finds the value positions of `keys` in the dictionary at `pos` without building objects.
-fn scan_dict(bytes: &[u8], pos: usize, keys: &[&[u8]], out: &mut [usize]) -> bool {
+/// Finds the value positions of `keys` in the dictionary at `pos` without building objects. Returns
+/// where it ends, if there is a dictionary.
+fn scan_dict(bytes: &[u8], pos: usize, keys: &[&[u8]], out: &mut [usize]) -> Option<usize> {
     out.fill(ABSENT);
     let mut lex = Lexer::at(bytes, pos);
     let mut arena = Vec::new();
     if lex.next(&mut arena) != Tok::DictOpen {
-        return false;
+        return None;
     }
     loop {
         arena.clear();
@@ -665,10 +810,10 @@ fn scan_dict(bytes: &[u8], pos: usize, keys: &[&[u8]], out: &mut [usize]) -> boo
                 }
                 skip_value(&mut lex, &mut arena);
             }
-            Tok::DictClose | Tok::Eof => return true,
+            Tok::DictClose | Tok::Eof => return Some(lex.pos),
             Tok::Keyword { start, end } => {
                 if matches!(&bytes[start..end], b"endobj" | b"stream" | b"obj") {
-                    return true;
+                    return Some(lex.pos);
                 }
             }
             _ => {}
@@ -700,6 +845,8 @@ impl NodeScan<'_> {
 
 const CACHE_SHARDS: usize = 64;
 const STM_CACHE_BUDGET: usize = 6 << 30;
+/// Upper bound for a decoded object stream, and for all the cross-reference streams of a file.
+const MAX_META_STREAM: usize = 256 << 20;
 
 pub struct Document {
     data: FileData,
@@ -718,6 +865,7 @@ pub struct Document {
     stms_prefetched: OnceLock<()>,
     page_count: usize,
     walk: Mutex<Walk>,
+    meter: Meter,
 }
 
 impl Document {
@@ -764,6 +912,7 @@ impl Document {
             stms_prefetched: OnceLock::new(),
             page_count: 0,
             walk: Mutex::new(Walk::default()),
+            meter: Meter::new(),
         };
         let regular = doc.read_xref_chain();
         let mut good = false;
@@ -947,25 +1096,7 @@ impl Document {
             }
         }
         let trailer = trailer?;
-        for s in &xref.sections {
-            let (first, count) = s.range();
-            xref.size = xref.size.max(first.saturating_add(count));
-        }
-        if xref.sections.len() > 24 {
-            // Many small sections: flatten into one table, oldest first so newer entries win.
-            let mut entries = vec![XEntry::Free; xref.size as usize];
-            for s in xref.sections.iter().rev() {
-                let (first, count) = s.range();
-                for n in first..first.saturating_add(count) {
-                    let e = s.get(n, data);
-                    if e != XEntry::Free {
-                        entries[n as usize] = e;
-                    }
-                }
-            }
-            xref.sections = vec![Section::Table { first: 0, entries }];
-        }
-        Some((xref, trailer))
+        xref.flatten(data).then_some((xref, trailer))
     }
 
     /// Reads one classic table (all its subsections) or one cross-reference stream.
@@ -1016,7 +1147,8 @@ impl Document {
                             lex.pos = end;
                         } else {
                             // Irregular entry layout: read token by token.
-                            let mut entries = Vec::with_capacity(n.min(1 << 20));
+                            // There may be none of them, however many it says.
+                            let mut entries = Vec::new();
                             for _ in 0..n {
                                 let s2 = lex.pos;
                                 let (Tok::Int(off), Tok::Int(_)) = (lex.next(&mut arena), lex.next(&mut arena)) else {
@@ -1048,14 +1180,19 @@ impl Document {
             return t.as_dict().cloned();
         }
         // Cross-reference stream.
-        let (_, obj) = parse_indirect(data, pos, None, &|_| None)?;
+        let (_, obj) = parse_indirect(data, &self.meter, pos, None, &|_| None)?;
         let s = obj.as_stream()?.clone();
         if !s.dict.get(b"Type").is_some_and(|t| t.is_name(b"XRef")) && !s.dict.contains(b"W") {
             return None;
         }
         let ctx = Ctx { file: data, crypt: None, resolve: &|o: &Object| o.clone() };
-        let dec = ctx.decode(&s);
+        let left = MAX_META_STREAM - xref.decoded;
+        let dec = ctx.decode_max(&s, left);
+        if dec.data.len() >= left {
+            return None;
+        }
         let bytes = Arc::new(dec.data.into_owned());
+        xref.decoded += bytes.len();
         let w: Vec<usize> = s.dict.get(b"W")?.as_array()?.iter().map(|o| o.as_int().unwrap_or(0).clamp(0, 8) as usize).collect();
         if w.len() < 3 {
             return None;
@@ -1138,7 +1275,11 @@ impl Document {
         while let Some(p) = find(&data[j..], b"trailer") {
             let at = j + p;
             j = at + 7;
-            if let Some(o) = Parser::new(data, at + 7).object() {
+            let view = self.meter.view(data, at + 7);
+            let mut parser = Parser::new(view, at + 7);
+            let found = parser.object();
+            self.meter.note(view, at + 7, parser.pos());
+            if let Some(o) = found {
                 if let Some(d) = o.as_dict() {
                     for (k, v) in d.iter() {
                         trailer.insert(k.as_bytes(), v.clone());
@@ -1149,7 +1290,20 @@ impl Document {
         // Object streams and cross-reference stream dictionaries.
         let resolve_len = |r: ObjRef| -> Option<i64> {
             let pos = *top.get(&r.num)?;
-            parse_indirect(data, pos, Some(r.num), &|_| None)?.1.as_int()
+            parse_indirect(data, &self.meter, pos, Some(r.num), &|_| None)?.1.as_int()
+        };
+        // Streams do not overlap: read twice, as they are here, they add up to twice the file. In a
+        // file where many of them go on to one same end they would add up to its square.
+        let mut read = 0usize;
+        let mut parse = |num: u32, pos: usize| -> Option<Object> {
+            if read > Meter::FREE + 4 * data.len() {
+                return None;
+            }
+            let (_, obj) = parse_indirect(data, &self.meter, pos, Some(num), &resolve_len)?;
+            if let Some(StreamData::File { len, .. }) = obj.as_stream().map(|s| &s.data) {
+                read += len;
+            }
+            Some(obj)
         };
         let mut in_stm: IntMap<u32, (u32, u32)> = IntMap::default();
         let mut catalog: Option<u32> = None;
@@ -1166,7 +1320,7 @@ impl Document {
             if !interesting && !is_catalog {
                 continue;
             }
-            let Some((_, obj)) = parse_indirect(data, pos, Some(num), &resolve_len) else { continue };
+            let Some(obj) = parse(num, pos) else { continue };
             let Some(d) = obj.as_dict() else { continue };
             match d.get_name(b"Type") {
                 // A catalog with its page tree beats one without, wherever each sits in the file.
@@ -1190,7 +1344,7 @@ impl Document {
                 match o {
                     Object::Ref(r) => top
                         .get(&r.num)
-                        .and_then(|&p| parse_indirect(data, p, Some(r.num), &|_| None))
+                        .and_then(|&p| parse_indirect(data, &self.meter, p, Some(r.num), &|_| None))
                         .map(|x| x.1)
                         .unwrap_or(Object::Null),
                     other => other.clone(),
@@ -1198,11 +1352,11 @@ impl Document {
             };
             let ctx = Ctx { file: data, crypt: None, resolve: &resolve };
             for &(num, pos) in &stream_objs {
-                let Some((_, obj)) = parse_indirect(data, pos, Some(num), &resolve_len) else { continue };
+                let Some(obj) = parse(num, pos) else { continue };
                 let Some(s) = obj.as_stream() else { continue };
                 let n = s.dict.get_int(b"N").unwrap_or(0).clamp(0, 1 << 24) as usize;
                 let first = s.dict.get_int(b"First").unwrap_or(0).max(0) as usize;
-                let dec = ctx.decode(s);
+                let dec = ctx.decode_max(s, MAX_META_STREAM);
                 let stm = ObjStm::parse(dec.data.into_owned(), n, first);
                 for (idx, e) in stm.index.iter().enumerate() {
                     if !top.contains_key(&e.0) {
@@ -1216,7 +1370,7 @@ impl Document {
         // is a dictionary with a page tree).
         let named = match trailer.get(b"Root") {
             Some(Object::Ref(r)) => match top.get(&r.num) {
-                Some(&p) => parse_indirect(data, p, Some(r.num), &|_| None)
+                Some(&p) => parse_indirect(data, &self.meter, p, Some(r.num), &|_| None)
                     .is_some_and(|(_, o)| o.as_dict().is_some_and(|d| d.contains(b"Pages"))),
                 None => encrypt_seen || in_stm.contains_key(&r.num),
             },
@@ -1248,6 +1402,13 @@ impl Document {
 
     // ----- object access -----
 
+    /// The most objects the document may have, whatever the numbers they go up to: those that are
+    /// described, and those that fit in the file.
+    fn object_limit(&self) -> usize {
+        let described = self.xref.total.max(self.repair.get().map_or(0, |r| r.top.len() + r.in_stm.len()));
+        (self.xref_size() as usize).min(described.saturating_add(self.data.len() / 8))
+    }
+
     /// Number of object slots described by the cross-reference data.
     pub fn xref_size(&self) -> u32 {
         self.xref.size.max(self.repair.get().map(|r| r.size).unwrap_or(0))
@@ -1274,7 +1435,7 @@ impl Document {
         match self.entry(num) {
             XEntry::Offset(off) => {
                 let pos = self.start.wrapping_add(off);
-                if let Some((id, obj)) = parse_indirect(&self.data, pos, Some(num), &len_of) {
+                if let Some((id, obj)) = parse_indirect(&self.data, &self.meter, pos, Some(num), &len_of) {
                     return self.decrypt_object(obj, id);
                 }
                 // The cross-reference data lies: fall back to a scan of the file.
@@ -1282,7 +1443,7 @@ impl Document {
                     if let XEntry::Offset(off2) = self.repaired_entry(num, true) {
                         if off2 != off {
                             if let Some((id, obj)) =
-                                parse_indirect(&self.data, self.start.wrapping_add(off2), Some(num), &len_of)
+                                parse_indirect(&self.data, &self.meter, self.start.wrapping_add(off2), Some(num), &len_of)
                             {
                                 return self.decrypt_object(obj, id);
                             }
@@ -1294,7 +1455,11 @@ impl Document {
             XEntry::InStream { stm, idx } => {
                 let Some(s) = self.objstm(stm, depth) else { return Object::Null };
                 let Some(p) = s.locate(num, idx) else { return Object::Null };
-                Parser::new(&s.data, p).object().unwrap_or(Object::Null)
+                let view = self.meter.view(&s.data, p);
+                let mut parser = Parser::new(view, p);
+                let obj = parser.object().unwrap_or(Object::Null);
+                self.meter.note(view, p, parser.pos());
+                obj
             }
             XEntry::Free => Object::Null,
         }
@@ -1415,9 +1580,14 @@ impl Document {
 
     /// Decodes a stream through its filter chain, stopping in front of image codecs.
     pub fn decode_stream<'a>(&'a self, s: &'a Stream) -> Decoded<'a> {
+        self.decode_stream_max(s, filters::MAX_DECODED)
+    }
+
+    /// Like [`Document::decode_stream`], capping each filter stage at `max` bytes.
+    pub fn decode_stream_max<'a>(&'a self, s: &'a Stream, max: usize) -> Decoded<'a> {
         let resolve = |o: &Object| self.resolve(o);
         let ctx = self.ctx(&resolve);
-        let d = ctx.decode(s);
+        let d = ctx.decode_max(s, max);
         Decoded { data: Cow::Owned(d.data.into_owned()), image: d.image, ok: d.ok }
     }
 
@@ -1496,7 +1666,7 @@ impl Document {
         // The container itself must be a plain object.
         let XEntry::Offset(off) = self.entry(num) else { return None };
         let len_of = |r: ObjRef| -> Option<i64> { self.get_depth(r, depth + 1).as_int() };
-        let (id, obj) = parse_indirect(&self.data, self.start.wrapping_add(off), Some(num), &len_of)?;
+        let (id, obj) = parse_indirect(&self.data, &self.meter, self.start.wrapping_add(off), Some(num), &len_of)?;
         let obj = self.decrypt_object(obj, id);
         let s = obj.as_stream()?;
         let resolve = |o: &Object| -> Object {
@@ -1508,27 +1678,25 @@ impl Document {
         let n = resolve(s.dict.get(b"N")?).as_int()?.clamp(0, 1 << 24) as usize;
         let first = resolve(s.dict.get(b"First")?).as_int()?.max(0) as usize;
         let ctx = self.ctx(&resolve);
-        let data = ctx.decode(s).data.into_owned();
+        let data = ctx.decode_max(s, MAX_META_STREAM).data.into_owned();
         Some(Arc::new(ObjStm::parse(data, n, first)))
     }
 
     /// Decodes every object stream of the document in parallel (once).
     fn prefetch_objstms(&self) {
         self.stms_prefetched.get_or_init(|| {
-            let size = self.xref.size as usize;
-            if size == 0 || self.repair_only {
+            if self.xref.size == 0 || self.repair_only {
                 return;
             }
-            let mut marks = vec![false; size];
+            let mut marks: IntMap<u32, ()> = IntMap::default();
             let mut list: Vec<u32> = Vec::new();
-            for n in 0..size as u32 {
-                if let XEntry::InStream { stm, .. } = self.xref.get(n, &self.data) {
-                    if (stm as usize) < size && !marks[stm as usize] {
-                        marks[stm as usize] = true;
-                        list.push(stm);
-                    }
+            self.xref.each(&self.data, |_, e| {
+                if let XEntry::InStream { stm, .. } = e
+                    && marks.insert(stm, ()).is_none()
+                {
+                    list.push(stm);
                 }
-            }
+            });
             // Only worth it when the decoded data comfortably fits the cache budget.
             let mut total = 0usize;
             for &s in &list {
@@ -1595,12 +1763,10 @@ impl Document {
         // are never strings, so the raw view stays valid.
         let raw = self.raw(num)?;
         let mut v = [ABSENT; 7];
-        let ok = {
+        {
             let (bytes, pos) = raw.bytes();
-            scan_dict(bytes, pos, &NODE_KEYS, &mut v)
-        };
-        if !ok {
-            return None;
+            let view = self.meter.view(bytes, pos);
+            self.meter.note(view, pos, scan_dict(view, pos, &NODE_KEYS, &mut v)?);
         }
         Some(NodeScan { raw, v })
     }
@@ -1635,7 +1801,7 @@ impl Document {
 
     fn compute_page_count(&self) -> usize {
         let pages = self.resolve_key(&self.root, b"Pages");
-        let limit = (self.xref_size() as usize).max(1);
+        let limit = self.object_limit().max(1);
         if let Some(c) = pages.as_dict().and_then(|d| self.key_int(d, b"Count")) {
             if c > 0 && c as usize <= limit {
                 return c as usize;
@@ -1648,6 +1814,9 @@ impl Document {
         let mut seen: IntMap<u32, ()> = IntMap::default();
         let mut stack = vec![root.num];
         let mut count = 0usize;
+        // The kids of all nodes. In a tree they are no more than the objects: lists that go on far
+        // beyond that are shared, and there may be one for each node.
+        let mut listed = 0usize;
         while let Some(n) = stack.pop() {
             if seen.insert(n, ()).is_some() || seen.len() > limit + 16 {
                 continue;
@@ -1657,7 +1826,11 @@ impl Document {
                 count += 1;
                 continue;
             }
+            if listed > 4 * limit {
+                continue;
+            }
             if let Some(Object::Array(a)) = scan.value(K_KIDS).map(|o| self.resolve(&o)) {
+                listed += a.len();
                 for k in a.iter().rev() {
                     if let Some(r) = k.as_ref() {
                         stack.push(r.num);
@@ -1700,7 +1873,7 @@ impl Document {
             let Some(Object::Ref(root)) = self.root.get(b"Pages").cloned() else {
                 return Err(Error::new("page tree root is not an indirect object"));
             };
-            walk.stack.push(Frame { num: root.num, first: 0, count: self.page_count as u64 });
+            walk.push(Frame { num: root.num, first: 0, count: self.page_count as u64 });
             walk.attrs.clear();
             if let Some(scan) = self.scan_node(root.num) {
                 if let Some(a) = self.merged_attrs(&Attrs::default(), &scan) {
@@ -1708,7 +1881,7 @@ impl Document {
                 }
                 if !scan.is_node() {
                     // The "tree" is a single page.
-                    walk.stack.clear();
+                    walk.clear();
                     return self.page_info(index, root.num, &Attrs::default());
                 }
             }
@@ -1719,18 +1892,13 @@ impl Document {
             if top.first <= t && t < top.first + top.count {
                 break;
             }
-            walk.stack.pop();
+            walk.pop();
         }
         while walk.attrs.last().is_some_and(|a| a.0 >= walk.stack.len()) {
             walk.attrs.pop();
         }
-        let max_depth = self.xref_size() as usize + 16;
         let mut pending: Option<NodeScan<'_>> = None;
         loop {
-            if walk.stack.len() > max_depth {
-                walk.stack.clear();
-                return Err(Error::new("page tree has a cycle"));
-            }
             if walk.stack.len() == 64 {
                 // A very deep tree touches most object streams: decode them all at once.
                 self.prefetch_objstms();
@@ -1741,7 +1909,7 @@ impl Document {
                 None => match self.scan_node(top.num) {
                     Some(s) => s,
                     None => {
-                        walk.stack.clear();
+                        walk.clear();
                         return Err(Error::new("damaged page tree node"));
                     }
                 },
@@ -1793,7 +1961,7 @@ impl Document {
                 }
             }
             let Some((k, first, count, s)) = chosen else {
-                walk.stack.clear();
+                walk.clear();
                 return Err(Error::new(format!("page {} not found in the page tree", index + 1)));
             };
             if !s.is_node() {
@@ -1803,7 +1971,10 @@ impl Document {
             if let Some(a) = self.merged_attrs(&base, &s) {
                 walk.attrs.push((depth, a));
             }
-            walk.stack.push(Frame { num: k, first, count });
+            if !walk.push(Frame { num: k, first, count }) {
+                walk.clear();
+                return Err(Error::new("page tree has a cycle"));
+            }
             pending = Some(s);
         }
     }

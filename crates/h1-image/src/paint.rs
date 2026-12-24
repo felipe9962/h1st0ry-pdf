@@ -27,7 +27,7 @@ enum Mode<'a> {
     /// Colours times the opacities on the same grid.
     Same(Alpha<'a>, Blend),
     /// Colours times the opacities on another grid.
-    Crossed { mask: &'a Samples<'a>, x: Cross, y: Cross, blend: Blend },
+    Crossed { mask: &'a Samples<'a>, x: Cross, y: Cross, runs: Runs, blend: Blend },
 }
 
 /// The image laid under the output grid, with all that is needed to work out any of its pixels.
@@ -83,6 +83,39 @@ impl Cross {
     }
 }
 
+/// The pieces of an axis that follow one another along one sample of the image, each a whole sample
+/// of the mask: (sample of the image, first sample of the mask, how many, length of each).
+struct Runs {
+    list: Vec<(u32, u32, u32, f32)>,
+    /// Where those of each output cell end.
+    ends: Vec<u32>,
+}
+
+impl Runs {
+    fn new(c: &Cross) -> Runs {
+        let mut r = Runs { list: Vec::new(), ends: Vec::with_capacity(c.ends.len()) };
+        let mut at = 0;
+        for &end in &c.ends {
+            let first = r.list.len();
+            for &(i, m, w) in &c.pieces[at..end as usize] {
+                match r.list[first..].last_mut() {
+                    // Lengths that are the same but for how they were rounded.
+                    Some(l) if l.0 == i && l.1 + l.2 == m && (w - l.3).abs() <= l.3 * 1e-5 => l.2 += 1,
+                    _ => r.list.push((i, m, 1, w)),
+                }
+            }
+            at = end as usize;
+            r.ends.push(r.list.len() as u32);
+        }
+        r
+    }
+}
+
+/// The sum of many opacities.
+fn sum16(v: &[u16]) -> u64 {
+    v.chunks(4096).map(|c| c.iter().map(|&a| a as u32).sum::<u32>() as u64).sum()
+}
+
 /// Whether an image and its mask, both cut by `w` × `h` cells, are little enough work for `Crossed`.
 pub fn can_cross(base: &Samples<'_>, mask: &Samples<'_>, w: u32, h: u32) -> bool {
     let n = |a: u32, b: u32, c: u32| a as u64 + b as u64 + c as u64;
@@ -124,7 +157,8 @@ impl<'a> Painter<'a> {
         let shifts = [self.base.shift, mask.shift];
         let x = Cross::new(x0, x1, w, self.base.extent[0], mask.extent[0], shifts);
         let y = Cross::new(y0, y1, h, self.base.extent[1], mask.extent[1], shifts);
-        self.mode = Mode::Crossed { mask, x, y, blend };
+        let runs = Runs::new(&x);
+        self.mode = Mode::Crossed { mask, x, y, runs, blend };
         self
     }
 
@@ -181,12 +215,13 @@ impl<'a> Painter<'a> {
     /// Someone to give rows to, for output rows `cells`.
     pub fn worker(&self, cells: Range<usize>) -> Worker<'_> {
         let how = match &self.mode {
-            Mode::Crossed { mask, x, y, blend } => {
+            Mode::Crossed { mask, x, y, runs, blend } => {
                 let at = if cells.start == 0 { 0 } else { y.ends[cells.start - 1] as usize };
                 How::Cross(Crosser {
                     mask,
                     x,
                     y,
+                    runs,
                     blend: *blend,
                     j: cells.start,
                     end: cells.end,
@@ -373,6 +408,7 @@ struct Crosser<'p> {
     mask: &'p Samples<'p>,
     x: &'p Cross,
     y: &'p Cross,
+    runs: &'p Runs,
     blend: Blend,
     j: usize,
     end: usize,
@@ -441,6 +477,25 @@ impl Crosser<'_> {
         }
         let rgb = rgb.as_chunks::<3>().0;
         let mut at = 0;
+        if let Blend::Straight = self.blend {
+            // A colour times the sum of its opacities: a mask much finer than the image is added
+            // up a run of samples at a time.
+            const K: f64 = 1.0 / 65535.0;
+            for (o, &end) in self.row.as_chunks_mut::<4>().0.iter_mut().zip(&self.runs.ends) {
+                let mut v = [0.0f64; 4];
+                for &(i, m, n, w) in &self.runs.list[at..end as usize] {
+                    let a = w as f64 * sum16(&alpha[m as usize..(m + n) as usize]) as f64;
+                    let c = rgb[i as usize - xa];
+                    v[0] += a * K * c[0] as f64;
+                    v[1] += a * K * c[1] as f64;
+                    v[2] += a * K * c[2] as f64;
+                    v[3] += a;
+                }
+                at = end as usize;
+                *o = v;
+            }
+            return;
+        }
         for (o, &end) in self.row.as_chunks_mut::<4>().0.iter_mut().zip(&self.x.ends) {
             let mut v = [0.0f64; 4];
             for &(i, m, w) in &self.x.pieces[at..end as usize] {

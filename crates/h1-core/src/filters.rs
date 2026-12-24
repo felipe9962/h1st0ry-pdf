@@ -206,9 +206,10 @@ pub fn unpredict(data: Vec<u8>, params: &PredictorParams) -> Vec<u8> {
     }
     // PNG: every row carries a leading filter byte.
     let bpp = p.bpp();
-    let stride = row + 1;
+    let Some(stride) = row.checked_add(1) else { return data };
     let rows = data.len().div_ceil(stride);
-    let mut out = vec![0u8; rows * row];
+    let out_len = (data.len() / stride) * row + (data.len() % stride).saturating_sub(1);
+    let mut out = vec![0u8; out_len];
     let mut produced = 0usize;
     for r in 0..rows {
         let src = &data[r * stride..((r + 1) * stride).min(data.len())];

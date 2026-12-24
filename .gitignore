@@ -3,3 +3,5 @@
 /out
 /lectores
 *.ppm
+# Las imágenes de referencia de las pruebas sí van en el repositorio.
+!/crates/*/tests/data/*.ppm

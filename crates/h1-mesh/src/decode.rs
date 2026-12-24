@@ -1,7 +1,9 @@
 //! Validation of the parameters, sample decoding and the two Gouraud triangle meshes (types 4, 5).
 
 use crate::bits::BitReader;
-use crate::{Error, Limits, MAX_COMPONENTS, MAX_VERTEX_FLOATS, Mesh, MeshParams, patch};
+use std::sync::Mutex;
+
+use crate::{Each, Error, Limits, MAX_COMPONENTS, MAX_VERTEX_FLOATS, Mesh, MeshParams, in_order, patch};
 
 /// Maps the raw samples of one channel to its /Decode interval.
 #[derive(Clone, Copy)]
@@ -118,20 +120,29 @@ impl<'a> Samples<'a> {
         self.bits.align();
     }
 
-    /// Reads the x, y and colour of a vertex and the padding after it, and appends it to the mesh.
-    /// Returns its index, or `None` if the data runs out or the mesh is full.
-    fn vertex(&mut self, mesh: &mut Mesh) -> Option<u32> {
-        let mut colour = [0.0; MAX_COMPONENTS];
+    /// Reads the x, y and colour of a vertex and the padding after it into the first `2 + ncomp`
+    /// elements of `out`.
+    #[inline]
+    fn record(&mut self, out: &mut [f32]) -> Option<()> {
         let [x, y] = self.point()?;
-        self.colour(&mut colour)?;
+        let (point, colour) = out.split_at_mut_checked(2)?;
+        point.copy_from_slice(&[x as f32, y as f32]);
+        self.colour(colour)?;
         self.align();
+        Some(())
+    }
+
+    /// Reads a vertex and appends it to the mesh. Returns its index, or `None` if the data runs out
+    /// or the mesh is full.
+    fn vertex(&mut self, mesh: &mut Mesh) -> Option<u32> {
+        let mut vertex = [0.0; 2 + MAX_COMPONENTS];
+        self.record(&mut vertex)?;
         let stride = mesh.ncomp + 2;
         if mesh.verts.len() + stride > MAX_VERTEX_FLOATS {
             return None;
         }
         let index = mesh.verts.len() / stride;
-        mesh.verts.extend([x as f32, y as f32]);
-        mesh.verts.extend(colour.iter().take(mesh.ncomp));
+        mesh.verts.extend(vertex.iter().take(stride));
         u32::try_from(index).ok()
     }
 }
@@ -142,17 +153,22 @@ impl<'a> Samples<'a> {
 /// Truncated data yields what could be decoded (an incomplete last triangle/patch is dropped);
 /// an error is returned only when the parameters themselves are unusable.
 pub fn decode(params: &MeshParams, data: &[u8], to_device: [f32; 6], limits: &Limits) -> Result<Mesh, Error> {
+    decode_on(&in_order, params, data, to_device, limits)
+}
+
+/// The same as [`decode`], with several threads where that pays.
+pub fn decode_on(each: Each, params: &MeshParams, data: &[u8], to_device: [f32; 6], limits: &Limits) -> Result<Mesh, Error> {
     let layout = Layout::new(params)?;
     let mut mesh = Mesh { ncomp: params.ncomp, ..Mesh::default() };
     match params.shading_type {
         4 => free_form(&mut Samples::new(&layout, data), limits, &mut mesh),
         5 => {
             let per_row = usize::try_from(params.vertices_per_row).unwrap_or(usize::MAX);
-            lattice(&mut Samples::new(&layout, data), per_row, limits, &mut mesh);
+            lattice(each, &layout, data, per_row, &mut mesh);
         }
         kind => patch::decode(&layout, data, kind == 7, to_device, limits, &mut mesh),
     }
-    if mesh.tris.is_empty() {
+    if mesh.is_empty() {
         mesh.verts = Vec::new();
     }
     Ok(mesh)
@@ -180,28 +196,34 @@ fn free_form(samples: &mut Samples, limits: &Limits, mesh: &mut Mesh) {
     }
 }
 
-/// Type 5: rows of `per_row` vertices without flags; each cell of the lattice gives two triangles.
-fn lattice(samples: &mut Samples, per_row: usize, limits: &Limits, mesh: &mut Mesh) {
-    let mut column = 0;
-    while mesh.tris.len() < limits.max_triangles {
-        let Some(new) = samples.vertex(mesh) else { return };
-        // The vertex above this one, if this is not the first row.
-        let above = u32::try_from(per_row).ok().and_then(|n| new.checked_sub(n));
-        if let (Some(above), true) = (above, column > 0) {
-            // V(i,j) V(i,j+1) V(i+1,j), then V(i,j+1) V(i+1,j) V(i+1,j+1).
-            mesh.tris.push([above - 1, above, new - 1]);
-            if mesh.tris.len() < limits.max_triangles {
-                mesh.tris.push([above, new - 1, new]);
+/// Vertices of a lattice that are read in one go.
+const LATTICE_BLOCK: usize = 1 << 15;
+
+/// Type 5: rows of `per_row` vertices without flags, whose triangles go without saying.
+fn lattice(each: Each, layout: &Layout, data: &[u8], per_row: usize, mesh: &mut Mesh) {
+    // Every vertex takes the same bytes, so the data can be read from any of them on.
+    let record = (2 * layout.coord_bits as usize + layout.ncomp * layout.comp_bits as usize).div_ceil(8);
+    let stride = layout.ncomp + 2;
+    let count = (data.len() / record).min(MAX_VERTEX_FLOATS / stride);
+    mesh.per_row = per_row;
+    mesh.verts = vec![0.0; count * stride];
+    let blocks: Vec<_> = data.chunks(LATTICE_BLOCK * record).zip(mesh.verts.chunks_mut(LATTICE_BLOCK * stride)).map(Mutex::new).collect();
+    each(blocks.len(), &|i| {
+        let Ok(mut block) = blocks[i].lock() else { return };
+        let (data, verts) = &mut *block;
+        let mut samples = Samples::new(layout, data);
+        for vertex in verts.chunks_exact_mut(stride) {
+            if samples.record(vertex).is_none() {
+                break;
             }
         }
-        column = if column + 1 == per_row { 0 } else { column + 1 };
-    }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{BitWriter, IDENTITY, params8, xy};
+    use crate::testutil::{BitWriter, IDENTITY, params8, triangles, xy};
 
     fn run(p: &MeshParams, data: &[u8]) -> Mesh {
         decode(p, data, IDENTITY, &Limits::default()).unwrap()
@@ -209,7 +231,7 @@ mod tests {
 
     /// Triangles as the x coordinates of their vertices, which the tests use as names.
     fn names(mesh: &Mesh) -> Vec<[u32; 3]> {
-        mesh.tris.iter().map(|t| t.map(|i| xy(mesh, i)[0] as u32)).collect()
+        triangles(mesh).iter().map(|t| t.map(|i| xy(mesh, i)[0] as u32)).collect()
     }
 
     #[test]
@@ -249,7 +271,7 @@ mod tests {
         let decode = vec![0.0, 4095.0, -2048.0, 2047.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
         let mesh = run(&MeshParams { shading_type: 5, decode, ..p }, &w.bytes);
         assert_eq!(mesh.verts[..10], [1.0, 2.0, 1.0, 0.0, 0.0, 3.0, 4.0, 0.0, 1.0, 0.0]);
-        assert_eq!(mesh.tris.len(), 2);
+        assert_eq!(triangles(&mesh).len(), 2);
     }
 
     #[test]
@@ -331,12 +353,8 @@ mod tests {
         // The last row lacks its last vertex, and half of the one before.
         assert_eq!(names(&run(&p, &data[..31])), expected[..8]);
         // Not even two rows, however long they claim to be.
-        assert!(run(&p, &data[..12]).tris.is_empty());
-        assert!(run(&MeshParams { vertices_per_row: u32::MAX, ..p.clone() }, &data).tris.is_empty());
-        for max_triangles in 0..12 {
-            let mesh = decode(&p, &data, IDENTITY, &Limits { max_triangles }).unwrap();
-            assert_eq!(names(&mesh), expected[..max_triangles]);
-        }
+        assert!(run(&p, &data[..12]).is_empty());
+        assert!(run(&MeshParams { vertices_per_row: u32::MAX, ..p.clone() }, &data).is_empty());
     }
 
     #[test]

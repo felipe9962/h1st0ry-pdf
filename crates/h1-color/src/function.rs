@@ -1,10 +1,11 @@
 //! PDF functions (ISO 32000-1, 7.10): sampled, exponential, stitching and
 //! PostScript calculator functions.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use h1_core::doc::Document;
-use h1_core::object::{Dict, Object};
+use h1_core::object::{Dict, ObjRef, Object};
 
 use h1_ps::Program;
 
@@ -23,7 +24,7 @@ pub struct Sampled {
 
 #[derive(Debug)]
 pub struct Stitch {
-    funcs: Vec<Function>,
+    funcs: Vec<Arc<Function>>,
     bounds: Vec<f64>,
     encode: Vec<f64>,
 }
@@ -35,7 +36,7 @@ pub enum Kind {
     Stitch(Stitch),
     Ps(Arc<Program>),
     /// Several one-output functions side by side (an array of functions).
-    Join(Vec<Function>),
+    Join(Vec<Arc<Function>>),
     Identity,
 }
 
@@ -48,6 +49,9 @@ pub struct Function {
     pub range: Vec<f64>,
 }
 
+/// The functions loaded so far, or being loaded.
+type Known = HashMap<ObjRef, Option<Arc<Function>>>;
+
 impl Function {
     pub fn identity(n: usize) -> Function {
         Function { kind: Kind::Identity, n_in: n, n_out: n, domain: Vec::new(), range: Vec::new() }
@@ -56,10 +60,23 @@ impl Function {
     /// Loads a function object: a dictionary, a stream, an array of
     /// functions or the name `Identity`. `None` when it cannot be used.
     pub fn load(doc: &Document, obj: &Object) -> Option<Function> {
-        Function::load_depth(doc, obj, 0)
+        Function::load_depth(doc, obj, 0, &mut HashMap::new())
     }
 
-    fn load_depth(doc: &Document, obj: &Object, depth: usize) -> Option<Function> {
+    /// One of the functions another one is made of. The same one may be there many times, and be made
+    /// of others that are: each is loaded once. One that contains itself is of no use.
+    fn part(doc: &Document, obj: &Object, depth: usize, known: &mut Known) -> Option<Arc<Function>> {
+        let Object::Ref(r) = obj else { return Function::load_depth(doc, obj, depth, known).map(Arc::new) };
+        if let Some(f) = known.get(r) {
+            return f.clone();
+        }
+        known.insert(*r, None);
+        let f = Function::load_depth(doc, obj, depth, known).map(Arc::new);
+        known.insert(*r, f.clone());
+        f
+    }
+
+    fn load_depth(doc: &Document, obj: &Object, depth: usize, known: &mut Known) -> Option<Function> {
         if depth > 16 {
             return None;
         }
@@ -70,7 +87,7 @@ impl Function {
             }
             let mut funcs = Vec::with_capacity(a.len());
             for o in a {
-                funcs.push(Function::load_depth(doc, o, depth + 1)?);
+                funcs.push(Function::part(doc, o, depth + 1, known)?);
             }
             let n_in = funcs[0].n_in;
             let n_out: usize = funcs.iter().map(|f| f.n_out).sum();
@@ -163,7 +180,7 @@ impl Function {
                 }
                 let mut funcs = Vec::with_capacity(fa.len());
                 for o in fa {
-                    funcs.push(Function::load_depth(doc, o, depth + 1)?);
+                    funcs.push(Function::part(doc, o, depth + 1, known)?);
                 }
                 let n_out = funcs[0].n_out;
                 if funcs.iter().any(|f| f.n_out != n_out) {

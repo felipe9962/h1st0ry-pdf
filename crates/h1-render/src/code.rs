@@ -8,8 +8,11 @@
 //! would have read (see `Interp::feed_code`). If it never does, the code is of no use, and nothing is
 //! lost but the time.
 
-use h1_core::lexer::{Parser, is_delim, is_regular, is_ws};
+use h1_core::lexer::{Parser, is_regular, is_ws};
 use h1_core::object::{Name, Object};
+use h1_core::scan;
+
+use crate::digits::{self, POW10, POW10_INT};
 
 /// Operands kept for an operator: no operator takes more, and hostile streams may never use one.
 pub const MAX_OPERANDS: usize = 4096;
@@ -89,12 +92,6 @@ fn opcode(kw: &[u8]) -> u8 {
         _ => slow_opcode(kw),
     }
 }
-
-static POW10: [f64; 20] = [
-    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
-];
-
-static POW10_INT: [u64; 9] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000];
 
 /// The digits that eight characters begin with (the first one in the low byte of `w`): how many
 /// there are, and the number they write.
@@ -191,7 +188,8 @@ fn number_slow(d: &[u8], p: &mut usize) -> (f64, bool) {
     if frac > 0 {
         v /= POW10[frac];
     }
-    if overflow > 0 {
+    // Zero times a power of ten that is infinite would be no number.
+    if overflow > 0 && int > 0 {
         v *= 10f64.powi(overflow);
     }
     (if neg { -v } else { v }, !real && overflow == 0)
@@ -287,6 +285,12 @@ const fn build_kinds() -> [u8; 256] {
 /// images, shadings, text modes, words that are no operator) are `HARD`: they are run in order.
 static KINDS: [u8; 256] = build_kinds();
 
+/// Whether an operator does nothing but go on with the path.
+#[inline(always)]
+pub fn builds(o: u8) -> bool {
+    KINDS[o as usize] == BUILD
+}
+
 /// The operands each operator that builds a path takes.
 static TAKES: [u8; 256] = {
     let t = [0; 256];
@@ -353,6 +357,8 @@ pub struct Code {
     /// operands and all the ones they take: each from an operator that begins a subpath up to
     /// another, [`PART`] operators or more. What a part builds does not depend on what came before.
     pub parts: Vec<(Pos, Pos)>,
+    /// Where the tokens of a block begin, while it is being read.
+    starts: Vec<u32>,
 }
 
 /// An operand.
@@ -365,6 +371,27 @@ pub enum Val<'a> {
 }
 
 impl Code {
+    /// Empties it; the room stays.
+    fn clear(&mut self) {
+        let Code { ops, vals, bytes, objs, items, sync, end, stopped, plan, states, stretches, parts, starts } = self;
+        ops.clear();
+        vals.clear();
+        bytes.clear();
+        objs.clear();
+        items.clear();
+        sync.clear();
+        (*end, *stopped, *plan) = (0, false, (0, 0));
+        states.clear();
+        stretches.clear();
+        parts.clear();
+        starts.clear();
+    }
+
+    /// The bytes its buffers take.
+    pub fn room(&self) -> usize {
+        4 * self.ops.capacity() + 8 * (self.vals.capacity() + self.items.capacity() + self.states.capacity()) + self.bytes.capacity()
+    }
+
     #[inline(always)]
     pub fn val(&self, v: u64) -> Val<'_> {
         if v < REF {
@@ -448,194 +475,464 @@ impl Code {
     }
 }
 
+/// Bytes looked through at a time for the places where tokens begin.
+const BLOCK: usize = 8 << 10;
+/// Tokens nearer than this to the end of the piece are read with all the checks.
+const NEAR: usize = 48;
+
 /// Reads `d`, a piece of a content stream: the first one if `first`, and with nothing after it if
 /// `last`.
 pub fn tokenize(d: &[u8], first: bool, last: bool) -> Code {
-    let n = d.len();
     let mut code = Code::default();
-    code.ops.reserve(n / 12);
-    code.vals.reserve(n / 8);
-    let mut p = if first { 0 } else { d.iter().position(|&c| is_ws(c)).unwrap_or(n) };
-    code.end = p;
-    // Operands since the last operator start here; `plain` while all of them are numbers.
-    let mut args_at = 0usize;
-    let mut plain = true;
-    // Names seen lately: where they are written, and their object.
-    let mut names: [(usize, usize, u64); 4] = [(0, 0, 0); 4];
-    let mut name_at = 0usize;
-    // The plan: whether it has begun, the stretch being read, and the last operator seen in it that
-    // opens or closes a text object, and the last that builds or paints a path.
-    let mut planned = false;
-    let mut stretch = Stretch::default();
-    let (mut bracket, mut pen) = (HARD, HARD);
-    // Where the part of a run that builds a path began, while one is being read.
-    let mut part: Option<Pos> = None;
-    loop {
-        while p < n && is_ws(d[p]) {
-            p += 1;
+    tokenize_into(&mut code, d, first, last);
+    code
+}
+
+/// [`tokenize`] in the room of a code that is no longer wanted.
+pub fn tokenize_into(code: &mut Code, d: &[u8], first: bool, last: bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,bmi1,popcnt")]
+        fn fast(code: &mut Code, d: &[u8], first: bool, last: bool) {
+            Reader::new(code, d, first, last).read(|h| digits::vector(h), |h| digits::plain_text(h))
         }
-        if p >= n {
-            break;
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("bmi1") && std::is_x86_feature_detected!("popcnt") {
+            // SAFETY: the features were just detected.
+            return unsafe { fast(code, d, first, last) };
         }
-        let c = d[p];
-        match c {
-            b'0'..=b'9' | b'-' | b'+' | b'.' => {
-                let (v, _) = number(d, &mut p);
-                code.vals.push(v.to_bits());
-            }
-            b'%' => {
-                while p < n && d[p] != b'\n' && d[p] != b'\r' {
-                    p += 1;
-                }
-                continue;
-            }
-            b'/' => {
-                plain = false;
-                let s = p + 1;
-                let mut e = s;
-                while e < n && is_regular(d[e]) && d[e] != b'#' {
-                    e += 1;
-                }
-                if e < n && d[e] == b'#' {
-                    general(&mut code, d, &mut p);
-                } else {
-                    p = e;
-                    let raw = &d[s..e];
-                    match names.iter().find(|k| k.2 != 0 && &d[k.0..k.1] == raw) {
-                        Some(k) => code.vals.push(k.2),
-                        None => {
-                            code.push_obj(Object::Name(Name::new(raw)));
-                            names[name_at & 3] = (s, e, *code.vals.last().unwrap());
-                            name_at += 1;
-                        }
-                    }
-                }
-            }
-            b'(' => {
-                plain = false;
-                let s = p + 1;
-                let mut e = s;
-                while e < n && !matches!(d[e], b')' | b'\\' | b'(' | b'\r') {
-                    e += 1;
-                }
-                if e < n && d[e] == b')' {
-                    p = e + 1;
-                    code.push_bytes(&d[s..e], KIND_STR);
-                } else {
-                    general(&mut code, d, &mut p);
-                }
-            }
-            b'[' => {
-                plain = false;
-                if !array(&mut code, d, &mut p) {
-                    general(&mut code, d, &mut p);
-                }
-            }
-            b'<' => {
-                plain = false;
-                general(&mut code, d, &mut p);
-            }
-            b')' | b'>' | b']' | b'{' | b'}' => p += 1,
-            _ => {
-                let s = p;
-                while p < n && !is_ws(d[p]) && !is_delim(d[p]) {
-                    p += 1;
-                }
-                if p == s {
-                    p += 1;
+        Reader::new(code, d, first, last).read(digits::plain, digits::plain_text_slow)
+    }
+    #[cfg(target_arch = "aarch64")]
+    Reader::new(code, d, first, last).read(digits::vector, digits::plain_text);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    Reader::new(code, d, first, last).read(digits::plain, digits::plain_text_slow);
+}
+
+/// What is known while a piece is read.
+struct Reader<'a> {
+    code: &'a mut Code,
+    d: &'a [u8],
+    last: bool,
+    /// Everything before it has been read.
+    p: usize,
+    /// Operands since the last operator start here; `plain` while all of them are numbers.
+    args_at: usize,
+    plain: bool,
+    /// Names seen lately: where they are written, and their object.
+    names: [(usize, usize, u64); 4],
+    name_at: usize,
+    /// Those of up to eight characters: them, and the object.
+    short_names: [(u64, u64); 4],
+    /// The plan: whether it has begun, the stretch being read, and the last operator seen in it that
+    /// opens or closes a text object, and the last that builds or paints a path.
+    planned: bool,
+    stretch: Stretch,
+    bracket: u8,
+    pen: u8,
+    /// Where the part of a run that builds a path began, while one is being read.
+    part: Option<Pos>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(code: &'a mut Code, d: &'a [u8], first: bool, last: bool) -> Reader<'a> {
+        code.clear();
+        let p = if first { 0 } else { d.iter().position(|&c| is_ws(c)).unwrap_or(d.len()) };
+        code.end = p;
+        // What a piece full of numbers takes. Room that is not used is not touched, and growing it is
+        // dearer than asking for it.
+        code.vals.reserve(d.len() / 4);
+        code.ops.reserve(d.len() / 6);
+        Reader {
+            code,
+            d,
+            last,
+            p,
+            args_at: 0,
+            plain: true,
+            names: [(0, 0, 0); 4],
+            name_at: 0,
+            short_names: [(0, 0); 4],
+            planned: false,
+            stretch: Stretch::default(),
+            bracket: HARD,
+            pen: HARD,
+            part: None,
+        }
+    }
+
+    /// Reads the piece. `quick` reads the number at the start of what it is given, if it is one of
+    /// those it knows; it says what [`number`] would. `text` says how many characters come before the
+    /// first one that a string cannot hold as it is.
+    #[inline(always)]
+    fn read(mut self, quick: impl Fn(&[u8; 32]) -> Option<f64>, text: impl Fn(&[u8; 32]) -> usize) {
+        let (d, n) = (self.d, self.d.len());
+        let far = n.saturating_sub(NEAR);
+        let mut starts = std::mem::take(&mut self.code.starts);
+        // The starts of tokens before it are known.
+        let mut block = self.p;
+        'read: while block < n {
+            let end = (block + BLOCK).min(n);
+            starts.clear();
+            scan::token_starts(&d[block..end], block > 0 && is_regular(d[block - 1]), block as u32, &mut starts);
+            // A token makes an operand or an operator at most, and one more where it is cut in two.
+            self.code.vals.reserve(2 * starts.len() + 2);
+            self.code.ops.reserve(2 * starts.len() + 2);
+            // What is copied of the strings, and what is written past them.
+            self.code.bytes.reserve(end - block + 64);
+            let quickly = if self.code.bytes.capacity() < 1 << 32 { starts.partition_point(|&s| (s as usize) < far) } else { 0 };
+            let mut i = 0;
+            while i < starts.len() {
+                if (starts[i] as usize) < self.p {
+                    // Inside something longer that was read whole.
+                    i += 1;
                     continue;
                 }
-                if p == n && !last {
-                    // It may go on in the next piece.
-                    break;
-                }
-                let kw = &d[s..p];
-                let o = opcode(kw);
-                if o == 0 {
-                    let word = match kw {
-                        b"true" => Some(Object::Bool(true)),
-                        b"false" => Some(Object::Bool(false)),
-                        b"null" => Some(Object::Null),
-                        _ => None,
-                    };
-                    if let Some(w) = word {
-                        plain = false;
-                        code.push_obj(w);
+                if i < quickly && self.planned {
+                    // SAFETY: those tokens are that far from the end, and there is room for all.
+                    i = unsafe { self.run(&starts[..quickly], i, &quick, &text) };
+                    if i == quickly {
                         continue;
                     }
                 }
-                if o == op::INLINE {
-                    code.stopped = true;
-                    break;
+                if !self.token(starts[i] as usize) {
+                    break 'read;
                 }
-                let args = code.vals.len() - args_at;
-                if o == 0 {
-                    code.push_bytes(kw, KIND_WORD);
-                }
-                code.ops.push(o as u32 | (args as u32) << 8 | if plain { NUMERIC } else { 0 });
-                let here = (code.ops.len() as u32 - 1, args_at as u32);
-                args_at = code.vals.len();
-                let numeric = plain;
-                plain = true;
-                code.end = p;
-                if code.sync.len() < SYNCS {
-                    code.sync.push((p, code.ops.len(), args_at));
-                    continue;
-                }
-                if !planned {
-                    planned = true;
-                    code.plan = here;
-                }
-                let next = (code.ops.len() as u32, args_at as u32);
-                let kind = KINDS[o as usize];
-                if kind != BUILD || !numeric || args < TAKES[o as usize] as usize {
-                    part = None;
-                } else if o == op::MOVE || o == op::RECT {
-                    match part {
-                        None => part = Some(here),
-                        Some(from) if here.0 - from.0 >= PART => {
-                            code.parts.push((from, here));
-                            part = Some(here);
+                i += 1;
+            }
+            // What was read whole may go far beyond this block.
+            block = end.max(self.p);
+        }
+        let Reader { code, args_at, planned, mut stretch, .. } = self;
+        code.starts = starts;
+        code.vals.truncate(args_at);
+        if planned {
+            stretch.end = (code.ops.len() as u32, args_at as u32);
+            code.stretches.push(stretch);
+        }
+    }
+
+    /// Reads tokens from the `i`th on while they are of the kinds that most are: numbers, operators
+    /// that do not end a stretch, plain strings and names seen lately. Returns the first it has not
+    /// read.
+    ///
+    /// # Safety
+    /// `starts` are places in the piece `NEAR` or more before its end, and not before `p` from the
+    /// `i`th on; there is room for a value and an operator more for each, and for the bytes of the
+    /// strings that start there and 32 more.
+    #[inline(always)]
+    unsafe fn run(&mut self, starts: &[u32], i: usize, quick: &impl Fn(&[u8; 32]) -> Option<f64>, text: &impl Fn(&[u8; 32]) -> usize) -> usize {
+        let d = self.d.as_ptr();
+        let base = self.code.vals.as_mut_ptr();
+        let ops = self.code.ops.as_mut_ptr();
+        let end = starts.len();
+        let mut i = i;
+        // SAFETY: as this function requires. The lengths are put right at the end.
+        unsafe {
+            let mut v = base.add(self.code.vals.len());
+            let mut args = base.add(self.args_at);
+            let mut o = ops.add(self.code.ops.len());
+            let mut done = self.code.end;
+            while i < end {
+                let s = *starts.get_unchecked(i) as usize;
+                let t = d.add(s);
+                let c = *t;
+                match LOOKS[c as usize] {
+                    NUMBER => {
+                        let Some(x) = quick(&*t.cast()) else { break };
+                        v.write(x.to_bits());
+                        v = v.add(1);
+                        i += 1;
+                    }
+                    WORD => {
+                        // One or two characters, with any other after them.
+                        let w = t.cast::<u16>().read_unaligned().to_le() as usize;
+                        let two = is_regular((w >> 8) as u8);
+                        if two && is_regular(*t.add(2)) || w & 0x8080 != 0 {
+                            break;
                         }
-                        _ => {}
+                        let w = if two { w } else { w & 0xff };
+                        let op = SHORT[(w & 0x7f | w >> 8 << 7) & (SHORT.len() - 1)];
+                        let kind = KINDS[op as usize];
+                        let n = v.offset_from_unsigned(args);
+                        if kind == HARD || n > MAX_OPERANDS {
+                            break;
+                        }
+                        let numeric = std::mem::replace(&mut self.plain, true);
+                        o.write(op as u32 | (n as u32) << 8 | (numeric as u32) << 31);
+                        let here = (o, args);
+                        o = o.add(1);
+                        args = v;
+                        done = s + 1 + two as usize;
+                        i += 1;
+                        let pos = |(o, v): (*mut u32, *mut u64)| (o.offset_from_unsigned(ops) as u32, v.offset_from_unsigned(base) as u32);
+                        if kind == BUILD {
+                            self.pen = BUILD;
+                            if !numeric || n < TAKES[op as usize] as usize {
+                                self.part = None;
+                            } else if op == op::MOVE || op == op::RECT {
+                                self.begins(pos(here));
+                            }
+                            continue;
+                        }
+                        self.part = None;
+                        self.plan(kind, pos(here), pos((o, args)));
                     }
-                }
-                match kind {
-                    BUILD => pen = BUILD,
-                    PAINT => {
-                        pen = PAINT;
-                        if bracket != TEXT_BEGIN {
-                            stretch.cut(if bracket == TEXT_END { Stretch::SURE } else { Stretch::IF_NO_TEXT }, next);
+                    STRING => {
+                        let from = t.add(1);
+                        let n = text(&*from.cast());
+                        if n >= 32 || *from.add(n) != b')' {
+                            break;
+                        }
+                        let bytes = &mut self.code.bytes;
+                        let at = bytes.len();
+                        debug_assert!(at + 32 <= bytes.capacity());
+                        bytes.as_mut_ptr().add(at).copy_from_nonoverlapping(from, 32);
+                        bytes.set_len(at + n);
+                        v.write(REF | KIND_STR << 48 | (n as u64) << 32 | at as u64);
+                        v = v.add(1);
+                        self.plain = false;
+                        self.p = s + n + 2;
+                        i += 1;
+                        while i < end && (*starts.get_unchecked(i) as usize) < self.p {
+                            i += 1;
                         }
                     }
-                    TEXT_BEGIN => bracket = TEXT_BEGIN,
-                    TEXT_END => {
-                        bracket = TEXT_END;
-                        if pen != BUILD {
-                            stretch.cut(if pen == PAINT { Stretch::SURE } else { Stretch::IF_NO_PATH }, next);
+                    NAME => {
+                        let mut n = 1;
+                        while n < 9 && is_regular(*t.add(n)) {
+                            n += 1;
+                        }
+                        // The characters after the slash; none of them is a zero.
+                        let w = t.cast::<u64>().read_unaligned().to_le() >> 8 & !(!0 << (8 * n - 8).min(63));
+                        let Some(k) = self.short_names.iter().find(|k| k.0 == w && n < 9 && n > 1) else { break };
+                        v.write(k.1);
+                        v = v.add(1);
+                        self.plain = false;
+                        self.p = s + n;
+                        i += 1;
+                        // What it is made of is a token of its own.
+                        while i < end && (*starts.get_unchecked(i) as usize) < self.p {
+                            i += 1;
                         }
                     }
-                    STATE => code.states.push(here),
-                    HARD => {
-                        stretch.end = here;
-                        code.stretches.push(std::mem::take(&mut stretch));
-                        (bracket, pen) = (HARD, HARD);
-                    }
-                    _ => {}
+                    _ => break,
                 }
-                continue;
+            }
+            self.code.vals.set_len(v.offset_from_unsigned(base));
+            self.code.ops.set_len(o.offset_from_unsigned(ops));
+            self.args_at = args.offset_from_unsigned(base);
+            self.code.end = done;
+        }
+        i
+    }
+
+    /// Drops the first operands of too many.
+    fn trim(&mut self) {
+        let n = self.code.vals.len() - self.args_at;
+        if n > MAX_OPERANDS {
+            let half = MAX_OPERANDS / 2;
+            self.code.vals.drain(self.args_at..self.args_at + (n - MAX_OPERANDS).div_ceil(half) * half);
+        }
+    }
+
+    /// Reads the token at `s`, whatever it is. Says whether to go on.
+    fn token(&mut self, mut s: usize) -> bool {
+        let (d, n) = (self.d, self.d.len());
+        // Once, unless what is read there ends in the middle of a word.
+        loop {
+            match d[s] {
+                b'0'..=b'9' | b'-' | b'+' | b'.' => {
+                    let v = number(d, &mut { s }).0;
+                    self.code.vals.push(v.to_bits());
+                    self.trim();
+                    return true;
+                }
+                b'%' => {
+                    while s < n && d[s] != b'\n' && d[s] != b'\r' {
+                        s += 1;
+                    }
+                    self.p = s;
+                    return true;
+                }
+                b')' | b'>' | b']' | b'{' | b'}' => return true,
+                b'/' | b'(' | b'[' | b'<' => {
+                    self.plain = false;
+                    self.p = s;
+                    operand(self.code, d, &mut self.p, &mut self.names, &mut self.name_at);
+                    self.trim();
+                    let p = self.p;
+                    if d[s] == b'/' && (2..=8).contains(&(p - s)) && !d[s..p].contains(&b'#') {
+                        let w = d[s + 1..p].iter().rev().fold(0, |w, &c| w << 8 | c as u64);
+                        if self.short_names.iter().all(|k| k.0 != w) {
+                            self.short_names.rotate_right(1);
+                            self.short_names[0] = (w, self.code.vals[self.code.vals.len() - 1]);
+                        }
+                    }
+                    if p < n && is_regular(d[p]) && is_regular(d[p - 1]) {
+                        s = p;
+                        continue;
+                    }
+                    return true;
+                }
+                _ => return self.word(s),
             }
         }
-        if code.vals.len() - args_at > MAX_OPERANDS {
-            code.vals.drain(args_at..args_at + MAX_OPERANDS / 2);
+    }
+
+    /// Reads the word at `s`. Says whether to go on.
+    fn word(&mut self, s: usize) -> bool {
+        let (d, n) = (self.d, self.d.len());
+        let mut e = s + 1;
+        while e < n && is_regular(d[e]) {
+            e += 1;
+        }
+        if e == n && !self.last {
+            // It may go on in the next piece.
+            return false;
+        }
+        let o = opcode(&d[s..e]);
+        if o == 0 {
+            let word = match &d[s..e] {
+                b"true" => Some(Object::Bool(true)),
+                b"false" => Some(Object::Bool(false)),
+                b"null" => Some(Object::Null),
+                _ => None,
+            };
+            if let Some(w) = word {
+                self.plain = false;
+                self.code.push_obj(w);
+                return true;
+            }
+        }
+        if o == op::INLINE {
+            self.code.stopped = true;
+            return false;
+        }
+        self.trim();
+        let code = &mut *self.code;
+        let args = code.vals.len() - self.args_at;
+        if o == 0 {
+            code.push_bytes(&d[s..e], KIND_WORD);
+        }
+        let numeric = std::mem::replace(&mut self.plain, true);
+        code.ops.push(o as u32 | (args as u32) << 8 | if numeric { NUMERIC } else { 0 });
+        let here = (code.ops.len() as u32 - 1, self.args_at as u32);
+        self.args_at = code.vals.len();
+        code.end = e;
+        if code.sync.len() < SYNCS {
+            code.sync.push((e, code.ops.len(), self.args_at));
+            return true;
+        }
+        if !self.planned {
+            self.planned = true;
+            code.plan = here;
+        }
+        let next = (code.ops.len() as u32, self.args_at as u32);
+        let kind = KINDS[o as usize];
+        if kind != BUILD || !numeric || args < TAKES[o as usize] as usize {
+            self.part = None;
+        } else if o == op::MOVE || o == op::RECT {
+            self.begins(here);
+        }
+        self.plan(kind, here, next);
+        true
+    }
+
+    /// A subpath begins at an operator with numbers for operands, and all that it takes.
+    #[inline(always)]
+    fn begins(&mut self, here: Pos) {
+        match self.part {
+            None => self.part = Some(here),
+            Some(from) if here.0 - from.0 >= PART => {
+                self.code.parts.push((from, here));
+                self.part = Some(here);
+            }
+            _ => {}
         }
     }
-    code.vals.truncate(args_at);
-    if planned {
-        stretch.end = (code.ops.len() as u32, args_at as u32);
-        code.stretches.push(stretch);
+
+    /// What an operator of `kind`, which is at `here` and has the next one at `next`, does to the plan.
+    #[inline(always)]
+    fn plan(&mut self, kind: u8, here: Pos, next: Pos) {
+        match kind {
+            BUILD => self.pen = BUILD,
+            PAINT => {
+                self.pen = PAINT;
+                if self.bracket != TEXT_BEGIN {
+                    self.stretch.cut(if self.bracket == TEXT_END { Stretch::SURE } else { Stretch::IF_NO_TEXT }, next);
+                }
+            }
+            TEXT_BEGIN => self.bracket = TEXT_BEGIN,
+            TEXT_END => {
+                self.bracket = TEXT_END;
+                if self.pen != BUILD {
+                    self.stretch.cut(if self.pen == PAINT { Stretch::SURE } else { Stretch::IF_NO_PATH }, next);
+                }
+            }
+            STATE => self.code.states.push(here),
+            HARD => {
+                self.stretch.end = here;
+                self.code.stretches.push(std::mem::take(&mut self.stretch));
+                (self.bracket, self.pen) = (HARD, HARD);
+            }
+            _ => {}
+        }
     }
-    code
+}
+
+/// What the character a token begins with says of it.
+const WORD: u8 = 0;
+const NUMBER: u8 = 1;
+const STRING: u8 = 2;
+const NAME: u8 = 3;
+const OTHER: u8 = 4;
+static LOOKS: [u8; 256] = {
+    let t = set([WORD; 256], b"0123456789+-.", NUMBER);
+    let t = set(t, b"%)>]{}[<", OTHER);
+    set(set(t, b"(", STRING), b"/", NAME)
+};
+
+/// The operand that starts at `*p` with a delimiter.
+#[inline]
+fn operand(code: &mut Code, d: &[u8], p: &mut usize, names: &mut [(usize, usize, u64); 4], name_at: &mut usize) {
+    let n = d.len();
+    match d[*p] {
+        b'/' => {
+            let s = *p + 1;
+            let mut e = s;
+            while e < n && is_regular(d[e]) && d[e] != b'#' {
+                e += 1;
+            }
+            if e < n && d[e] == b'#' {
+                return general(code, d, p);
+            }
+            *p = e;
+            let raw = &d[s..e];
+            match names.iter().find(|k| k.2 != 0 && &d[k.0..k.1] == raw) {
+                Some(k) => code.vals.push(k.2),
+                None => {
+                    code.push_obj(Object::Name(Name::new(raw)));
+                    names[*name_at & 3] = (s, e, *code.vals.last().unwrap());
+                    *name_at += 1;
+                }
+            }
+        }
+        b'(' => {
+            let s = *p + 1;
+            let mut e = s;
+            while e < n && !matches!(d[e], b')' | b'\\' | b'(' | b'\r') {
+                e += 1;
+            }
+            if e < n && d[e] == b')' {
+                *p = e + 1;
+                code.push_bytes(&d[s..e], KIND_STR);
+            } else {
+                general(code, d, p);
+            }
+        }
+        b'[' if array(code, d, p) => {}
+        _ => general(code, d, p),
+    }
 }
 
 /// The array that starts at `*p`, if it holds nothing but numbers and strings written plainly, as
@@ -778,6 +1075,7 @@ mod tests {
                 let (mut p, mut q) = (0, 0);
                 let (a, b) = (number(&d, &mut p), number_slow(&d, &mut q));
                 assert_eq!((a.0.to_bits(), a.1, p), (b.0.to_bits(), b.1, q), "{:?}", String::from_utf8_lossy(&d));
+                same_or_nothing(&d);
             }
         }
         // And whatever comes out of mixing digits, dots and signs.
@@ -796,6 +1094,73 @@ mod tests {
                 let (mut p, mut q) = (at, at);
                 let (a, b) = (number(&d, &mut p), number_slow(&d, &mut q));
                 assert_eq!((a.0.to_bits(), a.1, p), (b.0.to_bits(), b.1, q), "{:?} at {at}", String::from_utf8_lossy(&d));
+                same_or_nothing(&d[at..]);
+            }
+        }
+    }
+
+    #[test]
+    fn no_end_of_zeros() {
+        // As many as would make the power of ten infinite: times zero, that is no number.
+        for zeros in [18, 19, 326, 327, 5000] {
+            let mut d = vec![b'0'; zeros];
+            d.push(b' ');
+            assert_eq!(number(&d, &mut 0).0.to_bits(), 0, "{zeros}");
+            d.extend_from_slice(b"w ");
+            let mut st = Vec::new();
+            assert_eq!(crate::content::ContentLexer::new(&d).next_op(&mut st), Some(&b"w"[..]));
+            assert_eq!(st[0].as_num(), Some(0.0), "{zeros}");
+        }
+    }
+
+    /// The quick readers say what the slow one does, or that it is not for them; and they take on all
+    /// that is short and well written.
+    fn same_or_nothing(d: &[u8]) {
+        let mut h = [b' '; 32];
+        let n = d.len().min(32);
+        h[..n].copy_from_slice(&d[..n]);
+        let mut end = 0;
+        let v = number_slow(&h, &mut end).0;
+        let word = &h[..end];
+        let bare = word.strip_prefix(b"-").unwrap_or(word);
+        let dots = bare.iter().filter(|&&c| c == b'.').count();
+        let good = bare.iter().all(|c| c.is_ascii_digit() || *c == b'.') && dots < 2 && bare.len() > dots;
+        let short = bare.iter().position(|&c| c == b'.').map_or(bare.len() < 8, |at| at < 8 && bare.len() - at - 1 < 8);
+        let check = |got: Option<f64>, sure: bool| match got {
+            Some(x) => assert_eq!(x.to_bits(), v.to_bits(), "{:?}", String::from_utf8_lossy(&h)),
+            None => assert!(!sure, "{:?}", String::from_utf8_lossy(&h)),
+        };
+        check(digits::plain(&h), good && short);
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("bmi1") {
+            // SAFETY: the features were just detected.
+            check(unsafe { digits::vector(&h) }, good && bare.len() < 16);
+        }
+        #[cfg(target_arch = "aarch64")]
+        check(digits::vector(&h), good && bare.len() < 16);
+    }
+
+    #[test]
+    fn plain_text_ends_where_it_should() {
+        let check = |h: &[u8; 32]| {
+            let slow = digits::plain_text_slow(h);
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("bmi1") {
+                // SAFETY: the features were just detected.
+                assert_eq!(unsafe { digits::plain_text(h) }, slow);
+            }
+            #[cfg(target_arch = "aarch64")]
+            assert_eq!(digits::plain_text(h), slow);
+            slow
+        };
+        assert_eq!(check(&[b'x'; 32]), 32);
+        for at in 0..32 {
+            for c in 0..=255 {
+                let mut h = [b'x'; 32];
+                h[31] = b')';
+                h[at] = c;
+                let ends = matches!(c, b'(' | b')' | b'\\' | b'\r');
+                assert_eq!(check(&h), if ends { at } else if at == 31 { 32 } else { 31 });
             }
         }
     }

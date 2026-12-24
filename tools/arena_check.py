@@ -5,7 +5,8 @@
   python3 -I tools/arena_check.py estab BINARIO CARPETA_OUT [caso ...]
 
 CARPETA_OUT es el `out/` de pdf-arena ya generado (out/conforme con objetivos.json, out/hostil con fuzz/).
-Conformidad: color medio del 50 % central contra el objetivo, umbral 16 por canal, 30 s.
+Conformidad: color medio del 50 % central contra el objetivo, umbral 16 por canal, 30 s. Son las pruebas lisas,
+las de objetivos.json; las rejillas de JBIG2 las juzga `medir/conformidad.py` de la propia arena.
 Estabilidad: «aguanta» si el proceso termina por su pie (código >= 0) antes de 45 s.
 """
 import concurrent.futures

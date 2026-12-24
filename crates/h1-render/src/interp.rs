@@ -192,6 +192,24 @@ pub struct PaintState {
     pub pattern: Option<Arc<Pattern>>,
 }
 
+/// How the fill and the stroke of one path are painted.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Together {
+    /// One after the other.
+    Apart,
+    /// One after the other, the fill thinner where the stroke falls on it.
+    Under,
+    /// In a knockout group of their own.
+    Group,
+}
+
+/// What a fill and a stroke painted as one object leave aside while their group is open.
+pub(crate) struct Both {
+    clip: Clip,
+    smask: Option<Arc<MaskState>>,
+    mask: Option<Arc<SoftMask>>,
+}
+
 #[derive(Clone)]
 pub struct GState {
     pub ctm: Matrix,
@@ -1012,6 +1030,10 @@ impl<'a> Interp<'a> {
         }
         let lim = self.reach();
         if !lim.is_empty() && !self.t.path.is_empty() && !self.hidden() {
+            let how = if fill.is_some() && stroke { self.together(&self.t.gs.ctm) } else { Together::Apart };
+            let both = if how == Together::Group { self.begin_both(self.inked(&self.t.path, &self.t.gs.ctm, lim)) } else { None };
+            let lim = if both.is_some() { self.reach() } else { lim };
+            let mut under = None;
             if let Some(rule) = fill.filter(|_| stroke || !self.fill_tiny(lim)) {
                 let cov = {
                     let _p = h1_core::prof!("fill.raster");
@@ -1024,7 +1046,11 @@ impl<'a> Interp<'a> {
                     self.mask(rule)
                 };
                 let _p = h1_core::prof!("fill.paint");
-                self.paint(cov, false, 1.0);
+                if how == Together::Under {
+                    under = Some(cov);
+                } else {
+                    self.paint(cov, false, 1.0);
+                }
             }
             if stroke && !self.stroke_hair(lim) {
                 let (cov, tint) = {
@@ -1035,7 +1061,16 @@ impl<'a> Interp<'a> {
                     (self.mask(FillRule::NonZero), tint)
                 };
                 let _p = h1_core::prof!("stroke.paint");
-                self.paint(cov, true, tint as f32);
+                match under.take() {
+                    Some(fill) => self.paint_both(fill, cov, tint as f32),
+                    None => self.paint(cov, true, tint as f32),
+                }
+            }
+            if let Some(fill) = under {
+                self.paint(fill, false, 1.0);
+            }
+            if let Some(b) = both {
+                self.end_both(b);
             }
         }
         if let Some(rule) = self.t.pending_clip.take() {
@@ -1067,6 +1102,63 @@ impl<'a> Interp<'a> {
             }
         }
         self.t.path.clear();
+    }
+
+    /// The pixels within `lim` that filling and stroking `path` can touch.
+    pub(crate) fn inked(&self, path: &Path, m: &Matrix, lim: IRect) -> IRect {
+        let b = m.transform_rect(&path.bounds());
+        let line = &self.t.gs.line;
+        let half = if line.width > 0.0 { line.width * 0.5 * m.max_scale() } else { 0.5 };
+        let grow = half * line.miter_limit.max(1.5) + 2.0;
+        if !(b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite() && grow.is_finite()) {
+            return lim;
+        }
+        let r = IRect::covering(&Rect::new(b.x0 - grow, b.y0 - grow, b.x1 + grow, b.y1 + grow)).intersect(&lim);
+        if r.is_empty() { IRect::EMPTY } else { r }
+    }
+
+    /// A path filled and stroked at once is one object (ISO 32000-2, 11.7.4.4): where the two overlap only
+    /// the stroke shows, as in a knockout group that is not isolated. How to paint them so, with lines
+    /// drawn under the matrix `m`.
+    pub(crate) fn together(&self, m: &Matrix) -> Together {
+        let gs = &self.t.gs;
+        let plain = gs.blend == Blend::Normal && gs.smask.is_none();
+        // A stroke that hides what is under it does so painted after the fill, and in a knockout
+        // group whatever is painted later does. Lines too thin to see are not worth more either.
+        if gs.stroke_alpha >= 1.0 && plain || self.t.canvas.in_knockout() || gs.line.width > 0.0 && gs.line.width * m.max_scale() <= lod::HAIR {
+            Together::Apart
+        } else if plain && gs.fill.pattern.is_none() && gs.stroke.pattern.is_none() {
+            Together::Under
+        } else {
+            Together::Group
+        }
+    }
+
+    /// Paints the masks of a fill and its stroke, both of plain colour, as one object.
+    pub(crate) fn paint_both(&mut self, fill: Mask, stroke: Mask, scale: f32) {
+        let gs = &self.t.gs;
+        let pf = Paint { src: Source::Solid(gs.fill.rgb), alpha: gs.fill_alpha, blend: Blend::Normal, smask: None };
+        let ps = Paint { src: Source::Solid(gs.stroke.rgb), alpha: gs.stroke_alpha * scale, blend: Blend::Normal, smask: None };
+        self.t.canvas.fill_both(fill, stroke, &self.t.gs.clip, &pf, &ps);
+    }
+
+    /// Opens over `rect` the group a fill and its stroke are painted in as one object;
+    /// [`Interp::end_both`] closes it.
+    pub(crate) fn begin_both(&mut self, rect: IRect) -> Option<Both> {
+        if rect.is_empty() {
+            return None;
+        }
+        let mask = self.current_mask();
+        self.t.canvas.push_group(rect, false, true, false);
+        let gs = &mut self.t.gs;
+        let clip = std::mem::replace(&mut gs.clip, Clip::rect(rect));
+        Some(Both { clip, smask: gs.smask.take(), mask })
+    }
+
+    pub(crate) fn end_both(&mut self, b: Both) {
+        self.t.canvas.pop_group(&b.clip, 1.0, Blend::Normal, b.mask.as_ref());
+        self.t.gs.clip = b.clip;
+        self.t.gs.smask = b.smask;
     }
 
     /// What has been added to the rasteriser, as a mask to paint: an outline to rasterise later

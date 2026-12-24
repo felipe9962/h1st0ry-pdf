@@ -88,6 +88,8 @@ impl Pen {
 enum Cmd {
     Fill { cov: Arc<Cov>, clip: Clip, pen: Pen },
     Shape { shape: Shape, clip: Clip, pen: Pen },
+    /// A fill and the stroke over it, painted as one object (see [`Canvas::fill_both`]).
+    Both { fill: Shape, stroke: Shape, clip: Clip, pens: Box<[Pen; 2]> },
     Area { clip: Clip, pen: Pen },
     Push { rect: IRect, isolated: bool, knockout: bool, track_alpha: bool },
     Pop { clip: Clip, alpha: f32, blend: Blend, smask: Option<Arc<SoftMask>> },
@@ -351,6 +353,18 @@ impl Tape {
         self.ahead();
     }
 
+    pub fn both(&mut self, fill: Shape, stroke: Shape, clip: &Clip, pf: &Paint<'_>, ps: &Paint<'_>) {
+        let (f, s) = (fill.bounds(), stroke.bounds());
+        let b = IRect { x0: f.x0.min(s.x0), y0: f.y0.min(s.y0), x1: f.x1.max(s.x1), y1: f.y1.max(s.y1) }.intersect(&clip.rect);
+        if b.x0 >= b.x1 {
+            return;
+        }
+        self.bytes += fill.bytes() + stroke.bytes();
+        self.hold(clip);
+        self.file(b.y0, b.y1, Cmd::Both { fill, stroke, clip: clip.clone(), pens: Box::new([Pen::of(pf), Pen::of(ps)]) });
+        self.ahead();
+    }
+
     /// Paints the whole clip region.
     pub fn area(&mut self, clip: &Clip, p: &Paint<'_>) {
         if self.skip(p) || clip.rect.x0 >= clip.rect.x1 {
@@ -473,6 +487,18 @@ impl Tape {
                         let _p = h1_core::prof!("band.fill");
                         canvas.fill(&cov, clip, &pen.paint());
                     }
+                }
+                Cmd::Both { fill, stroke, clip, pens } => {
+                    let r = canvas.rect().intersect(&clip.rect);
+                    let mut rows = |s: &Shape| {
+                        let b = s.bounds();
+                        let (y0, y1) = (r.y0.max(b.y0), r.y1.min(b.y1));
+                        let _p = h1_core::prof!("band.raster");
+                        if y0 < y1 { Some(s.rows(ws, y0, y1)) } else { None }
+                    };
+                    let (under, over) = (rows(fill), rows(stroke));
+                    let _p = h1_core::prof!("band.fill");
+                    canvas.fill_covs(under, over, clip, &pens[0].paint(), &pens[1].paint());
                 }
                 Cmd::Area { clip, pen } => canvas.fill_clip(clip, &pen.paint()),
                 Cmd::Push { rect, isolated, knockout, track_alpha } => canvas.push_group(*rect, *isolated, *knockout, *track_alpha),

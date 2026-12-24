@@ -9,7 +9,7 @@ use h1_core::raster::FillRule;
 use h1_core::stroke::stroke_into;
 use h1_font::{Font, Glyph, NO_GLYPH};
 
-use super::{Cat, Interp, Res, args, lod, num};
+use super::{Cat, Interp, Res, Together, args, lod, num};
 use crate::canvas::Clip;
 
 #[path = "sink.rs"]
@@ -458,16 +458,31 @@ impl<'a> Interp<'a> {
     }
 
     fn show_end(&mut self, cx: Show) {
-        if cx.filling {
-            let cov = self.mask(FillRule::NonZero);
-            self.paint(cov, false, 1.0);
+        let stroke = !cx.outline_path.is_empty();
+        let fill = if cx.filling { Some(self.mask(FillRule::NonZero)) } else { None };
+        // Letters filled and stroked are one object too, like a path.
+        let how = if fill.is_some() && stroke { self.together(&cx.ctm) } else { Together::Apart };
+        let both = if how == Together::Group { self.begin_both(self.inked(&cx.outline_path, &cx.ctm, cx.lim)) } else { None };
+        let mut under = None;
+        if let Some(cov) = fill {
+            if how == Together::Under {
+                under = Some(cov);
+            } else {
+                self.paint(cov, false, 1.0);
+            }
         }
-        if !cx.outline_path.is_empty() {
-            self.raster.begin(cx.lim);
+        if stroke {
+            self.raster.begin(if both.is_some() { self.reach() } else { cx.lim });
             let line = Self::line_for(&self.t.gs.line, &cx.ctm, self.os * self.dev);
             let tint = stroke_into(&cx.outline_path, &line, &cx.ctm, &mut self.raster);
             let cov = self.mask(FillRule::NonZero);
-            self.paint(cov, true, tint as f32);
+            match under.take() {
+                Some(fill) => self.paint_both(fill, cov, tint as f32),
+                None => self.paint(cov, true, tint as f32),
+            }
+        }
+        if let Some(b) = both {
+            self.end_both(b);
         }
     }
 

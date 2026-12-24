@@ -4,8 +4,8 @@ Lo que lleva el PR a [pdf-arena](https://github.com/devruso-php-caca/pdf-arena) 
 PDF. El binario `h1st0ry` ya es el adaptador (protocolo `estandar`), así que no hay nada que copiar a
 `medir/adaptadores/`: Cargo baja el motor de este repositorio en una etiqueta fija y lo compila.
 
-Antes de abrir el PR hay que hacer público el repositorio y crear la etiqueta (`v0.1.0`): Cargo tiene
-que poder bajarlo sin credenciales desde la máquina de la arena.
+El repositorio es público y la etiqueta que se mide es `v0.1.1`: Cargo lo baja sin credenciales desde
+la máquina de la arena.
 
 ## 1. La ficha: `medir/contrincantes/h1st0ry.json`
 
@@ -26,7 +26,7 @@ Dentro del bloque `if cargo:`, junto a las de los demás motores en Rust:
             shlex.join(['cp', os.path.join(dir_h1st0ry, 'bin', 'h1st0ry'), os.path.join(BIN, 'h1st0ry')])]))
 ```
 
-y, con las demás constantes de versiones, `H1ST0RY_TAG = 'v0.1.0'`.
+y, con las demás constantes de versiones, `H1ST0RY_TAG = 'v0.1.1'`.
 
 ## 3. El párrafo de `TEXTO_LECTORES`
 
@@ -44,5 +44,7 @@ cd pdf-arena/medir
 /ruta/a/h1st0ry ../out/singularidad_fractal.pdf 1008 /tmp/fractal 1
 ```
 
-Y `tools/arena_check.py` de este repositorio pasa los corpus de conformidad y de estabilidad de la arena
-con el binario que se le diga.
+Y `tools/arena_check.py` de este repositorio pasa los corpus de conformidad (las pruebas lisas) y de
+estabilidad de la arena con el binario que se le diga. Las rejillas de JBIG2 y las páginas corrientes se
+miden con los programas de la arena (`medir/conformidad.py` y `medir/paginas_corrientes.py`), con el
+binario copiado a `lectores/bin/h1st0ry`.

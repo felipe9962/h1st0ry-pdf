@@ -877,6 +877,60 @@ impl Cov {
         out
     }
 
+    /// What is to be painted of `a` for `b`, laid over it afterwards with strength `k`, to hide it
+    /// as far as `b` reaches and no further: `a·(1 − b)/(1 − k·b)` pixel by pixel. Rows `y0..y1`
+    /// alone, every row kept.
+    pub fn under_rows(a: &Cov, b: &Cov, k: f32, y0: i32, y1: i32) -> Cov {
+        let mut out = Cov::new(y0);
+        let mut tmp: Vec<f32> = Vec::new();
+        let (aa_a, aa_b) = (a.aa_slice(), b.aa_slice());
+        for y in y0..y1 {
+            let (ra, rb) = (a.row(y), b.row(y));
+            let mut j = 0;
+            for p in ra {
+                let keep = |out: &mut Cov, x0: i32, x1: i32| {
+                    if x0 >= x1 {
+                    } else if p.a == SOLID {
+                        out.push_solid(x0, x1);
+                    } else {
+                        let o = p.a as usize + (x0 - p.x0) as usize;
+                        out.push_values(x0, &aa_a[o..o + (x1 - x0) as usize]);
+                    }
+                };
+                while j < rb.len() && rb[j].x1 <= p.x0 {
+                    j += 1;
+                }
+                let (mut x, mut i) = (p.x0, j);
+                while x < p.x1 {
+                    let Some(q) = rb.get(i).filter(|q| q.x0 < p.x1) else {
+                        keep(&mut out, x, p.x1);
+                        break;
+                    };
+                    let (x0, x1) = (q.x0.max(x), q.x1.min(p.x1));
+                    keep(&mut out, x, x0);
+                    // Under a solid run nothing is left.
+                    if q.a != SOLID {
+                        let n = (x1 - x0) as usize;
+                        let ob = q.a as usize + (x0 - q.x0) as usize;
+                        let over = &aa_b[ob..ob + n];
+                        tmp.clear();
+                        if p.a == SOLID {
+                            tmp.extend(over.iter().map(|&v| (1.0 - v) / (1.0 - k * v).max(EPS)));
+                        } else {
+                            let oa = p.a as usize + (x0 - p.x0) as usize;
+                            tmp.extend(aa_a[oa..oa + n].iter().zip(over).map(|(&u, &v)| u * (1.0 - v) / (1.0 - k * v).max(EPS)));
+                        }
+                        out.push_values(x0, &tmp);
+                    }
+                    x = x1;
+                    i += 1;
+                }
+            }
+            out.end_row();
+        }
+        out
+    }
+
     /// Restricts the mask to a rectangle.
     pub fn clip_rect(&self, r: IRect) -> Cov {
         if let Some(own) = self.as_rect() {
@@ -942,6 +996,50 @@ mod tests {
         assert_eq!(e.at(5, 0), 1.0);
         assert_eq!(e.at(8, 0), 0.0625);
         assert_eq!(e.at(9, 0), 0.0);
+    }
+
+    #[test]
+    fn what_is_left_under_another() {
+        // Row 0: `a` solid over 0..10 and partial at 12; `b` partial at 2, solid over 4..6,
+        // partial at 9 and solid over 11..14. Row 1: `a` alone. Row 2: `b` alone.
+        let mut a = Cov::new(0);
+        a.push_solid(0, 10);
+        a.push_px(12, 0.5);
+        a.end_row();
+        a.push_solid(0, 4);
+        a.end_row();
+        a.end_row();
+        let mut b = Cov::new(0);
+        b.push_px(2, 0.5);
+        b.push_solid(4, 6);
+        b.push_px(9, 0.25);
+        b.push_solid(11, 14);
+        b.end_row();
+        b.end_row();
+        b.push_solid(0, 4);
+        b.end_row();
+        let near = |u: f32, v: f32| (u - v).abs() < 1e-6;
+        // Under something that hides nothing itself, `a·(1 − b)` is left.
+        let c = Cov::under_rows(&a, &b, 0.0, 0, 3);
+        assert_eq!((c.y0, c.height()), (0, 3));
+        assert_eq!((c.at(0, 0), c.at(3, 0), c.at(6, 0)), (1.0, 1.0, 1.0));
+        assert_eq!((c.at(4, 0), c.at(5, 0), c.at(12, 0), c.at(10, 0)), (0.0, 0.0, 0.0, 0.0));
+        assert!(near(c.at(2, 0), 0.5) && near(c.at(9, 0), 0.75));
+        assert_eq!((c.at(0, 1), c.at(3, 1), c.at(4, 1)), (1.0, 1.0, 0.0));
+        assert_eq!(c.at(1, 2), 0.0);
+        // Whatever its strength, what is painted and then covered comes to the same as leaving
+        // it out: u·(1 − k·b) = a·(1 − b). At full strength the edges are left whole.
+        for k in [0.25, 0.5, 1.0] {
+            let h = Cov::under_rows(&a, &b, k, 0, 3);
+            for x in 0..14 {
+                let (u, v) = (h.at(x, 0), b.at(x, 0));
+                assert!(near(u * (1.0 - k * v), a.at(x, 0) * (1.0 - v)), "k = {k}, x = {x}");
+            }
+            assert!(k < 1.0 || (h.at(2, 0) == 1.0 && h.at(9, 0) == 1.0 && h.at(4, 0) == 0.0));
+        }
+        // Rows outside either are empty, and the rows asked for are the ones that come back.
+        let o = Cov::under_rows(&a, &b, 1.0, 1, 2);
+        assert_eq!((o.y0, o.height(), o.at(2, 1)), (1, 1, 1.0));
     }
 
     #[test]

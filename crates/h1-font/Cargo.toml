@@ -1,0 +1,12 @@
+[package]
+name = "h1-font"
+description = "H1st0ry PDF: fuentes de un PDF (simples, compuestas, Type3) y fuentes de reserva incrustadas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+h1-core = { path = "../h1-core" }
+h1-ttf = { path = "../h1-ttf" }
+h1-cff = { path = "../h1-cff" }

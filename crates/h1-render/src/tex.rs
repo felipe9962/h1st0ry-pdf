@@ -1,0 +1,392 @@
+//! Rendered content kept for sampling: pattern cells and cached forms
+//! (textures in their own space, sampled through an affine map with a box
+//! filter) and device-space layers used as paint sources.
+
+use std::sync::Arc;
+
+use h1_core::geom::{IRect, Matrix};
+
+use crate::canvas::Shader;
+
+/// A premultiplied RGBA texture stored as a summed-area table, so the mean
+/// over any axis-aligned box costs the same whatever its size. That is what
+/// makes a cell far smaller than a pixel come out as its mean colour.
+pub struct Tex {
+    pub w: usize,
+    pub h: usize,
+    /// `(w + 1) × (h + 1)` entries of four sums each.
+    sat: Vec<f64>,
+    pub periodic: bool,
+}
+
+impl Tex {
+    /// Builds the table from premultiplied RGBA pixels (`w × h × 4`).
+    pub fn new(px: &[f32], w: usize, h: usize, periodic: bool) -> Tex {
+        let sw = w + 1;
+        let mut sat = vec![0.0f64; sw * (h + 1) * 4];
+        for y in 0..h {
+            let mut acc = [0.0f64; 4];
+            for x in 0..w {
+                let s = &px[(y * w + x) * 4..][..4];
+                let up = (y * sw + x + 1) * 4;
+                let at = ((y + 1) * sw + x + 1) * 4;
+                for j in 0..4 {
+                    acc[j] += s[j] as f64;
+                    sat[at + j] = sat[up + j] + acc[j];
+                }
+            }
+        }
+        Tex { w, h, sat, periodic }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.sat.len() * 8
+    }
+
+    /// Integral of the texture over `[0, x] × [0, y]`, with `0 ≤ x ≤ w` and
+    /// `0 ≤ y ≤ h`.
+    #[inline]
+    fn integral(&self, x: f64, y: f64) -> [f64; 4] {
+        let sw = self.w + 1;
+        let xi = (x as usize).min(self.w);
+        let yi = (y as usize).min(self.h);
+        let fx = x - xi as f64;
+        let fy = y - yi as f64;
+        let xj = (xi + 1).min(self.w);
+        let yj = (yi + 1).min(self.h);
+        let a = &self.sat[(yi * sw + xi) * 4..][..4];
+        let b = &self.sat[(yi * sw + xj) * 4..][..4];
+        let c = &self.sat[(yj * sw + xi) * 4..][..4];
+        let d = &self.sat[(yj * sw + xj) * 4..][..4];
+        let mut out = [0.0; 4];
+        for j in 0..4 {
+            let top = a[j] + (b[j] - a[j]) * fx;
+            let bot = c[j] + (d[j] - c[j]) * fx;
+            out[j] = top + (bot - top) * fy;
+        }
+        out
+    }
+
+    /// The same integral for any real corner of a periodic texture.
+    #[inline]
+    fn integral_periodic(&self, x: f64, y: f64) -> [f64; 4] {
+        let (w, h) = (self.w as f64, self.h as f64);
+        let kx = (x / w).floor();
+        let ky = (y / h).floor();
+        let rx = (x - kx * w).clamp(0.0, w);
+        let ry = (y - ky * h).clamp(0.0, h);
+        let total = self.integral(w, h);
+        let col = self.integral(w, ry);
+        let row = self.integral(rx, h);
+        let rest = self.integral(rx, ry);
+        let mut out = [0.0; 4];
+        for j in 0..4 {
+            out[j] = kx * ky * total[j] + kx * col[j] + ky * row[j] + rest[j];
+        }
+        out
+    }
+
+    /// Sum of row `j` from its start to `x`, with `0 ≤ x ≤ w`.
+    #[inline]
+    fn row_to(&self, j: usize, x: f64) -> [f64; 4] {
+        let sw = self.w + 1;
+        let xi = (x as usize).min(self.w);
+        let xj = (xi + 1).min(self.w);
+        let fx = x - xi as f64;
+        let (up, at) = (j * sw, (j + 1) * sw);
+        let mut out = [0.0; 4];
+        for q in 0..4 {
+            let a = self.sat[(at + xi) * 4 + q] - self.sat[(up + xi) * 4 + q];
+            let b = self.sat[(at + xj) * 4 + q] - self.sat[(up + xj) * 4 + q];
+            out[q] = a + (b - a) * fx;
+        }
+        out
+    }
+
+    /// Integral over `[x0, x1]` of the row of texels `j`, wherever they lie.
+    #[inline]
+    pub fn row_sum(&self, j: i64, x0: f64, x1: f64) -> [f64; 4] {
+        let (w, h) = (self.w as f64, self.h as i64);
+        if !(x1 > x0) || self.w == 0 || h == 0 {
+            return [0.0; 4];
+        }
+        let mut out = [0.0; 4];
+        if !self.periodic {
+            if j < 0 || j >= h {
+                return out;
+            }
+            let (a, b) = (x0.clamp(0.0, w), x1.clamp(0.0, w));
+            if b > a {
+                let (p, q) = (self.row_to(j as usize, a), self.row_to(j as usize, b));
+                for i in 0..4 {
+                    out[i] = q[i] - p[i];
+                }
+            }
+            return out;
+        }
+        let j = j.rem_euclid(h) as usize;
+        let shift = (x0 / w).floor() * w;
+        let (a, b) = ((x0 - shift).clamp(0.0, w), x1 - shift);
+        let p = self.row_to(j, a);
+        if b <= w {
+            let q = self.row_to(j, b);
+            for i in 0..4 {
+                out[i] = q[i] - p[i];
+            }
+        } else {
+            let turns = (b / w).floor();
+            let (whole, q) = (self.row_to(j, w), self.row_to(j, (b - turns * w).clamp(0.0, w)));
+            for i in 0..4 {
+                out[i] = turns * whole[i] + q[i] - p[i];
+            }
+        }
+        out
+    }
+
+    /// Mean premultiplied colour over the box, in texel units.
+    #[inline]
+    pub fn mean(&self, x0: f64, y0: f64, x1: f64, y1: f64) -> [f32; 4] {
+        let area = (x1 - x0) * (y1 - y0);
+        if !(area > 0.0) || !area.is_finite() {
+            return [0.0; 4];
+        }
+        let (a, b, c, d) = if self.periodic {
+            // Far from the origin the sums lose their low bits: bring the box near it first.
+            let (w, h) = (self.w as f64, self.h as f64);
+            let sx = (x0 / w).floor() * w;
+            let sy = (y0 / h).floor() * h;
+            let (x0, x1, y0, y1) = (x0 - sx, x1 - sx, y0 - sy, y1 - sy);
+            if x1 <= w && y1 <= h {
+                // Within one period, as most boxes are.
+                (self.integral(x1, y1), self.integral(x0, y1), self.integral(x1, y0), self.integral(x0, y0))
+            } else {
+                (self.integral_periodic(x1, y1), self.integral_periodic(x0, y1), self.integral_periodic(x1, y0), self.integral_periodic(x0, y0))
+            }
+        } else {
+            let (w, h) = (self.w as f64, self.h as f64);
+            let (cx0, cx1) = (x0.clamp(0.0, w), x1.clamp(0.0, w));
+            let (cy0, cy1) = (y0.clamp(0.0, h), y1.clamp(0.0, h));
+            if cx0 >= cx1 || cy0 >= cy1 {
+                return [0.0; 4];
+            }
+            (self.integral(cx1, cy1), self.integral(cx0, cy1), self.integral(cx1, cy0), self.integral(cx0, cy0))
+        };
+        let k = 1.0 / area;
+        let mut out = [0.0f32; 4];
+        for j in 0..4 {
+            out[j] = ((a[j] - b[j] - c[j] + d[j]) * k).max(0.0) as f32;
+        }
+        out
+    }
+}
+
+/// Rows of texels a turned footprint is summed over one by one; a taller one goes in as many
+/// slabs.
+const ROWS: usize = 16;
+
+/// The footprint of a pixel that does not lie along the axes of the texture: the parallelogram
+/// `s·e1 + r·e2` around its centre, with `s` and `r` in ±½.
+struct Turned {
+    /// `e1`.
+    a: f64,
+    b: f64,
+    /// `e2`, the side that climbs more.
+    c: f64,
+    d: f64,
+    /// Half its height.
+    hv: f64,
+}
+
+impl Turned {
+    /// Where the line `t` above the centre crosses it: both ends, from the centre.
+    #[inline]
+    fn across(&self, t: f64) -> Option<(f64, f64)> {
+        // On that line `r = (t - s·b) / d`, which has to stay in ±½.
+        let (mut s0, mut s1) = (-0.5f64, 0.5f64);
+        if self.b != 0.0 {
+            let (p, q) = ((t - 0.5 * self.d.abs()) / self.b, (t + 0.5 * self.d.abs()) / self.b);
+            s0 = s0.max(p.min(q));
+            s1 = s1.min(p.max(q));
+        }
+        if s1 <= s0 {
+            return None;
+        }
+        let slope = self.a - self.b * self.c / self.d;
+        let shift = t * self.c / self.d;
+        let (p, q) = (s0 * slope + shift, s1 * slope + shift);
+        Some((p.min(q), p.max(q)))
+    }
+}
+
+/// Paints with a texture seen through an affine map.
+pub struct TexShader {
+    pub tex: Arc<Tex>,
+    /// Device space to texel space.
+    pub inv: Matrix,
+    hu: f64,
+    hv: f64,
+    turned: Option<Turned>,
+}
+
+impl TexShader {
+    pub fn new(tex: Arc<Tex>, inv: Matrix) -> TexShader {
+        let hu = 0.5 * (inv.a.abs() + inv.c.abs());
+        let hv = 0.5 * (inv.b.abs() + inv.d.abs());
+        // The footprint of a pixel is the parallelogram spanned by the images of its sides. A
+        // box says it all only when those lie along the axes; turned, a box of its size takes in
+        // what lies off its corners and misses what lies at its tips, which shows wherever the
+        // texture has detail the size of a pixel.
+        let det = inv.det();
+        let tilt = (inv.a * inv.b).abs() + (inv.c * inv.d).abs();
+        // Magnified, the box below it is.
+        let turned = (det.is_finite() && hv.is_finite() && det.abs() >= 1.0 && tilt > 1e-3 * det.abs()).then(|| {
+            let (e1, e2) = if inv.d.abs() < inv.b.abs() { ((inv.c, inv.d), (inv.a, inv.b)) } else { ((inv.a, inv.b), (inv.c, inv.d)) };
+            Turned { a: e1.0, b: e1.1, c: e2.0, d: e2.1, hv }
+        });
+        // When magnifying, a half-texel box keeps edges from stair-stepping.
+        TexShader { tex, inv, hu: hu.max(0.5), hv: hv.max(0.5), turned }
+    }
+
+    /// Mean premultiplied colour over the footprint `f` of the pixel at `(u, v)`.
+    #[inline]
+    fn mean_turned(&self, f: &Turned, u: f64, v: f64) -> [f32; 4] {
+        let tex = &*self.tex;
+        let (lo, hi) = (v - f.hv, v + f.hv);
+        let mut sum = [0.0f64; 4];
+        let mut area = 0.0;
+        if 2.0 * f.hv <= ROWS as f64 {
+            // Row by row: a texel is of one colour, so only the ends of each run are estimated.
+            let (j0, j1) = (lo.floor() as i64, hi.ceil() as i64);
+            for j in j0..j1 {
+                let (y0, y1) = ((j as f64).max(lo), ((j + 1) as f64).min(hi));
+                let Some((p, q)) = f.across(0.5 * (y0 + y1) - v) else { continue };
+                let k = y1 - y0;
+                area += k * (q - p);
+                let row = tex.row_sum(j, u + p, u + q);
+                for i in 0..4 {
+                    sum[i] += k * row[i];
+                }
+            }
+        } else {
+            let step = 2.0 * f.hv / ROWS as f64;
+            for j in 0..ROWS {
+                let y0 = lo + j as f64 * step;
+                let Some((p, q)) = f.across(y0 + 0.5 * step - v) else { continue };
+                let k = step * (q - p);
+                area += k;
+                let c = tex.mean(u + p, y0, u + q, y0 + step);
+                for i in 0..4 {
+                    sum[i] += k * c[i] as f64;
+                }
+            }
+        }
+        if area > 0.0 { sum.map(|x| (x / area).max(0.0) as f32) } else { [0.0; 4] }
+    }
+}
+
+impl Shader for TexShader {
+    fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
+        let m = &self.inv;
+        let fy = y as f64 + 0.5;
+        for (i, o) in out.chunks_exact_mut(4).enumerate() {
+            let fx = (x0 + i as i32) as f64 + 0.5;
+            let u = m.a * fx + m.c * fy + m.e;
+            let v = m.b * fx + m.d * fy + m.f;
+            let c = if !(u.is_finite() && v.is_finite()) {
+                [0.0; 4]
+            } else if let Some(f) = &self.turned {
+                self.mean_turned(f, u, v)
+            } else {
+                self.tex.mean(u - self.hu, v - self.hv, u + self.hu, v + self.hv)
+            };
+            if c[3] > 1e-6 {
+                let k = 1.0 / c[3];
+                o[0] = (c[0] * k).min(1.0);
+                o[1] = (c[1] * k).min(1.0);
+                o[2] = (c[2] * k).min(1.0);
+                o[3] = c[3].min(1.0);
+            } else {
+                o.fill(0.0);
+            }
+        }
+    }
+}
+
+/// A device-space rectangle of straight RGBA used as a paint source.
+pub struct LayerShader {
+    pub rect: IRect,
+    /// Straight RGBA, `rect.width() × rect.height() × 4`.
+    pub data: Vec<f32>,
+}
+
+impl LayerShader {
+    /// From premultiplied pixels.
+    pub fn from_premul(rect: IRect, mut px: Vec<f32>) -> LayerShader {
+        for p in px.chunks_exact_mut(4) {
+            let a = p[3];
+            if a > 1e-6 {
+                let k = 1.0 / a;
+                p[0] = (p[0] * k).min(1.0);
+                p[1] = (p[1] * k).min(1.0);
+                p[2] = (p[2] * k).min(1.0);
+                p[3] = a.min(1.0);
+            } else {
+                p.fill(0.0);
+            }
+        }
+        LayerShader { rect, data: px }
+    }
+}
+
+impl Shader for LayerShader {
+    fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
+        let r = &self.rect;
+        let n = out.len() / 4;
+        if y < r.y0 || y >= r.y1 {
+            out.fill(0.0);
+            return;
+        }
+        let w = r.width() as usize;
+        let row = &self.data[(y - r.y0) as usize * w * 4..][..w * 4];
+        let a = x0.max(r.x0);
+        let b = (x0 + n as i32).min(r.x1);
+        if a >= b {
+            out.fill(0.0);
+            return;
+        }
+        out[..(a - x0) as usize * 4].fill(0.0);
+        out[(b - x0) as usize * 4..].fill(0.0);
+        out[(a - x0) as usize * 4..(b - x0) as usize * 4].copy_from_slice(&row[(a - r.x0) as usize * 4..(b - r.x0) as usize * 4]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_means() {
+        // 2×2 texture: opaque red, green, blue, and a transparent texel.
+        let px = [1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0f32];
+        let t = Tex::new(&px, 2, 2, true);
+        assert_eq!(t.mean(0.0, 0.0, 1.0, 1.0), [1.0, 0.0, 0.0, 1.0]);
+        let all = t.mean(0.0, 0.0, 2.0, 2.0);
+        assert!((all[0] - 0.25).abs() < 1e-6 && (all[3] - 0.75).abs() < 1e-6);
+        // A box that straddles a texel border.
+        let m = t.mean(0.5, 0.0, 1.5, 1.0);
+        assert!((m[0] - 0.5).abs() < 1e-6 && (m[1] - 0.5).abs() < 1e-6);
+        // Periodic wrap: many periods average to the cell mean.
+        let far = t.mean(-7.0, 3.0, 9.0, 11.0);
+        assert!((far[2] - 0.25).abs() < 1e-6, "{far:?}");
+        // The same box, shifted by whole periods.
+        let a = t.mean(0.25, 0.5, 1.75, 1.5);
+        let b = t.mean(0.25 + 2000.0, 0.5 - 4000.0, 1.75 + 2000.0, 1.5 - 4000.0);
+        for j in 0..4 {
+            assert!((a[j] - b[j]).abs() < 1e-6);
+        }
+        // Not periodic: outside is empty.
+        let n = Tex::new(&px, 2, 2, false);
+        let m = n.mean(-1.0, 0.0, 1.0, 1.0);
+        assert!((m[0] - 0.5).abs() < 1e-6 && (m[3] - 0.5).abs() < 1e-6);
+    }
+}

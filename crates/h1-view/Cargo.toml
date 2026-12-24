@@ -1,0 +1,11 @@
+[package]
+name = "h1-view"
+description = "H1st0ry PDF: visor local en el navegador, búsqueda, texto y PNG"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+h1-core = { path = "../h1-core" }
+h1-render = { path = "../h1-render" }

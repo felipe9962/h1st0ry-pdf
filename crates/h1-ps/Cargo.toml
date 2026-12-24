@@ -1,0 +1,7 @@
+[package]
+name = "h1-ps"
+description = "H1st0ry PDF: funciones calculadora PostScript (tipo 4)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true

@@ -1,0 +1,7 @@
+
+[package]
+name = "h1-ttf"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "From-scratch TrueType / OpenType sfnt parser and unhinted glyph outline extractor"

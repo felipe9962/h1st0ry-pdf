@@ -1,0 +1,8 @@
+{
+  "id": "h1st0ry",
+  "orden": 99,
+  "nota": "motor propio en Rust, sin dependencias",
+  "autor": "felipe9962",
+  "repo": "https://github.com/felipe9962/h1st0ry-pdf",
+  "comando": "estandar"
+}

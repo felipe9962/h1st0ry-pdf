@@ -1,0 +1,570 @@
+//! Text: the text state, the showing operators and Type 3 glyphs.
+
+use std::sync::Arc;
+
+use h1_core::geom::{IRect, Matrix};
+use h1_core::object::{Dict, Name, Object};
+use h1_core::path::Path;
+use h1_core::raster::FillRule;
+use h1_core::stroke::stroke_into;
+use h1_font::{Font, Glyph, NO_GLYPH};
+
+use super::{Cat, Interp, Res, args, lod, num};
+use crate::canvas::Clip;
+
+#[path = "sink.rs"]
+mod sink;
+pub use sink::{Run, Shown, TextSink};
+
+/// Fonts kept from one page to the next.
+pub(super) const MAX_FONTS: usize = 2048;
+
+/// Text parameters of the graphics state.
+#[derive(Clone)]
+pub struct TextState {
+    pub font: Option<Arc<Font>>,
+    pub size: f64,
+    pub char_space: f64,
+    pub word_space: f64,
+    /// Horizontal scaling as a factor (Tz / 100).
+    pub h_scale: f64,
+    pub leading: f64,
+    pub rise: f64,
+    /// Text rendering mode, 0 to 7.
+    pub mode: u8,
+}
+
+impl Default for TextState {
+    fn default() -> TextState {
+        TextState { font: None, size: 0.0, char_space: 0.0, word_space: 0.0, h_scale: 1.0, leading: 0.0, rise: 0.0, mode: 0 }
+    }
+}
+
+/// What a text object carries between BT and ET; it is not part of the graphics state.
+pub(super) struct TextObject {
+    tm: Matrix,
+    tlm: Matrix,
+    /// Glyphs shown in a clipping mode, in device space.
+    pub(super) clip: Path,
+    pub(super) clip_used: bool,
+    /// Between BT and ET.
+    pub(super) inside: bool,
+    /// The matrices are not known: the text that moved them was shown elsewhere (see `exec`). They
+    /// are again after BT or Tm; using them before that gives the page up as lost.
+    pub(super) stale: bool,
+}
+
+impl Default for TextObject {
+    fn default() -> TextObject {
+        TextObject { tm: Matrix::IDENTITY, tlm: Matrix::IDENTITY, clip: Path::new(), clip_used: false, inside: false, stale: false }
+    }
+}
+
+/// What goes on while the strings of one operator are shown.
+struct Show {
+    ts: TextState,
+    font: Arc<Font>,
+    vertical: bool,
+    type3: bool,
+    lim: IRect,
+    limf: h1_core::geom::Rect,
+    visible: bool,
+    fill: bool,
+    stroke: bool,
+    clip: bool,
+    ctm: Matrix,
+    reach: f64,
+    /// Outlines to stroke, in user space.
+    outline_path: Path,
+    /// The rasteriser holds glyphs to fill.
+    filling: bool,
+}
+
+/// A piece of what a text operator shows: a string, or a shift of the text position in thousandths.
+pub(super) enum Bit<'a> {
+    Str(&'a [u8]),
+    Shift(f64),
+}
+
+/// Ink of tiny glyphs that waits to be laid, and the box it is spread over.
+struct Ink {
+    lim: IRect,
+    at: [f64; 4],
+    ink: f64,
+}
+
+pub(super) fn finite(v: f64) -> f64 {
+    if v.is_finite() { v.clamp(-1e9, 1e9) } else { 0.0 }
+}
+
+impl<'a> Interp<'a> {
+    /// The font behind a resource entry, shared between pages when it is an indirect object.
+    pub(super) fn font(&mut self, raw: &Object) -> Option<Arc<Font>> {
+        let id = raw.as_ref();
+        if let Some(id) = id {
+            if let Some(f) = self.cache.fonts.get(&id) {
+                return Some(f.clone());
+            }
+        }
+        let o = self.doc.resolve(raw);
+        let f = Arc::new(Font::load(self.doc, o.as_dict()?));
+        if let Some(sink) = &mut self.sink {
+            sink.learn(self.doc, o.as_dict()?, &f);
+        }
+        if let Some(id) = id {
+            if self.cache.fonts.len() >= MAX_FONTS {
+                self.cache.fonts.clear();
+            }
+            self.cache.fonts.insert(id, f.clone());
+        }
+        Some(f)
+    }
+
+    /// What text is drawn with when the content names no usable font.
+    fn fallback_font(&mut self) -> Arc<Font> {
+        if let Some(f) = &self.cache.fallback_font {
+            return f.clone();
+        }
+        let f = Arc::new(Font::load(self.doc, &Dict::new()));
+        self.cache.fallback_font = Some(f.clone());
+        f
+    }
+
+    pub(super) fn text_save(&mut self) -> TextObject {
+        std::mem::take(&mut self.text)
+    }
+
+    pub(super) fn text_restore(&mut self, t: TextObject) {
+        self.text = t;
+    }
+
+    pub(super) fn text_op(&mut self, op: &[u8], st: &[Object]) {
+        match op {
+            b"BT" => {
+                self.text.tm = Matrix::IDENTITY;
+                self.text.tlm = Matrix::IDENTITY;
+                self.text.inside = true;
+                self.text.stale = false;
+            }
+            b"ET" => {
+                self.text.inside = false;
+                self.end_text();
+            }
+            b"Tc" => self.t.gs.text.char_space = finite(args::<1>(st)[0]),
+            b"Tw" => self.t.gs.text.word_space = finite(args::<1>(st)[0]),
+            b"Tz" => self.t.gs.text.h_scale = finite(args::<1>(st)[0]) / 100.0,
+            b"TL" => self.t.gs.text.leading = finite(args::<1>(st)[0]),
+            b"Ts" => self.t.gs.text.rise = finite(args::<1>(st)[0]),
+            b"Tr" => self.t.gs.text.mode = (args::<1>(st)[0] as i64).clamp(0, 7) as u8,
+            b"Tf" => {
+                let name = st.iter().rev().find_map(|o| match o {
+                    Object::Name(n) => Some(n.clone()),
+                    _ => None,
+                });
+                let size = match st.last() {
+                    Some(o @ (Object::Int(_) | Object::Real(_))) => finite(num(o)),
+                    _ => 0.0,
+                };
+                self.set_font(name.as_ref(), size);
+            }
+            b"Td" => {
+                let [x, y] = args::<2>(st);
+                self.move_line(finite(x), finite(y));
+            }
+            b"TD" => {
+                let [x, y] = args::<2>(st);
+                self.t.gs.text.leading = -finite(y);
+                self.move_line(finite(x), finite(y));
+            }
+            b"Tm" => self.text_matrix(args::<6>(st)),
+            b"T*" => self.next_line(),
+            b"Tj" => {
+                if let Some(o) = st.last() {
+                    self.show(std::slice::from_ref(o));
+                }
+            }
+            b"TJ" => {
+                if let Some(Object::Array(a)) = st.last() {
+                    self.show(a);
+                }
+            }
+            b"'" => {
+                self.next_line();
+                if let Some(o) = st.last() {
+                    self.show(std::slice::from_ref(o));
+                }
+            }
+            b"\"" => {
+                if st.len() >= 3 {
+                    let k = st.len();
+                    self.t.gs.text.word_space = finite(num(&st[k - 3]));
+                    self.t.gs.text.char_space = finite(num(&st[k - 2]));
+                }
+                self.next_line();
+                if let Some(o) = st.last() {
+                    self.show(std::slice::from_ref(o));
+                }
+            }
+            // Glyph procedures: d1 makes the glyph a stencil in the current colour.
+            b"d0" => {}
+            b"d1" => {
+                if self.glyph_depth > 0 {
+                    self.t.no_color = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Sets the matrix of the text and of its line (Tm).
+    pub(super) fn text_matrix(&mut self, m: [f64; 6]) {
+        if let Some(m) = Matrix::from_slice(&m).filter(Matrix::is_finite) {
+            self.text.tm = m;
+            self.text.tlm = m;
+            self.text.stale = false;
+        }
+    }
+
+    pub(super) fn set_font(&mut self, name: Option<&Name>, size: f64) {
+        let font = name.and_then(|n| match self.lookup(Cat::Font, n) {
+            Res::Font(f) => Some(f),
+            _ => None,
+        });
+        self.t.gs.text.font = font;
+        self.t.gs.text.size = size;
+    }
+
+    pub(super) fn move_line(&mut self, x: f64, y: f64) {
+        if self.text.stale {
+            return self.lose();
+        }
+        let m = Matrix::translate(x, y).then(&self.text.tlm);
+        if m.is_finite() {
+            self.text.tlm = m;
+            self.text.tm = m;
+        }
+    }
+
+    fn next_line(&mut self) {
+        let l = self.t.gs.text.leading;
+        self.move_line(0.0, -l);
+    }
+
+    fn end_text(&mut self) {
+        if !std::mem::take(&mut self.text.clip_used) {
+            self.text.clip.clear();
+            return;
+        }
+        let path = std::mem::take(&mut self.text.clip);
+        let lim = self.reach();
+        if lim.is_empty() || path.is_empty() {
+            self.t.gs.clip = Clip::rect(IRect::EMPTY);
+            return;
+        }
+        self.raster.begin(lim);
+        path.fill_into(&Matrix::IDENTITY, &mut self.raster);
+        let cov = self.raster.finish(FillRule::NonZero);
+        self.t.gs.clip = self.t.gs.clip.intersect(cov);
+    }
+
+    /// Shows the strings of `items`; numbers between them move the text position (TJ).
+    pub(super) fn show(&mut self, items: &[Object]) {
+        self.show_bits(items.iter().filter_map(|it| match it {
+            Object::Str(s) => Some(Bit::Str(s)),
+            o @ (Object::Int(_) | Object::Real(_)) => Some(Bit::Shift(finite(num(o)))),
+            _ => None,
+        }));
+    }
+
+    /// Shows strings, and moves the text position by the numbers between them.
+    pub(super) fn show_bits<'s>(&mut self, bits: impl Iterator<Item = Bit<'s>> + Clone) {
+        if self.show_tiny(bits.clone()) {
+            return;
+        }
+        let Some(mut cx) = self.show_begin() else { return };
+        for bit in bits {
+            match bit {
+                Bit::Str(s) => self.show_str(&mut cx, s),
+                Bit::Shift(n) => {
+                    let (fs, th) = (cx.ts.size, cx.ts.h_scale);
+                    let m = if cx.vertical { Matrix::translate(0.0, -n / 1000.0 * fs) } else { Matrix::translate(-n / 1000.0 * fs * th, 0.0) };
+                    let m = m.then(&self.text.tm);
+                    if m.is_finite() {
+                        self.text.tm = m;
+                    }
+                }
+            }
+        }
+        self.show_end(cx);
+    }
+
+    /// Shows one string.
+    pub(super) fn show_bytes(&mut self, s: &[u8]) {
+        if self.show_tiny(std::iter::once(Bit::Str(s))) {
+            return;
+        }
+        let Some(mut cx) = self.show_begin() else { return };
+        self.show_str(&mut cx, s);
+        self.show_end(cx);
+    }
+
+    fn show_begin(&mut self) -> Option<Show> {
+        if self.text.stale {
+            self.lose();
+            return None;
+        }
+        let ts = self.t.gs.text.clone();
+        let font = match &ts.font {
+            Some(f) => f.clone(),
+            None => self.fallback_font(),
+        };
+        let vertical = font.vertical();
+        let type3 = font.type3().is_some();
+        let lim = self.reach();
+        let visible = !lim.is_empty() && !self.hidden() && ts.size != 0.0;
+        let fill = visible && matches!(ts.mode, 0 | 2 | 4 | 6);
+        let stroke = visible && matches!(ts.mode, 1 | 2 | 5 | 6);
+        let clip = ts.mode >= 4 && !lim.is_empty();
+        let ctm = self.t.gs.ctm;
+        // How far a stroke can reach beyond its outline, in device units.
+        let reach = if stroke {
+            let l = &self.t.gs.line;
+            l.width.abs() * ctm.max_scale() * l.miter_limit.clamp(1.0, 100.0) + 2.0
+        } else {
+            0.0
+        };
+        Some(Show { ts, font, vertical, type3, lim, limf: lim.to_rect(), visible, fill, stroke, clip, ctm, reach, outline_path: Path::new(), filling: false })
+    }
+
+    /// Text whose em is smaller than a pixel is laid as the ink of its glyphs: shows `bits` that
+    /// way, if that is their case, and says whether it did. It is what millions of labels too small
+    /// to read go through, so nothing of the state is copied.
+    fn show_tiny<'s>(&mut self, bits: impl Iterator<Item = Bit<'s>>) -> bool {
+        if self.sink.is_some() || self.text.stale {
+            return false;
+        }
+        let ts = &self.t.gs.text;
+        // Filled, neither stroked nor a clip.
+        if ts.mode != 0 || ts.size == 0.0 {
+            return false;
+        }
+        if ts.font.as_ref().is_some_and(|f| f.vertical() || f.type3().is_some()) {
+            return false;
+        }
+        let (fs, th, rise, char_space, word_space) = (ts.size, ts.h_scale, ts.rise, ts.char_space, ts.word_space);
+        let ctm = self.t.gs.ctm;
+        // What stays of the matrix of the text while only its origin moves.
+        let tm = self.text.tm;
+        let (ta, tb, tc, td) = (tm.a * ctm.a + tm.b * ctm.c, tm.a * ctm.b + tm.b * ctm.d, tm.c * ctm.a + tm.d * ctm.c, tm.c * ctm.b + tm.d * ctm.d);
+        let (fx, fy) = (fs * th, fs);
+        let em = (fx * ta).hypot(fx * tb).max((fy * tc).hypot(fy * td));
+        if !(em < lod::TINY_EM) || !self.lod_ok(false) {
+            return false;
+        }
+        let lim = self.reach();
+        if lim.is_empty() {
+            return false;
+        }
+        // The font leaves the state while it is used, and goes back at the end.
+        let own = self.t.gs.text.font.take();
+        let fallback;
+        let font: &Arc<Font> = match &own {
+            Some(f) => f,
+            None => {
+                fallback = self.fallback_font();
+                &fallback
+            }
+        };
+        let mut ink = Ink { lim, at: [0.0; 4], ink: 0.0 };
+        let mut glyphs = std::mem::take(&mut self.glyphs);
+        for bit in bits {
+            let s = match bit {
+                Bit::Str(s) => s,
+                Bit::Shift(n) => {
+                    let m = Matrix::translate(-n / 1000.0 * fs * th, 0.0).then(&self.text.tm);
+                    if m.is_finite() {
+                        self.text.tm = m;
+                    }
+                    continue;
+                }
+            };
+            match font.simple() {
+                Some(table) => {
+                    for b in s {
+                        if let Some(g) = table.get(usize::from(*b)) {
+                            self.tiny_glyph(font, g, &mut ink, (ta, tb, tc, td), &ctm, (fs, th, rise, char_space, word_space));
+                        }
+                    }
+                }
+                None => {
+                    glyphs.clear();
+                    font.decode(s, &mut glyphs);
+                    for g in &glyphs {
+                        self.tiny_glyph(font, g, &mut ink, (ta, tb, tc, td), &ctm, (fs, th, rise, char_space, word_space));
+                    }
+                }
+            }
+        }
+        self.glyphs = glyphs;
+        self.lay_ink(&mut ink);
+        self.t.gs.text.font = own;
+        true
+    }
+
+    /// One glyph of tiny text: its ink joins what waits, and the origin moves.
+    #[inline(always)]
+    fn tiny_glyph(&mut self, font: &Arc<Font>, g: &Glyph, cx: &mut Ink, (ta, tb, tc, td): (f64, f64, f64, f64), ctm: &Matrix, (fs, th, rise, char_space, word_space): (f64, f64, f64, f64, f64)) {
+        if g.glyph != NO_GLYPH {
+            let gi = self.glyph_ink(font, g.glyph);
+            if gi.ink > 0.0 {
+                // The glyph's own matrix, without the products.
+                let tm = &self.text.tm;
+                let (te, tf) = (tm.e * ctm.a + tm.f * ctm.c + ctm.e, tm.e * ctm.b + tm.f * ctm.d + ctm.f);
+                let sx = fs * th * g.x_scale as f64;
+                let (a, b, c, d) = (sx * ta, sx * tb, fs * tc, fs * td);
+                let (e, f) = (rise * tc + te, rise * td + tf);
+                let (x, y) = (gi.cx as f64, gi.cy as f64);
+                let (px, py) = (x * a + y * c + e, x * b + y * d + f);
+                let (hw, hh) = (gi.hw as f64, gi.hh as f64);
+                let (hx, hy) = (a.abs() * hw + c.abs() * hh, b.abs() * hw + d.abs() * hh);
+                let ink = gi.ink as f64 * (a * d - b * c).abs();
+                let bx = [px - hx, py - hy, px + hx, py + hy];
+                if ink.is_finite() && bx.iter().all(|v| v.is_finite()) {
+                    if cx.ink > 0.0 {
+                        let u = [cx.at[0].min(bx[0]), cx.at[1].min(bx[1]), cx.at[2].max(bx[2]), cx.at[3].max(bx[3])];
+                        if u[2] - u[0] <= 1.0 && u[3] - u[1] <= 1.0 {
+                            cx.at = u;
+                            cx.ink += ink;
+                        } else {
+                            self.lay_ink(cx);
+                            cx.at = bx;
+                            cx.ink = ink;
+                        }
+                    } else {
+                        cx.at = bx;
+                        cx.ink = ink;
+                    }
+                }
+            }
+        }
+        // Only the origin moves.
+        let tm = &mut self.text.tm;
+        let tx = (g.advance as f64 * fs + char_space + if g.is_space { word_space } else { 0.0 }) * th;
+        let (e, f) = (tx * tm.a + tm.e, tx * tm.b + tm.f);
+        if e.is_finite() && f.is_finite() {
+            tm.e = e;
+            tm.f = f;
+        }
+    }
+
+    fn show_end(&mut self, cx: Show) {
+        if cx.filling {
+            let cov = self.mask(FillRule::NonZero);
+            self.paint(cov, false, 1.0);
+        }
+        if !cx.outline_path.is_empty() {
+            self.raster.begin(cx.lim);
+            let line = Self::line_for(&self.t.gs.line, &cx.ctm, self.os * self.dev);
+            let tint = stroke_into(&cx.outline_path, &line, &cx.ctm, &mut self.raster);
+            let cov = self.mask(FillRule::NonZero);
+            self.paint(cov, true, tint as f32);
+        }
+    }
+
+    /// Lays the ink gathered from tiny glyphs, spread over the box they take.
+    fn lay_ink(&mut self, cx: &mut Ink) {
+        if cx.ink > 0.0 {
+            let (alpha, rgb) = (self.t.gs.fill_alpha, self.t.gs.fill.rgb);
+            if let Some(tape) = self.t.canvas.dabbing() {
+                lod::deposit(tape, &cx.lim, cx.at, cx.ink, alpha, rgb);
+            }
+        }
+        cx.ink = 0.0;
+    }
+
+    fn show_str(&mut self, cx: &mut Show, s: &[u8]) {
+        if self.sink.is_some() {
+            return self.record(cx, s);
+        }
+        let _p = h1_core::prof!("text.show");
+        let (fs, th) = (cx.ts.size, cx.ts.h_scale);
+        let (vertical, visible, clip, fill, stroke) = (cx.vertical, cx.visible, cx.clip, cx.fill, cx.stroke);
+        let mut glyphs = std::mem::take(&mut self.glyphs);
+        glyphs.clear();
+        cx.font.decode(s, &mut glyphs);
+        for g in &glyphs {
+            if g.glyph != NO_GLYPH && (visible || clip) {
+                let (ox, oy) = if vertical { (-(g.v_origin[0] as f64) * fs * th, -(g.v_origin[1] as f64) * fs) } else { (0.0, 0.0) };
+                let local = Matrix::new(fs * th * g.x_scale as f64, 0.0, 0.0, fs, ox, oy + cx.ts.rise);
+                let user = local.then(&self.text.tm);
+                if cx.type3 {
+                    if visible && cx.ts.mode != 3 && cx.ts.mode != 7 {
+                        let font = cx.font.clone();
+                        self.type3_glyph(&font, g.glyph, &user);
+                    }
+                } else if let Some(outline) = cx.font.outline(g.glyph) {
+                    let dev = user.then(&cx.ctm);
+                    if dev.is_finite() && !outline.is_empty() {
+                        let b = dev.transform_rect(&outline.bounds());
+                        if clip {
+                            self.text.clip_used = true;
+                        }
+                        if b.intersects(&cx.limf) {
+                            if fill {
+                                if !cx.filling {
+                                    self.raster.begin(cx.lim);
+                                    cx.filling = true;
+                                }
+                                outline.fill_into(&dev, &mut self.raster);
+                            }
+                            if clip {
+                                self.text.clip.append(&outline, &dev);
+                            }
+                        }
+                        if stroke && b.expand(cx.reach).intersects(&cx.limf) {
+                            cx.outline_path.append(&outline, &user);
+                        }
+                    }
+                }
+            }
+            // Only the origin moves.
+            let tm = &mut self.text.tm;
+            let (e, f) = if vertical {
+                let ty = g.v_advance as f64 * fs + cx.ts.char_space + if g.is_space { cx.ts.word_space } else { 0.0 };
+                (ty * tm.c + tm.e, ty * tm.d + tm.f)
+            } else {
+                let tx = (g.advance as f64 * fs + cx.ts.char_space + if g.is_space { cx.ts.word_space } else { 0.0 }) * th;
+                (tx * tm.a + tm.e, tx * tm.b + tm.f)
+            };
+            if e.is_finite() && f.is_finite() {
+                tm.e = e;
+                tm.f = f;
+            }
+        }
+        self.glyphs = glyphs;
+    }
+
+    /// Runs the procedure of a Type 3 glyph; `user` takes the glyph's text-space unit square
+    /// (already scaled by the font size) to user space.
+    fn type3_glyph(&mut self, font: &Arc<Font>, code: u32, user: &Matrix) {
+        let Some(t3) = font.type3() else { return };
+        let Some(proc) = t3.char_proc(code) else { return };
+        let m = t3.matrix.then(user).then(&self.t.gs.ctm);
+        if !m.is_finite() {
+            return;
+        }
+        let form = self.form(&proc);
+        let saved = self.t.gs.clone();
+        let no_color = self.t.no_color;
+        self.t.gs.ctm = m;
+        let res = t3.resources.clone().map(|r| std::mem::replace(&mut self.res, Some(r)));
+        self.glyph_depth += 1;
+        self.run_form(&form);
+        self.glyph_depth -= 1;
+        if let Some(r) = res {
+            self.res = r;
+        }
+        self.t.no_color = no_color;
+        self.t.gs = saved;
+    }
+}

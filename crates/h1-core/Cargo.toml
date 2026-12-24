@@ -1,0 +1,15 @@
+[package]
+name = "h1-core"
+description = "H1st0ry PDF: motor de PDF propio (analizador, intérprete y rasterizador), sin dependencias"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Scope timers (h1_core::prof): only for measuring.
+prof = []
+
+[dependencies]
+h1-brotli = { path = "../h1-brotli" }
+h1-crypt = { path = "../h1-crypt" }

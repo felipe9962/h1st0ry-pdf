@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>H1st0ry</title>
+<link rel="icon" href="icono.svg">
+<link rel="stylesheet" href="visor.css">
+<script src="visor.js" defer></script>
+</head>
+<body>
+
+<svg hidden>
+  <symbol id="i-panel" viewBox="0 0 20 20"><rect x="3" y="4" width="14" height="12" rx="2"/><path d="M8 4v12"/></symbol>
+  <symbol id="i-sube" viewBox="0 0 20 20"><path d="M5 12l5-5 5 5"/></symbol>
+  <symbol id="i-baja" viewBox="0 0 20 20"><path d="M5 8l5 5 5-5"/></symbol>
+  <symbol id="i-menos" viewBox="0 0 20 20"><path d="M5 10h10"/></symbol>
+  <symbol id="i-mas" viewBox="0 0 20 20"><path d="M5 10h10M10 5v10"/></symbol>
+  <symbol id="i-ancho" viewBox="0 0 20 20"><path d="M3 4v12M17 4v12M6 10h8M8.500 7.500L6 10l2.500 2.500M11.500 7.500L14 10l-2.500 2.500"/></symbol>
+  <symbol id="i-entera" viewBox="0 0 20 20"><path d="M4 7V4h3M13 4h3v3M16 13v3h-3M7 16H4v-3"/><rect x="7.500" y="6.500" width="5" height="7" rx=".5"/></symbol>
+  <symbol id="i-gira" viewBox="0 0 20 20"><path d="M15.500 10a5.500 5.500 0 1 1-1.700-4M14.500 3v3.500H11"/></symbol>
+  <symbol id="i-busca" viewBox="0 0 20 20"><circle cx="9" cy="9" r="4.500"/><path d="M12.500 12.500L16 16"/></symbol>
+  <symbol id="i-tema" viewBox="0 0 20 20"><circle cx="10" cy="10" r="6"/><path d="M10 4a6 6 0 0 1 0 12z" fill="currentColor"/></symbol>
+  <symbol id="i-datos" viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.500"/><path d="M10 9.500v4M10 6.700v.1"/></symbol>
+  <symbol id="i-cierra" viewBox="0 0 20 20"><path d="M5.500 5.500l9 9M14.500 5.500l-9 9"/></symbol>
+</svg>
+
+<header id="barra" role="toolbar" aria-label="Herramientas del documento">
+  <div class="grupo">
+    <button id="b-panel" title="Panel lateral (F4)" aria-label="Panel lateral" aria-expanded="false" aria-controls="lateral"><svg><use href="#i-panel"/></svg></button>
+    <h1 id="nombre"></h1>
+  </div>
+  <div class="grupo centro">
+    <button id="b-antes" title="Página anterior (←)" aria-label="Página anterior"><svg><use href="#i-sube"/></svg></button>
+    <button id="b-despues" title="Página siguiente (→)" aria-label="Página siguiente"><svg><use href="#i-baja"/></svg></button>
+    <input id="numero" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-label="Ir a la página" title="Ir a la página (G)">
+    <span id="total"></span>
+    <i class="raya"></i>
+    <button id="b-menos" title="Alejar (−)" aria-label="Alejar"><svg><use href="#i-menos"/></svg></button>
+    <select id="escala" aria-label="Escala" title="Escala">
+      <option value="ancho">Ajustar al ancho</option>
+      <option value="pagina">Página entera</option>
+      <option value="1">Tamaño real</option>
+      <option value="0.5">50 %</option>
+      <option value="0.75">75 %</option>
+      <option value="1.25">125 %</option>
+      <option value="1.5">150 %</option>
+      <option value="2">200 %</option>
+      <option value="4">400 %</option>
+      <option value="8">800 %</option>
+      <option id="escala-otra" value="" hidden></option>
+    </select>
+    <button id="b-mas" title="Acercar (+)" aria-label="Acercar"><svg><use href="#i-mas"/></svg></button>
+    <button id="b-ancho" class="holgado" title="Ajustar al ancho (A)" aria-label="Ajustar al ancho"><svg><use href="#i-ancho"/></svg></button>
+    <button id="b-entera" class="holgado" title="Página entera (P)" aria-label="Página entera"><svg><use href="#i-entera"/></svg></button>
+  </div>
+  <div class="grupo fin">
+    <button id="b-busca" title="Buscar (Ctrl+F)" aria-label="Buscar" aria-expanded="false" aria-controls="busca"><svg><use href="#i-busca"/></svg></button>
+    <button id="b-gira" title="Girar la vista (R)" aria-label="Girar la vista"><svg><use href="#i-gira"/></svg></button>
+    <button id="b-tema" class="holgado" title="Tema claro u oscuro" aria-label="Tema claro u oscuro"><svg><use href="#i-tema"/></svg></button>
+    <button id="b-datos" title="Datos del documento" aria-label="Datos del documento"><svg><use href="#i-datos"/></svg></button>
+  </div>
+</header>
+
+<main>
+  <aside id="lateral" aria-label="Panel lateral" hidden>
+    <div role="tablist" aria-label="Contenido del panel">
+      <button role="tab" id="t-miniaturas" aria-controls="miniaturas" aria-selected="true">Miniaturas</button>
+      <button role="tab" id="t-indice" aria-controls="indice" aria-selected="false" tabindex="-1">Índice</button>
+    </div>
+    <div role="tabpanel" id="miniaturas" aria-labelledby="t-miniaturas" tabindex="-1"><div class="tira"></div></div>
+    <div role="tabpanel" id="indice" aria-labelledby="t-indice" hidden></div>
+  </aside>
+
+  <section id="marco">
+    <div id="vista" tabindex="0" role="document" aria-label="Documento"><div id="hoja"></div></div>
+    <form id="busca" role="search" hidden>
+      <input id="frase" type="search" placeholder="Buscar en el documento" aria-label="Buscar en el documento" autocomplete="off" spellcheck="false" maxlength="200">
+      <span id="cuenta" role="status"></span>
+      <button type="button" id="b-hallado-antes" title="Anterior (Mayús+Intro)" aria-label="Resultado anterior"><svg><use href="#i-sube"/></svg></button>
+      <button type="button" id="b-hallado-despues" title="Siguiente (Intro)" aria-label="Resultado siguiente"><svg><use href="#i-baja"/></svg></button>
+      <button type="button" id="b-mayusculas" class="letra" aria-pressed="false" title="Distinguir mayúsculas y minúsculas" aria-label="Distinguir mayúsculas y minúsculas">Aa</button>
+      <button type="button" id="b-palabras" class="letra" aria-pressed="false" title="Palabras completas" aria-label="Palabras completas"><u>ab</u></button>
+      <button type="button" id="b-cierra-busca" title="Cerrar (Esc)" aria-label="Cerrar la búsqueda"><svg><use href="#i-cierra"/></svg></button>
+    </form>
+    <div id="aviso" role="status" hidden></div>
+  </section>
+</main>
+
+<dialog id="clave" aria-labelledby="clave-titulo">
+  <form method="dialog">
+    <h2 id="clave-titulo">Documento protegido</h2>
+    <p>Hace falta una contraseña para abrir <b id="clave-nombre"></b>.</p>
+    <input id="clave-texto" type="password" autocomplete="off" aria-label="Contraseña">
+    <p id="clave-error" role="alert"></p>
+    <button id="clave-abrir" class="principal">Abrir</button>
+  </form>
+</dialog>
+
+<dialog id="datos" aria-labelledby="datos-titulo">
+  <form method="dialog">
+    <h2 id="datos-titulo">Datos del documento</h2>
+    <dl></dl>
+    <button class="principal">Cerrar</button>
+  </form>
+</dialog>
+
+<noscript>El visor necesita JavaScript.</noscript>
+</body>
+</html>

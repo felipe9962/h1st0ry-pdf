@@ -1,0 +1,281 @@
+:root {
+  color-scheme: light;
+  --fondo: #e6e7ea;
+  --cromo: #fbfbfc;
+  --borde: #d5d7dc;
+  --texto: #23262d;
+  --tenue: #666c78;
+  --encima: #e9ebef;
+  --acento: #b23a26;
+  --sobre-acento: #fff;
+  --sombra: 0 1px 2px rgb(20 24 32 / .18), 0 4px 14px rgb(20 24 32 / .10);
+}
+
+:root[data-tema="oscuro"] {
+  color-scheme: dark;
+  --fondo: #17191d;
+  --cromo: #22252b;
+  --borde: #363a43;
+  --texto: #e4e6ea;
+  --tenue: #9aa1ae;
+  --encima: #30343c;
+  --acento: #ef7a5f;
+  --sobre-acento: #1b1210;
+  --sombra: 0 1px 2px rgb(0 0 0 / .5), 0 4px 16px rgb(0 0 0 / .35);
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html, body { height: 100%; }
+
+body {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--fondo);
+  color: var(--texto);
+  font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+}
+
+/* Controls ------------------------------------------------------------------------------------ */
+
+button, select, input {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  height: 32px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  cursor: pointer;
+}
+button:hover:not(:disabled) { background: var(--encima); }
+button:disabled { opacity: .35; cursor: default; }
+button[aria-pressed="true"], button[aria-expanded="true"] { background: var(--encima); color: var(--acento); }
+button.principal { background: var(--acento); color: var(--sobre-acento); padding: 0 18px; font-weight: 600; }
+button.principal:hover:not(:disabled) { background: var(--acento); filter: brightness(1.08); }
+
+:focus-visible { outline: 2px solid var(--acento); outline-offset: 1px; }
+#vista:focus-visible { outline: none; }
+
+svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+input, select {
+  height: 30px;
+  border: 1px solid var(--borde);
+  border-radius: 7px;
+  background: var(--cromo);
+  padding: 0 8px;
+}
+
+#barra {
+  flex: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  height: 46px;
+  padding: 0 8px;
+  background: var(--cromo);
+  border-bottom: 1px solid var(--borde);
+  user-select: none;
+}
+.grupo { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.fin { justify-content: flex-end; }
+.raya { width: 1px; height: 20px; margin: 0 8px; background: var(--borde); }
+#nombre { margin: 0 0 0 6px; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#numero { width: 58px; margin-left: 6px; text-align: right; }
+#total { margin-left: 6px; color: var(--tenue); white-space: nowrap; font-variant-numeric: tabular-nums; }
+#escala { width: 164px; }
+
+/* Layout -------------------------------------------------------------------------------------- */
+
+main { flex: 1; display: flex; min-height: 0; position: relative; }
+#marco { flex: 1; position: relative; min-width: 0; }
+#vista { position: absolute; inset: 0; overflow: auto scroll; outline: none; overflow-anchor: none; touch-action: pan-x pan-y; }
+#hoja { position: relative; overflow: hidden; }
+
+.pagina { position: absolute; background: #fff; box-shadow: var(--sombra); overflow: hidden; }
+.pagina > .giro, .giro > div { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.giro > .losas { width: 100%; height: 100%; }
+.losas > div { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.losas img { position: absolute; display: block; max-width: none; user-select: none; -webkit-user-drag: none; pointer-events: none; }
+
+.espera::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: min(50%, 240px);
+  width: 28px;
+  height: 28px;
+  margin: -14px;
+  border: 3px solid #d9dbe0;
+  border-top-color: #8b91a0;
+  border-radius: 50%;
+  opacity: 0;
+  animation: gira .8s linear infinite, asoma .2s .5s forwards;
+}
+@keyframes gira { to { transform: rotate(360deg); } }
+@keyframes asoma { to { opacity: 1; } }
+
+.fallo {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  text-align: center;
+  background: #f6f3f2;
+  color: #5d4a45;
+}
+.fallo p { margin: 0; max-width: 40ch; }
+.fallo small { max-width: 60ch; color: #8a7772; overflow-wrap: anywhere; }
+.fallo button { border: 1px solid #d3c6c2; padding: 0 14px; }
+.incompleta::before {
+  content: "Página incompleta: tarda demasiado en dibujarse";
+  position: absolute;
+  z-index: 1;
+  right: 8px;
+  top: 8px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: rgb(60 40 30 / .82);
+  color: #fff;
+  font-size: 12px;
+}
+
+/* Text, links and matches: laid out in points and scaled with the page -------------------------- */
+
+.texto { font-family: sans-serif; font-kerning: none; font-variant-ligatures: none; line-height: 1; color: transparent; cursor: text; }
+.texto > div { position: absolute; left: 0; top: 0; white-space: pre; transform-origin: 0 0; }
+.texto > div[dir="rtl"] > span { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.texto ::selection { background: rgb(40 110 230 / .32); color: transparent; }
+/* Each word there is a box of its own, and browsers paint a line end after it: over the gap. */
+.texto > div[dir="rtl"] > .hueco::selection { background: transparent; }
+.enlaces a { position: absolute; border-radius: 2px; }
+.enlaces a:hover { background: rgb(40 110 230 / .14); }
+.enlaces a:focus-visible { outline-width: 1px; }
+.marcas { mix-blend-mode: multiply; }
+.marcas i { position: absolute; left: 0; top: 0; transform-origin: 0 0; background: #ffe45c; border-radius: 1px; }
+.marcas i.esta { background: #ff9d3c; }
+
+/* Side panel ----------------------------------------------------------------------------------- */
+
+#lateral {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  width: 236px;
+  background: var(--cromo);
+  border-right: 1px solid var(--borde);
+}
+[role="tablist"] { display: flex; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--borde); }
+[role="tab"] { flex: 1; color: var(--tenue); }
+[role="tab"][aria-selected="true"] { background: var(--encima); color: var(--texto); font-weight: 600; }
+[role="tabpanel"] { flex: 1; min-height: 0; overflow: auto; }
+.tira { position: relative; }
+.mini { position: absolute; left: 0; right: 0; height: auto; padding: 6px 0 0; display: block; border-radius: 0; text-align: center; }
+.mini:hover:not(:disabled) { background: none; }
+.mini > span { display: block; margin: 0 auto; background: #fff; box-shadow: var(--sombra); overflow: hidden; }
+.mini img { display: block; width: 100%; height: 100%; }
+.mini > small { display: block; margin-top: 5px; line-height: 16px; color: var(--tenue); font-variant-numeric: tabular-nums; }
+.mini:hover > span { outline: 2px solid var(--borde); outline-offset: 2px; }
+.mini[aria-current="true"] > span { outline: 2px solid var(--acento); outline-offset: 2px; }
+.mini[aria-current="true"] > small { color: var(--acento); font-weight: 600; }
+
+#indice { padding: 6px; }
+#indice ul { list-style: none; margin: 0; padding: 0; }
+#indice ul ul { padding-left: 14px; }
+.entrada { display: flex; align-items: flex-start; }
+.entrada > button { height: auto; min-height: 28px; }
+.entrada > .pliega { flex: none; min-width: 22px; padding: 4px 0 0; color: var(--tenue); }
+.pliega svg { width: 14px; height: 14px; transform: rotate(-90deg); transition: transform .12s; }
+.pliega[aria-expanded="true"] { background: none; color: var(--tenue); }
+.pliega[aria-expanded="true"] svg { transform: none; }
+.entrada > .titulo { flex: 1; min-width: 0; justify-content: flex-start; text-align: left; padding: 4px 6px; overflow-wrap: anywhere; }
+.vacio { padding: 20px 12px; text-align: center; color: var(--tenue); }
+
+/* Search bar, notices and dialogs ------------------------------------------------------------- */
+
+#busca {
+  position: absolute;
+  top: 10px;
+  right: 24px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: calc(100% - 32px);
+  padding: 6px;
+  background: var(--cromo);
+  border: 1px solid var(--borde);
+  border-radius: 10px;
+  box-shadow: var(--sombra);
+}
+#frase { flex: 1 1 220px; width: 220px; min-width: 80px; }
+#cuenta { min-width: 78px; padding: 0 8px; text-align: center; color: var(--tenue); white-space: nowrap; font-variant-numeric: tabular-nums; }
+#cuenta.nada { color: var(--acento); }
+.letra { font-size: 13px; }
+
+#aviso {
+  position: absolute;
+  left: 50%;
+  bottom: 24px;
+  z-index: 6;
+  transform: translateX(-50%);
+  max-width: calc(100% - 32px);
+  padding: 10px 16px;
+  border-radius: 9px;
+  background: #2b2f37;
+  color: #f2f3f5;
+  box-shadow: var(--sombra);
+}
+
+dialog {
+  width: min(440px, calc(100% - 32px));
+  max-height: calc(100% - 48px);
+  padding: 20px 22px;
+  border: 1px solid var(--borde);
+  border-radius: 12px;
+  background: var(--cromo);
+  color: var(--texto);
+  box-shadow: var(--sombra);
+}
+dialog::backdrop { background: rgb(10 12 16 / .45); }
+dialog h2 { margin: 0 0 12px; font-size: 17px; }
+dialog p { margin: 0 0 12px; overflow-wrap: anywhere; }
+dialog form > button { margin-left: auto; display: flex; }
+#clave-texto { width: 100%; height: 36px; }
+#clave-error { min-height: 20px; margin: 6px 0; color: var(--acento); }
+#datos dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 16px; margin: 0 0 18px; }
+#datos dt { color: var(--tenue); }
+#datos dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
+
+@media (max-width: 860px) {
+  .holgado, .raya { display: none; }
+  #barra { gap: 4px; grid-template-columns: minmax(40px, 1fr) auto auto; }
+}
+@media (max-width: 620px) {
+  #nombre, #b-antes, #b-despues, #b-gira { display: none; }
+  #barra { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .centro { justify-content: center; }
+  #escala { width: 84px; }
+  #lateral { position: absolute; inset: 0 auto 0 0; z-index: 4; box-shadow: var(--sombra); }
+  #busca { left: 8px; right: 8px; max-width: none; }
+  #cuenta { min-width: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation-duration: 2s !important; transition: none !important; }
+}

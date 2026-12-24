@@ -1,0 +1,1518 @@
+//! The content stream interpreter: graphics state, paths, painting,
+//! forms, transparency groups, soft masks and patterns.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use h1_core::cov::Span;
+use h1_core::doc::Document;
+use h1_core::geom::{IRect, Matrix, Rect};
+use h1_core::object::{Dict, Name, ObjRef, Object, Stream};
+use h1_core::path::Path;
+use h1_core::raster::{FillRule, Raster};
+use h1_core::stroke::{Cap, Join, StrokeStyle, stroke_into};
+
+use crate::canvas::{Blend, Canvas, Clip, Mask, Paint, Shader, SoftMask, Source};
+use crate::color::ColorSpace;
+use crate::content::ContentLexer;
+use crate::function::{Function, MAX_ARITY};
+use crate::shade::Shading;
+use crate::tex::{LayerShader, Tex, TexShader};
+use h1_font::{Font, Glyph};
+
+#[path = "annot.rs"]
+mod annot;
+#[path = "exec.rs"]
+mod exec;
+#[path = "field.rs"]
+mod field;
+#[path = "formtex.rs"]
+mod formtex;
+#[path = "image.rs"]
+mod image;
+#[path = "lod.rs"]
+mod lod;
+#[path = "text.rs"]
+mod text;
+pub use exec::{Feed, Fleet};
+use formtex::FormTex;
+pub use text::{Run, Shown, TextSink, TextState};
+use text::TextObject;
+
+/// Nesting of forms, patterns, masks and glyph procedures.
+pub const MAX_DEPTH: usize = 72;
+/// Saved graphics states; `q` beyond this is counted but not stored.
+const MAX_SAVED: usize = 1 << 18;
+/// Entries of the per-page resource cache.
+const MAX_RES_CACHE: usize = 1 << 16;
+/// Bytes of decoded form content and textures kept between pages.
+const MAX_CACHE_BYTES: usize = 384 << 20;
+
+// ---------------------------------------------------------------- resources
+
+pub struct Group {
+    pub isolated: bool,
+    pub knockout: bool,
+    pub cs: Option<Arc<ColorSpace>>,
+}
+
+/// A form XObject (also a pattern cell or a glyph procedure) ready to run.
+pub struct Form {
+    /// Identity for recursion checks and caches.
+    pub key: usize,
+    pub content: Arc<[u8]>,
+    pub resources: Option<Arc<Dict>>,
+    pub matrix: Matrix,
+    pub bbox: Rect,
+    pub group: Option<Group>,
+    pub oc: Option<Object>,
+}
+
+pub struct Tiling {
+    pub form: Arc<Form>,
+    /// 1 coloured, 2 uncoloured.
+    pub paint_type: i64,
+    pub xstep: f64,
+    pub ystep: f64,
+}
+
+pub enum Pattern {
+    Tiling(Tiling),
+    Shading { shading: Arc<Shading>, matrix: Matrix },
+}
+
+pub struct MaskSpec {
+    pub form: Arc<Form>,
+    pub luminosity: bool,
+    /// Backdrop colour, already in RGB.
+    pub backdrop: [f32; 3],
+    pub transfer: Option<Function>,
+}
+
+/// A soft mask as set by `gs`: rendered the first time something is
+/// painted through it.
+pub struct MaskState {
+    spec: Arc<MaskSpec>,
+    ctm: Matrix,
+    rect: IRect,
+    done: OnceLock<Option<Arc<SoftMask>>>,
+}
+
+#[derive(Default)]
+pub struct ExtG {
+    width: Option<f64>,
+    cap: Option<Cap>,
+    join: Option<Join>,
+    miter: Option<f64>,
+    dash: Option<(Arc<[f64]>, f64)>,
+    fill_alpha: Option<f32>,
+    stroke_alpha: Option<f32>,
+    blend: Option<Blend>,
+    smask: Option<Option<Arc<MaskSpec>>>,
+    font: Option<(Arc<Font>, f64)>,
+}
+
+#[derive(Clone)]
+enum Res {
+    Missing,
+    Cs(Arc<ColorSpace>),
+    ExtG(Arc<ExtG>),
+    Form(Arc<Form>),
+    Image(Arc<Stream>),
+    Pattern(Arc<Pattern>),
+    Shading(Arc<Shading>),
+    Props(Object),
+    Font(Arc<Font>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Cat {
+    ColorSpace,
+    ExtGState,
+    XObject,
+    Pattern,
+    Shading,
+    Properties,
+    Font,
+}
+
+impl Cat {
+    fn key(self) -> &'static [u8] {
+        match self {
+            Cat::ColorSpace => b"ColorSpace",
+            Cat::ExtGState => b"ExtGState",
+            Cat::XObject => b"XObject",
+            Cat::Pattern => b"Pattern",
+            Cat::Shading => b"Shading",
+            Cat::Properties => b"Properties",
+            Cat::Font => b"Font",
+        }
+    }
+}
+
+/// What survives from one page to the next.
+#[derive(Default)]
+pub struct Cache {
+    forms: HashMap<ObjRef, Arc<Form>>,
+    textures: HashMap<(usize, u32, u32, [u32; 3]), Arc<Tex>>,
+    fonts: HashMap<ObjRef, Arc<Font>>,
+    images: HashMap<ObjRef, Option<Arc<h1_image::Image>>>,
+    /// Isolated groups seen so far, by form, texture width and height.
+    form_tex: HashMap<(usize, u32, u32), Vec<FormTex>>,
+    fallback_font: Option<Arc<Font>>,
+    /// What the form fields of the document share.
+    book: field::Book,
+    bytes: usize,
+    next_key: usize,
+}
+
+impl Cache {
+    fn fresh_key(&mut self) -> usize {
+        self.next_key += 1;
+        self.next_key
+    }
+
+    fn trim(&mut self) {
+        if self.bytes > MAX_CACHE_BYTES {
+            self.forms.clear();
+            self.textures.clear();
+            self.form_tex.clear();
+            self.bytes = 0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- state
+
+#[derive(Clone)]
+pub struct PaintState {
+    pub cs: Arc<ColorSpace>,
+    pub rgb: [f32; 3],
+    pub pattern: Option<Arc<Pattern>>,
+}
+
+#[derive(Clone)]
+pub struct GState {
+    pub ctm: Matrix,
+    pub clip: Clip,
+    pub fill: PaintState,
+    pub stroke: PaintState,
+    pub line: StrokeStyle,
+    pub fill_alpha: f32,
+    pub stroke_alpha: f32,
+    pub blend: Blend,
+    pub smask: Option<Arc<MaskState>>,
+    pub text: TextState,
+}
+
+impl GState {
+    pub fn new(ctm: Matrix, clip: Clip, gray: &Arc<ColorSpace>) -> GState {
+        let black = PaintState { cs: gray.clone(), rgb: [0.0; 3], pattern: None };
+        GState {
+            ctm,
+            clip,
+            fill: black.clone(),
+            stroke: black,
+            line: StrokeStyle::default(),
+            fill_alpha: 1.0,
+            stroke_alpha: 1.0,
+            blend: Blend::Normal,
+            smask: None,
+            text: TextState::default(),
+        }
+    }
+}
+
+/// Optional content configuration (the default one of the document).
+#[derive(Default)]
+pub struct Layers {
+    base_off: bool,
+    on: HashSet<ObjRef>,
+    off: HashSet<ObjRef>,
+}
+
+impl Layers {
+    pub fn load(doc: &Document) -> Layers {
+        let mut l = Layers::default();
+        let Some(props) = doc.key_dict(doc.catalog(), b"OCProperties") else { return l };
+        let Some(d) = doc.key_dict(&props, b"D") else { return l };
+        l.base_off = doc.resolve_key(&d, b"BaseState").as_name() == Some(b"OFF");
+        for (key, set) in [(&b"ON"[..], &mut l.on), (&b"OFF"[..], &mut l.off)] {
+            if let Some(a) = doc.resolve_key(&d, key).as_array() {
+                for o in a.iter().take(1 << 20) {
+                    if let Object::Ref(r) = o {
+                        set.insert(*r);
+                    }
+                }
+            }
+        }
+        l
+    }
+
+    fn group_on(&self, r: ObjRef) -> bool {
+        if self.off.contains(&r) {
+            false
+        } else if self.on.contains(&r) {
+            true
+        } else {
+            !self.base_off
+        }
+    }
+
+    /// Whether content tagged with this group or membership dictionary shows.
+    pub fn visible(&self, doc: &Document, o: &Object) -> bool {
+        self.visible_depth(doc, o, 0)
+    }
+
+    fn visible_depth(&self, doc: &Document, o: &Object, depth: usize) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        let d = doc.resolve(o);
+        let Some(d) = d.as_dict() else { return true };
+        if doc.resolve_key(d, b"Type").as_name() != Some(b"OCMD") {
+            return match o {
+                Object::Ref(r) => self.group_on(*r),
+                _ => true,
+            };
+        }
+        let ve = doc.resolve_key(d, b"VE");
+        if ve.as_array().is_some() {
+            return self.expression(doc, &ve, 0);
+        }
+        let groups = match d.get(b"OCGs") {
+            None => return true,
+            Some(g) => g,
+        };
+        let mut states = Vec::new();
+        match groups {
+            Object::Ref(r) if doc.get(*r).as_dict().is_some() => states.push(self.group_on(*r)),
+            other => {
+                if let Some(a) = doc.resolve(other).as_array() {
+                    for g in a.iter().take(1 << 16) {
+                        if let Object::Ref(r) = g {
+                            if !doc.get(*r).is_null() {
+                                states.push(self.group_on(*r));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if states.is_empty() {
+            return true;
+        }
+        match doc.resolve_key(d, b"P").as_name() {
+            Some(b"AllOn") => states.iter().all(|s| *s),
+            Some(b"AnyOff") => states.iter().any(|s| !*s),
+            Some(b"AllOff") => states.iter().all(|s| !*s),
+            _ => states.iter().any(|s| *s),
+        }
+    }
+
+    fn expression(&self, doc: &Document, e: &Object, depth: usize) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        if let Object::Ref(r) = e {
+            if doc.get(*r).as_dict().is_some() {
+                return self.group_on(*r);
+            }
+        }
+        let e = doc.resolve(e);
+        let Some(a) = e.as_array() else { return true };
+        let op = a.first().map(|o| doc.resolve(o));
+        let mut args = a.iter().skip(1).take(1 << 12);
+        match op.as_ref().and_then(|o| o.as_name()) {
+            Some(b"Not") => !args.next().map(|x| self.expression(doc, x, depth + 1)).unwrap_or(false),
+            Some(b"And") => args.all(|x| self.expression(doc, x, depth + 1)),
+            Some(b"Or") => args.any(|x| self.expression(doc, x, depth + 1)),
+            _ => true,
+        }
+    }
+}
+
+/// State that belongs to one drawing target and is swapped as a whole when
+/// a pattern cell, a mask or a cached form is rendered on the side.
+struct Target {
+    canvas: Canvas,
+    gs: GState,
+    saved: Vec<GState>,
+    floor: usize,
+    unsaved: usize,
+    path: Path,
+    pending_clip: Option<FillRule>,
+    hidden: u32,
+    marks: Vec<bool>,
+    no_color: bool,
+}
+
+pub struct Interp<'a> {
+    pub doc: &'a Document,
+    pub cache: &'a mut Cache,
+    pub layers: &'a Layers,
+    t: Target,
+    raster: Raster,
+    /// Working space for shapes rasterised here.
+    sweep: h1_core::raster::Scratch,
+    res: Option<Arc<Dict>>,
+    res_cache: HashMap<(usize, Cat, Name), Res>,
+    res_keep: HashMap<usize, Arc<Dict>>,
+    /// Matrix of the content stream being run: where pattern space hangs.
+    base: Matrix,
+    depth: usize,
+    active: Vec<usize>,
+    gray: Arc<ColorSpace>,
+    rgb: Arc<ColorSpace>,
+    cmyk: Arc<ColorSpace>,
+    ops: u64,
+    text: TextObject,
+    glyphs: Vec<Glyph>,
+    /// The ink of glyphs drawn smaller than a pixel.
+    inks: lod::Inks,
+    /// Nesting of Type 3 glyph procedures being run.
+    glyph_depth: u32,
+    /// Pixels of the current target per device pixel (above 1 inside a texture).
+    os: f64,
+    /// Pixels of the page's target per pixel of the device (above 1 when drawn finer to be reduced).
+    dev: f64,
+    deadline: Option<Instant>,
+    /// Set when the time budget ran out; everything unwinds quietly.
+    pub stopped: bool,
+    /// Set (with `stopped`) when content run out of order turned out to need what came before it
+    /// (see `exec`): the page has to be run again, in order.
+    pub lost: bool,
+    /// Where text goes when it is being read instead of drawn.
+    pub sink: Option<Box<TextSink>>,
+}
+
+fn num(o: &Object) -> f64 {
+    match o {
+        Object::Int(i) => *i as f64,
+        Object::Real(r) => *r,
+        _ => 0.0,
+    }
+}
+
+/// The last `N` operands as numbers (zeros when there are fewer).
+#[inline]
+fn args<const N: usize>(st: &[Object]) -> [f64; N] {
+    let mut out = [0.0; N];
+    let k = st.len();
+    if k >= N {
+        for i in 0..N {
+            out[i] = num(&st[k - N + i]);
+        }
+    } else {
+        for i in 0..k {
+            out[i] = num(&st[i]);
+        }
+    }
+    out
+}
+
+fn rect_of(v: &[f64]) -> Rect {
+    Rect::from_corners(v[0], v[1], v[2], v[3])
+}
+
+impl<'a> Interp<'a> {
+    pub fn new(doc: &'a Document, cache: &'a mut Cache, layers: &'a Layers, canvas: Canvas, ctm: Matrix, deadline: Option<Instant>) -> Interp<'a> {
+        let gray = Arc::new(ColorSpace::Gray);
+        let clip = Clip::rect(canvas.rect());
+        let gs = GState::new(ctm, clip, &gray);
+        Interp {
+            doc,
+            cache,
+            layers,
+            t: Target {
+                canvas,
+                gs,
+                saved: Vec::new(),
+                floor: 0,
+                unsaved: 0,
+                path: Path::new(),
+                pending_clip: None,
+                hidden: 0,
+                marks: Vec::new(),
+                no_color: false,
+            },
+            raster: Raster::new(),
+            sweep: Default::default(),
+            res: None,
+            res_cache: HashMap::new(),
+            res_keep: HashMap::new(),
+            base: ctm,
+            depth: 0,
+            active: Vec::new(),
+            gray,
+            rgb: Arc::new(ColorSpace::Rgb),
+            cmyk: Arc::new(ColorSpace::Cmyk),
+            ops: 0,
+            text: TextObject::default(),
+            glyphs: Vec::new(),
+            inks: lod::Inks::default(),
+            glyph_depth: 0,
+            os: 1.0,
+            dev: 1.0,
+            deadline,
+            stopped: false,
+            lost: false,
+            sink: None,
+        }
+    }
+
+    fn lose(&mut self) {
+        self.lost = true;
+        self.stopped = true;
+    }
+
+    pub fn into_canvas(self) -> Canvas {
+        self.t.canvas
+    }
+
+    pub fn canvas_mut(&mut self) -> &mut Canvas {
+        &mut self.t.canvas
+    }
+
+    /// Tells how many pixels of the target make one of the device, each way.
+    pub fn set_device(&mut self, dev: f64) {
+        self.dev = dev;
+    }
+
+    /// The line to stroke with through `m`: a zero width asks for the thinnest line of the device,
+    /// one of its pixels across, however many of the target's that is.
+    pub(crate) fn line_for<'l>(line: &'l StrokeStyle, m: &Matrix, px: f64) -> std::borrow::Cow<'l, StrokeStyle> {
+        let scale = m.mean_scale();
+        if line.width > 0.0 || px == 1.0 || !(scale.is_finite() && scale > 0.0) {
+            return std::borrow::Cow::Borrowed(line);
+        }
+        let mut l = line.clone();
+        l.width = px / scale;
+        std::borrow::Cow::Owned(l)
+    }
+
+    pub fn set_resources(&mut self, res: Option<Arc<Dict>>) {
+        self.res = res;
+    }
+
+    // ------------------------------------------------------------ resources
+
+    fn lookup(&mut self, cat: Cat, name: &Name) -> Res {
+        let ptr = self.res.as_ref().map(|r| Arc::as_ptr(r) as usize).unwrap_or(0);
+        let key = (ptr, cat, name.clone());
+        if let Some(r) = self.res_cache.get(&key) {
+            return r.clone();
+        }
+        let Some(res) = self.res.clone() else { return Res::Missing };
+        // The cache is keyed by address: keep the dictionary alive.
+        self.res_keep.entry(ptr).or_insert_with(|| res.clone());
+        let raw = self.doc.key_dict(&res, cat.key()).and_then(|d| d.get(name.as_bytes()).cloned());
+        let r = match raw {
+            None => Res::Missing,
+            Some(o) => self.load(cat, &o, &res),
+        };
+        if self.res_cache.len() >= MAX_RES_CACHE {
+            self.res_cache.clear();
+        }
+        self.res_cache.insert(key, r.clone());
+        r
+    }
+
+    fn load(&mut self, cat: Cat, raw: &Object, res: &Arc<Dict>) -> Res {
+        let doc = self.doc;
+        let o = doc.resolve(raw);
+        match cat {
+            Cat::ColorSpace => ColorSpace::load(doc, &o, Some(res)).map(Res::Cs).unwrap_or(Res::Missing),
+            Cat::ExtGState => match o.as_dict() {
+                Some(d) => Res::ExtG(Arc::new(self.load_extg(d))),
+                None => Res::Missing,
+            },
+            Cat::XObject => match &o {
+                Object::Stream(s) => {
+                    if doc.resolve_key(&s.dict, b"Subtype").as_name() == Some(b"Image") {
+                        Res::Image(s.clone())
+                    } else {
+                        Res::Form(self.form(s))
+                    }
+                }
+                _ => Res::Missing,
+            },
+            Cat::Pattern => self.load_pattern(&o, res).map(|p| Res::Pattern(Arc::new(p))).unwrap_or(Res::Missing),
+            Cat::Shading => Shading::load(doc, &o, Some(res)).map(|s| Res::Shading(Arc::new(s))).unwrap_or(Res::Missing),
+            Cat::Properties => Res::Props(raw.clone()),
+            Cat::Font => self.font(raw).map(Res::Font).unwrap_or(Res::Missing),
+        }
+    }
+
+    /// The runnable form of a stream, cached by object number.
+    pub fn form(&mut self, s: &Arc<Stream>) -> Arc<Form> {
+        if s.id.num != 0 {
+            if let Some(f) = self.cache.forms.get(&s.id) {
+                return f.clone();
+            }
+        }
+        let doc = self.doc;
+        let d = &s.dict;
+        let content: Arc<[u8]> = Arc::from(doc.stream_bytes(s));
+        let matrix = doc.key_nums(d, b"Matrix").and_then(|v| Matrix::from_slice(&v)).unwrap_or(Matrix::IDENTITY);
+        let bbox = doc.key_nums(d, b"BBox").filter(|v| v.len() >= 4).map(|v| rect_of(&v)).unwrap_or(Rect::INFINITE);
+        let group = doc.key_dict(d, b"Group").filter(|g| doc.resolve_key(g, b"S").as_name() == Some(b"Transparency")).map(|g| {
+            let cs = doc.resolve_key(&g, b"CS");
+            Group {
+                isolated: doc.resolve_key(&g, b"I").as_bool().unwrap_or(false),
+                knockout: doc.resolve_key(&g, b"K").as_bool().unwrap_or(false),
+                cs: if cs.is_null() { None } else { ColorSpace::load(doc, &cs, None) },
+            }
+        });
+        let f = Arc::new(Form {
+            key: self.cache.fresh_key(),
+            content,
+            resources: doc.key_dict(d, b"Resources"),
+            matrix,
+            bbox,
+            group,
+            oc: d.get(b"OC").cloned(),
+        });
+        if s.id.num != 0 {
+            self.cache.bytes += f.content.len() + 256;
+            self.cache.trim();
+            self.cache.forms.insert(s.id, f.clone());
+        }
+        f
+    }
+
+    fn load_pattern(&mut self, o: &Object, res: &Arc<Dict>) -> Option<Pattern> {
+        let doc = self.doc;
+        let d = match o {
+            Object::Stream(s) => &s.dict,
+            Object::Dict(d) => &**d,
+            _ => return None,
+        };
+        let matrix = doc.key_nums(d, b"Matrix").and_then(|v| Matrix::from_slice(&v)).unwrap_or(Matrix::IDENTITY);
+        match doc.key_int(d, b"PatternType") {
+            Some(2) => {
+                let shading = Shading::load(doc, &doc.resolve_key(d, b"Shading"), Some(res))?;
+                Some(Pattern::Shading { shading: Arc::new(shading), matrix })
+            }
+            _ => {
+                let Object::Stream(s) = o else { return None };
+                let form = self.form(s);
+                Some(Pattern::Tiling(Tiling {
+                    form,
+                    paint_type: doc.key_int(d, b"PaintType").unwrap_or(1),
+                    xstep: doc.key_num(d, b"XStep").unwrap_or(0.0),
+                    ystep: doc.key_num(d, b"YStep").unwrap_or(0.0),
+                }))
+            }
+        }
+    }
+
+    fn load_extg(&mut self, d: &Dict) -> ExtG {
+        let doc = self.doc;
+        let mut g = ExtG { width: doc.key_num(d, b"LW"), miter: doc.key_num(d, b"ML"), ..Default::default() };
+        g.cap = doc.key_int(d, b"LC").map(cap_of);
+        g.join = doc.key_int(d, b"LJ").map(join_of);
+        if let Some(a) = doc.resolve_key(d, b"D").as_array() {
+            if a.len() >= 2 {
+                if let Some(pat) = doc.nums(&a[0]) {
+                    g.dash = Some((Arc::from(pat), num(&doc.resolve(&a[1]))));
+                }
+            }
+        }
+        g.fill_alpha = doc.key_num(d, b"ca").map(|v| v.clamp(0.0, 1.0) as f32);
+        g.stroke_alpha = doc.key_num(d, b"CA").map(|v| v.clamp(0.0, 1.0) as f32);
+        let bm = doc.resolve_key(d, b"BM");
+        if let Some(n) = bm.as_name() {
+            g.blend = Some(Blend::from_name(n));
+        } else if let Some(a) = bm.as_array() {
+            // The first mode the reader knows.
+            g.blend = Some(
+                a.iter()
+                    .take(32)
+                    .filter_map(|o| doc.resolve(o).as_name().map(Blend::from_name))
+                    .find(|b| *b != Blend::Normal)
+                    .unwrap_or(Blend::Normal),
+            );
+        }
+        if let Some(a) = doc.resolve_key(d, b"Font").as_array() {
+            if a.len() >= 2 {
+                if let Some(f) = self.font(&a[0]) {
+                    g.font = Some((f, num(&doc.resolve(&a[1]))));
+                }
+            }
+        }
+        let sm = doc.resolve_key(d, b"SMask");
+        if sm.as_name().is_some() {
+            g.smask = Some(None);
+        } else if let Some(m) = sm.as_dict() {
+            g.smask = Some(self.load_mask(m));
+        }
+        g
+    }
+
+    fn load_mask(&mut self, m: &Dict) -> Option<Arc<MaskSpec>> {
+        let doc = self.doc;
+        let Object::Stream(s) = doc.resolve_key(m, b"G") else { return None };
+        let form = self.form(&s);
+        let luminosity = doc.resolve_key(m, b"S").as_name() == Some(b"Luminosity");
+        let group = form.group.as_ref().and_then(|g| g.cs.clone());
+        let backdrop = match (doc.key_nums(m, b"BC"), group) {
+            (Some(bc), group) => {
+                let c: Vec<f32> = bc.iter().map(|v| *v as f32).collect();
+                group.unwrap_or_else(|| ColorSpace::device(c.len())).to_rgb(&c)
+            }
+            // Without /BC every component is zero, which in a subtractive space is no ink at
+            // all: that, and not black, is what readers take.
+            (None, Some(cs)) => cs.to_rgb(&[0.0; MAX_ARITY][..cs.ncomp().min(MAX_ARITY)]),
+            (None, None) => [0.0; 3],
+        };
+        let tr = doc.resolve_key(m, b"TR");
+        let transfer = if tr.is_null() || tr.as_name().is_some() { None } else { Function::load(doc, &tr) };
+        Some(Arc::new(MaskSpec { form, luminosity, backdrop, transfer }))
+    }
+
+    // ------------------------------------------------------------ running
+
+    /// Runs a content stream in the current state.
+    pub fn run(&mut self, data: &[u8]) {
+        if self.sink.is_some() {
+            return self.run_text(data);
+        }
+        let mut lx = ContentLexer::new(data);
+        let mut st: Vec<Object> = Vec::with_capacity(16);
+        while let Some(op) = lx.next_op(&mut st) {
+            self.ops += 1;
+            if self.ops & 0x3ff == 0 {
+                if let Some(d) = self.deadline {
+                    if Instant::now() >= d {
+                        self.stopped = true;
+                    }
+                }
+            }
+            if self.stopped {
+                break;
+            }
+            self.op(op, &st, &mut lx);
+            st.clear();
+        }
+    }
+
+    fn hidden(&self) -> bool {
+        self.t.hidden > 0
+    }
+
+    fn op(&mut self, op: &[u8], st: &[Object], lx: &mut ContentLexer<'_>) {
+        match op {
+            // ---- graphics state
+            b"q" => {
+                if self.t.saved.len() >= MAX_SAVED {
+                    self.t.unsaved += 1;
+                } else {
+                    self.t.saved.push(self.t.gs.clone());
+                }
+            }
+            b"Q" => {
+                if self.t.unsaved > 0 {
+                    self.t.unsaved -= 1;
+                } else if self.t.saved.len() > self.t.floor {
+                    self.t.gs = self.t.saved.pop().unwrap();
+                }
+            }
+            b"cm" => {
+                if let Some(m) = Matrix::from_slice(&args::<6>(st)) {
+                    self.t.gs.ctm = m.then(&self.t.gs.ctm);
+                }
+            }
+            b"w" => self.t.gs.line.width = args::<1>(st)[0],
+            b"J" => self.t.gs.line.cap = cap_of(args::<1>(st)[0] as i64),
+            b"j" => self.t.gs.line.join = join_of(args::<1>(st)[0] as i64),
+            b"M" => self.t.gs.line.miter_limit = args::<1>(st)[0],
+            b"d" => {
+                if st.len() >= 2 {
+                    if let Some(a) = st[st.len() - 2].as_array() {
+                        let pat: Vec<f64> = a.iter().map(num).collect();
+                        self.t.gs.line.dash = Arc::from(pat);
+                        self.t.gs.line.dash_phase = num(&st[st.len() - 1]);
+                    }
+                }
+            }
+            b"ri" | b"i" => {}
+            b"gs" => {
+                if let Some(Object::Name(n)) = st.last() {
+                    if let Res::ExtG(g) = self.lookup(Cat::ExtGState, n) {
+                        self.apply_extg(&g);
+                    }
+                }
+            }
+
+            // ---- paths
+            b"m" => {
+                let [x, y] = args::<2>(st);
+                self.t.path.move_to(x, y);
+            }
+            b"l" => {
+                let [x, y] = args::<2>(st);
+                self.t.path.line_to(x, y);
+            }
+            b"c" => {
+                let [a, b, c, d, e, f] = args::<6>(st);
+                self.t.path.cubic_to(a, b, c, d, e, f);
+            }
+            b"v" => {
+                let [c, d, e, f] = args::<4>(st);
+                let p = self.t.path.current().unwrap_or(h1_core::geom::Point::new(c, d));
+                self.t.path.cubic_to(p.x, p.y, c, d, e, f);
+            }
+            b"y" => {
+                let [a, b, e, f] = args::<4>(st);
+                self.t.path.cubic_to(a, b, e, f, e, f);
+            }
+            b"h" => self.t.path.close(),
+            b"re" => {
+                let [x, y, w, h] = args::<4>(st);
+                self.t.path.rect(x, y, w, h);
+            }
+
+            // ---- painting
+            b"S" => self.paint_path(None, true, false),
+            b"s" => self.paint_path(None, true, true),
+            b"f" | b"F" => self.paint_path(Some(FillRule::NonZero), false, false),
+            b"f*" => self.paint_path(Some(FillRule::EvenOdd), false, false),
+            b"B" => self.paint_path(Some(FillRule::NonZero), true, false),
+            b"B*" => self.paint_path(Some(FillRule::EvenOdd), true, false),
+            b"b" => self.paint_path(Some(FillRule::NonZero), true, true),
+            b"b*" => self.paint_path(Some(FillRule::EvenOdd), true, true),
+            b"n" => self.paint_path(None, false, false),
+            b"W" => self.t.pending_clip = Some(FillRule::NonZero),
+            b"W*" => self.t.pending_clip = Some(FillRule::EvenOdd),
+
+            // ---- colour
+            b"g" | b"G" => {
+                let v = args::<1>(st)[0] as f32;
+                self.set_color(op == b"G", self.gray.clone(), &[v]);
+            }
+            b"rg" | b"RG" => {
+                let v = args::<3>(st).map(|x| x as f32);
+                self.set_color(op == b"RG", self.rgb.clone(), &v);
+            }
+            b"k" | b"K" => {
+                let v = args::<4>(st).map(|x| x as f32);
+                self.set_color(op == b"K", self.cmyk.clone(), &v);
+            }
+            b"cs" | b"CS" => {
+                if let Some(Object::Name(n)) = st.last() {
+                    let cs = match n.as_bytes() {
+                        b"DeviceGray" | b"G" => Some(self.gray.clone()),
+                        b"DeviceRGB" | b"RGB" => Some(self.rgb.clone()),
+                        b"DeviceCMYK" | b"CMYK" => Some(self.cmyk.clone()),
+                        b"Pattern" => Some(Arc::new(ColorSpace::Pattern(None))),
+                        _ => match self.lookup(Cat::ColorSpace, n) {
+                            Res::Cs(c) => Some(c),
+                            _ => None,
+                        },
+                    };
+                    if let Some(cs) = cs {
+                        let mut init = [0.0f32; 32];
+                        let k = cs.ncomp().min(32);
+                        cs.initial(&mut init[..k]);
+                        self.set_color(op == b"CS", cs, &init[..k]);
+                    }
+                }
+            }
+            b"sc" | b"scn" | b"SC" | b"SCN" => self.op_color(st, op[0] == b'S'),
+
+            // ---- objects
+            b"Do" => {
+                if let Some(Object::Name(n)) = st.last() {
+                    match self.lookup(Cat::XObject, n) {
+                        Res::Form(f) => {
+                            if !self.hidden() && f.oc.as_ref().is_none_or(|o| self.layers.visible(self.doc, o)) {
+                                self.do_form(&f, false);
+                            }
+                        }
+                        Res::Image(s) => {
+                            if !self.hidden() && s.dict.get(b"OC").is_none_or(|o| self.layers.visible(self.doc, o)) {
+                                self.do_image(&s);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            b"sh" => {
+                if let Some(Object::Name(n)) = st.last() {
+                    if let Res::Shading(s) = self.lookup(Cat::Shading, n) {
+                        self.do_shading(&s);
+                    }
+                }
+            }
+            b"BI" => {
+                let dict = lx.inline_dict();
+                self.do_inline_image(dict, lx);
+            }
+
+            // ---- marked content
+            b"BMC" => self.push_mark(false),
+            b"BDC" => {
+                let mut hide = false;
+                if st.len() >= 2 && st[st.len() - 2].as_name() == Some(b"OC") {
+                    let props = match &st[st.len() - 1] {
+                        Object::Name(n) => match self.lookup(Cat::Properties, n) {
+                            Res::Props(o) => Some(o),
+                            _ => None,
+                        },
+                        other => Some(other.clone()),
+                    };
+                    if let Some(p) = props {
+                        hide = !self.layers.visible(self.doc, &p);
+                    }
+                }
+                self.push_mark(hide);
+            }
+            b"EMC" => {
+                if let Some(h) = self.t.marks.pop() {
+                    if h {
+                        self.t.hidden -= 1;
+                    }
+                }
+            }
+            _ => self.text_op(op, st),
+        }
+    }
+
+    fn push_mark(&mut self, hide: bool) {
+        if self.t.marks.len() < 1 << 16 {
+            self.t.marks.push(hide);
+            if hide {
+                self.t.hidden += 1;
+            }
+        }
+    }
+
+    fn apply_extg(&mut self, g: &ExtG) {
+        let gs = &mut self.t.gs;
+        if let Some(w) = g.width {
+            gs.line.width = w;
+        }
+        if let Some(c) = g.cap {
+            gs.line.cap = c;
+        }
+        if let Some(j) = g.join {
+            gs.line.join = j;
+        }
+        if let Some(m) = g.miter {
+            gs.line.miter_limit = m;
+        }
+        if let Some((d, ph)) = &g.dash {
+            gs.line.dash = d.clone();
+            gs.line.dash_phase = *ph;
+        }
+        if let Some(a) = g.fill_alpha {
+            gs.fill_alpha = a;
+        }
+        if let Some(a) = g.stroke_alpha {
+            gs.stroke_alpha = a;
+        }
+        if let Some(b) = g.blend {
+            gs.blend = b;
+        }
+        if let Some((f, size)) = &g.font {
+            gs.text.font = Some(f.clone());
+            gs.text.size = *size;
+        }
+        if let Some(m) = &g.smask {
+            gs.smask = match m {
+                None => None,
+                Some(spec) => {
+                    // The mask covers what the clip lets through now, within the mask form itself.
+                    let mut rect = gs.clip.rect.intersect(&self.t.canvas.rect());
+                    let fm = spec.form.matrix.then(&gs.ctm);
+                    if spec.form.bbox.x0.is_finite() && fm.is_finite() {
+                        rect = rect.intersect(&IRect::covering(&fm.transform_rect(&spec.form.bbox)));
+                    }
+                    if rect.is_empty() {
+                        rect = IRect::EMPTY;
+                    }
+                    Some(Arc::new(MaskState { spec: spec.clone(), ctm: gs.ctm, rect, done: OnceLock::new() }))
+                }
+            };
+        }
+    }
+
+    // ------------------------------------------------------------ colour
+
+    fn set_color(&mut self, stroke: bool, cs: Arc<ColorSpace>, comps: &[f32]) {
+        if self.t.no_color {
+            return;
+        }
+        let rgb = cs.to_rgb(comps);
+        let p = if stroke { &mut self.t.gs.stroke } else { &mut self.t.gs.fill };
+        p.cs = cs;
+        p.rgb = rgb;
+        p.pattern = None;
+    }
+
+    fn op_color(&mut self, st: &[Object], stroke: bool) {
+        if self.t.no_color {
+            return;
+        }
+        let cs = if stroke { self.t.gs.stroke.cs.clone() } else { self.t.gs.fill.cs.clone() };
+        let mut comps = [0.0f32; 32];
+        let mut k = 0;
+        for o in st.iter() {
+            if matches!(o, Object::Int(_) | Object::Real(_)) && k < 32 {
+                comps[k] = num(o) as f32;
+                k += 1;
+            }
+        }
+        match &*cs {
+            ColorSpace::Pattern(under) => {
+                let Some(Object::Name(n)) = st.last() else { return };
+                let pat = match self.lookup(Cat::Pattern, n) {
+                    Res::Pattern(p) => Some(p),
+                    _ => None,
+                };
+                let rgb = match under {
+                    Some(u) => u.to_rgb(&comps[..k]),
+                    None => [0.0; 3],
+                };
+                let p = if stroke { &mut self.t.gs.stroke } else { &mut self.t.gs.fill };
+                p.rgb = rgb;
+                // An unusable pattern paints nothing.
+                p.pattern = Some(pat.unwrap_or_else(|| {
+                    Arc::new(Pattern::Tiling(Tiling {
+                        form: Arc::new(Form { key: 0, content: Arc::from(&[][..]), resources: None, matrix: Matrix::IDENTITY, bbox: Rect::EMPTY, group: None, oc: None }),
+                        paint_type: 1,
+                        xstep: 0.0,
+                        ystep: 0.0,
+                    }))
+                }));
+            }
+            _ => {
+                let rgb = cs.to_rgb(&comps[..k]);
+                let p = if stroke { &mut self.t.gs.stroke } else { &mut self.t.gs.fill };
+                p.rgb = rgb;
+                p.pattern = None;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ painting
+
+    /// The area paint can reach right now.
+    fn reach(&self) -> IRect {
+        let r = self.t.gs.clip.rect.intersect(&self.t.canvas.rect());
+        if r.is_empty() { IRect::EMPTY } else { r }
+    }
+
+    fn paint_path(&mut self, fill: Option<FillRule>, stroke: bool, close: bool) {
+        if close {
+            self.t.path.close();
+        }
+        let lim = self.reach();
+        if !lim.is_empty() && !self.t.path.is_empty() && !self.hidden() {
+            if let Some(rule) = fill.filter(|_| stroke || !self.fill_tiny(lim)) {
+                let cov = {
+                    let _p = h1_core::prof!("fill.raster");
+                    self.raster.begin(lim);
+                    {
+                        let _p = h1_core::prof!("fill.flatten");
+                        self.t.path.fill_into(&self.t.gs.ctm, &mut self.raster);
+                        self.raster.close();
+                    }
+                    self.mask(rule)
+                };
+                let _p = h1_core::prof!("fill.paint");
+                self.paint(cov, false, 1.0);
+            }
+            if stroke && !self.stroke_hair(lim) {
+                let (cov, tint) = {
+                    let _p = h1_core::prof!("stroke.raster");
+                    self.raster.begin(lim);
+                    let line = Self::line_for(&self.t.gs.line, &self.t.gs.ctm, self.os * self.dev);
+                    let tint = stroke_into(&self.t.path, &line, &self.t.gs.ctm, &mut self.raster);
+                    (self.mask(FillRule::NonZero), tint)
+                };
+                let _p = h1_core::prof!("stroke.paint");
+                self.paint(cov, true, tint as f32);
+            }
+        }
+        if let Some(rule) = self.t.pending_clip.take() {
+            if lim.is_empty() || self.t.path.is_empty() {
+                // An empty path clips everything away.
+                if self.t.path.is_empty() {
+                    self.t.gs.clip = Clip::rect(IRect::EMPTY);
+                }
+            } else {
+                self.raster.begin(lim);
+                self.t.path.fill_into(&self.t.gs.ctm, &mut self.raster);
+                self.t.gs.clip = if self.t.gs.clip.cov.is_some() && lim.height() as usize >= CLIP_TALL {
+                    // Tall, and with coverage to multiply by: work for all hands.
+                    match self.raster.finish_shape(rule) {
+                        None => Clip::rect(IRect::EMPTY),
+                        Some(shape) => match self.t.gs.clip.intersect_shape(&shape) {
+                            Some(clip) => clip,
+                            None => {
+                                let b = shape.bounds();
+                                let cov = shape.rows(&mut self.sweep, b.y0, b.y1);
+                                self.t.gs.clip.intersect(cov)
+                            }
+                        },
+                    }
+                } else {
+                    let cov = self.raster.finish(rule);
+                    self.t.gs.clip.intersect(cov)
+                };
+            }
+        }
+        self.t.path.clear();
+    }
+
+    /// What has been added to the rasteriser, as a mask to paint: an outline to rasterise later
+    /// when the target records its paint, coverage otherwise.
+    pub(crate) fn mask(&mut self, rule: FillRule) -> Mask {
+        if self.t.canvas.taping() {
+            match self.raster.finish_shape(rule) {
+                Some(s) => Mask::Shape(s),
+                None => Mask::empty(),
+            }
+        } else {
+            Mask::Cov(self.raster.finish(rule))
+        }
+    }
+
+    /// Paints a mask with the fill or stroke colour of the state.
+    pub fn paint(&mut self, cov: Mask, stroke: bool, scale: f32) {
+        if cov.is_empty() {
+            return;
+        }
+        let (rgb, pattern, alpha) = {
+            let gs = &self.t.gs;
+            let p = if stroke { &gs.stroke } else { &gs.fill };
+            (p.rgb, p.pattern.clone(), if stroke { gs.stroke_alpha } else { gs.fill_alpha } * scale)
+        };
+        let mask = self.current_mask();
+        let blend = self.t.gs.blend;
+        match pattern {
+            None => {
+                let p = Paint { src: Source::Solid(rgb), alpha, blend, smask: mask.as_ref() };
+                self.t.canvas.fill_mask(cov, &self.t.gs.clip, &p);
+            }
+            Some(pat) => {
+                let region = cov.bounds().intersect(&self.reach());
+                if region.is_empty() {
+                    return;
+                }
+                if let Some(sh) = self.pattern_shader(&pat, rgb, region) {
+                    let p = Paint { src: Source::Shader(&sh), alpha, blend, smask: mask.as_ref() };
+                    self.t.canvas.fill_mask(cov, &self.t.gs.clip, &p);
+                }
+            }
+        }
+    }
+
+    fn do_shading(&mut self, s: &Arc<Shading>) {
+        if self.hidden() {
+            return;
+        }
+        let saved_clip = self.t.gs.clip.clone();
+        if let Some(b) = &s.bbox {
+            self.clip_user_rect(b);
+        }
+        let region = self.reach();
+        if !region.is_empty() {
+            let ctm = self.t.gs.ctm;
+            if let Some(sh) = s.shader(&ctm, region, false) {
+                let mask = self.current_mask();
+                let p = Paint { src: Source::Shader(&sh), alpha: self.t.gs.fill_alpha, blend: self.t.gs.blend, smask: mask.as_ref() };
+                self.t.canvas.fill_clip(&self.t.gs.clip, &p);
+            }
+        }
+        self.t.gs.clip = saved_clip;
+    }
+
+    /// Intersects the clip with a rectangle given in user space.
+    fn clip_user_rect(&mut self, r: &Rect) {
+        if !r.x0.is_finite() || !r.x1.is_finite() || !r.y0.is_finite() || !r.y1.is_finite() {
+            return;
+        }
+        let lim = self.reach();
+        if lim.is_empty() {
+            self.t.gs.clip = Clip::rect(IRect::EMPTY);
+            return;
+        }
+        let m = &self.t.gs.ctm;
+        let pts = [m.apply(r.x0, r.y0), m.apply(r.x1, r.y0), m.apply(r.x1, r.y1), m.apply(r.x0, r.y1)];
+        if m.is_rectilinear() {
+            let d = m.transform_rect(r);
+            if d.x0 <= lim.x0 as f64 && d.y0 <= lim.y0 as f64 && d.x1 >= lim.x1 as f64 && d.y1 >= lim.y1 as f64 {
+                self.t.gs.clip = self.t.gs.clip.intersect_rect(lim);
+                return;
+            }
+        }
+        self.raster.begin(lim);
+        self.raster.polygon(&[[pts[0].x, pts[0].y], [pts[1].x, pts[1].y], [pts[2].x, pts[2].y], [pts[3].x, pts[3].y]]);
+        let cov = self.raster.finish(FillRule::NonZero);
+        self.t.gs.clip = self.t.gs.clip.intersect(cov);
+    }
+
+    // ------------------------------------------------------------ forms
+
+    /// Runs `f` with a fresh drawing target and gives the target back.
+    fn aside(&mut self, canvas: Canvas, gs: GState, no_color: bool, f: impl FnOnce(&mut Self)) -> Canvas {
+        let t = Target { canvas, gs, saved: Vec::new(), floor: 0, unsaved: 0, path: Path::new(), pending_clip: None, hidden: 0, marks: Vec::new(), no_color };
+        let outer = std::mem::replace(&mut self.t, t);
+        let text = self.text_save();
+        f(self);
+        self.text_restore(text);
+        std::mem::replace(&mut self.t, outer).canvas
+    }
+
+    /// Runs the content of a form in the current state (matrix and clip
+    /// already set up by the caller).
+    fn run_form(&mut self, form: &Arc<Form>) {
+        if self.depth >= MAX_DEPTH || self.active.contains(&form.key) {
+            return;
+        }
+        let floor = std::mem::replace(&mut self.t.floor, self.t.saved.len());
+        let unsaved = std::mem::replace(&mut self.t.unsaved, 0);
+        let path = std::mem::take(&mut self.t.path);
+        let pending = self.t.pending_clip.take();
+        let marks = std::mem::take(&mut self.t.marks);
+        let hidden = self.t.hidden;
+        let base = std::mem::replace(&mut self.base, self.t.gs.ctm);
+        let res = match &form.resources {
+            Some(r) => std::mem::replace(&mut self.res, Some(r.clone())),
+            None => self.res.clone(),
+        };
+        let text = self.text_save();
+        self.depth += 1;
+        self.active.push(form.key);
+        let content = form.content.clone();
+        self.run(&content);
+        self.active.pop();
+        self.depth -= 1;
+        self.text_restore(text);
+        self.res = res;
+        self.base = base;
+        self.t.hidden = hidden;
+        self.t.marks = marks;
+        self.t.pending_clip = pending;
+        self.t.path = path;
+        self.t.saved.truncate(self.t.floor);
+        self.t.unsaved = unsaved;
+        self.t.floor = floor;
+    }
+
+    /// Draws a form XObject. With `force_group` it is painted as an isolated
+    /// group whatever its dictionary says (soft masks).
+    pub fn do_form(&mut self, form: &Arc<Form>, force_group: bool) {
+        if self.depth >= MAX_DEPTH || self.active.contains(&form.key) {
+            return;
+        }
+        if self.sink.is_some() {
+            return self.form_text(form);
+        }
+        let saved = self.t.gs.clone();
+        self.t.gs.ctm = form.matrix.then(&saved.ctm);
+        if !self.t.gs.ctm.is_finite() {
+            self.t.gs = saved;
+            return;
+        }
+        if !force_group && form.group.as_ref().is_some_and(|g| g.isolated && !g.knockout) && self.draw_cached(form, &saved) {
+            self.t.gs = saved;
+            return;
+        }
+        self.clip_user_rect(&form.bbox);
+        let rect = self.reach();
+        if rect.is_empty() {
+            self.t.gs = saved;
+            return;
+        }
+        let (isolated, knockout) = match &form.group {
+            Some(g) => (g.isolated || force_group, g.knockout),
+            None => (force_group, false),
+        };
+        let (alpha, blend) = (saved.fill_alpha, saved.blend);
+        // In a knockout group a group is one thing painted, however many it is made of.
+        let whole = isolated || knockout || alpha != 1.0 || blend != Blend::Normal || saved.smask.is_some() || self.t.canvas.in_knockout();
+        let group = force_group || (form.group.is_some() && whole);
+        if group {
+            let mask = self.current_mask();
+            let clip = self.t.gs.clip.clone();
+            self.t.canvas.push_group(rect, isolated, knockout, !isolated && blend != Blend::Normal);
+            let gs = &mut self.t.gs;
+            gs.clip = Clip::rect(rect);
+            gs.fill_alpha = 1.0;
+            gs.stroke_alpha = 1.0;
+            gs.blend = Blend::Normal;
+            gs.smask = None;
+            self.run_form(form);
+            self.t.canvas.pop_group(&clip, alpha, blend, mask.as_ref());
+        } else {
+            self.run_form(form);
+        }
+        self.t.gs = saved;
+    }
+
+    // ------------------------------------------------------------ soft masks
+
+    fn current_mask(&mut self) -> Option<Arc<SoftMask>> {
+        let ms = self.t.gs.smask.clone()?;
+        if let Some(m) = ms.done.get() {
+            return m.clone();
+        }
+        let m = self.render_mask(&ms);
+        let _ = ms.done.set(m.clone());
+        m
+    }
+
+    fn render_mask(&mut self, ms: &MaskState) -> Option<Arc<SoftMask>> {
+        let spec = &ms.spec;
+        let lum = |c: [f32; 3]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+        let transfer = |v: f32| -> f32 {
+            match &spec.transfer {
+                None => v,
+                Some(f) => {
+                    let mut out = [0.0f64; 1];
+                    f.eval(&[v as f64], &mut out);
+                    (out[0] as f32).clamp(0.0, 1.0)
+                }
+            }
+        };
+        let outside = transfer(if spec.luminosity { lum(spec.backdrop) } else { 0.0 });
+        if self.depth >= MAX_DEPTH || self.active.contains(&spec.form.key) {
+            // A mask that needs itself: as if there were none.
+            return None;
+        }
+        let rect = ms.rect;
+        if rect.is_empty() {
+            return Some(Arc::new(SoftMask { rect: IRect::EMPTY, data: Vec::new(), outside }));
+        }
+        let mut canvas = Canvas::transparent(rect);
+        if spec.luminosity {
+            let b = spec.backdrop;
+            for p in canvas.layers[0].px.chunks_exact_mut(4) {
+                p.copy_from_slice(&[b[0], b[1], b[2], 1.0]);
+            }
+        }
+        let gs = GState::new(ms.ctm, Clip::rect(rect), &self.gray);
+        let form = spec.form.clone();
+        let canvas = self.aside(canvas, gs, false, |me| me.do_form(&form, true));
+        let px = &canvas.layers[0].px;
+        // The transfer function is sampled once.
+        let table: Option<Vec<f32>> = spec.transfer.as_ref().map(|_| (0..=255).map(|i| transfer(i as f32 / 255.0)).collect());
+        let apply = |v: f32| -> f32 {
+            match &table {
+                None => v,
+                Some(t) => {
+                    let f = v.clamp(0.0, 1.0) * 255.0;
+                    let i = (f as usize).min(254);
+                    t[i] + (t[i + 1] - t[i]) * (f - i as f32)
+                }
+            }
+        };
+        let data: Vec<f32> = if spec.luminosity {
+            px.chunks_exact(4).map(|p| apply(lum([p[0], p[1], p[2]]).clamp(0.0, 1.0))).collect()
+        } else {
+            px.chunks_exact(4).map(|p| apply(p[3].clamp(0.0, 1.0))).collect()
+        };
+        Some(Arc::new(SoftMask { rect, data, outside }))
+    }
+
+    // ------------------------------------------------------------ patterns
+
+    fn pattern_shader(&mut self, pat: &Arc<Pattern>, rgb: [f32; 3], region: IRect) -> Option<Arc<dyn Shader>> {
+        match &**pat {
+            Pattern::Shading { shading, matrix } => shading.shader(&matrix.then(&self.base), region, true),
+            Pattern::Tiling(t) => self.tiling_shader(t, rgb, region),
+        }
+    }
+
+    fn tiling_shader(&mut self, t: &Tiling, rgb: [f32; 3], region: IRect) -> Option<Arc<dyn Shader>> {
+        let form = &t.form;
+        if self.depth >= MAX_DEPTH || self.active.contains(&form.key) || form.content.is_empty() {
+            return None;
+        }
+        let bbox = form.bbox;
+        if !(bbox.x0.is_finite() && bbox.x1.is_finite() && bbox.y0.is_finite() && bbox.y1.is_finite()) || bbox.width() <= 0.0 || bbox.height() <= 0.0 {
+            return None;
+        }
+        let pm = form.matrix.then(&self.base);
+        if !pm.is_finite() {
+            return None;
+        }
+        let inv = pm.invert()?;
+        let xs = if t.xstep.is_finite() && t.xstep != 0.0 { t.xstep.abs() } else { bbox.width() };
+        let ys = if t.ystep.is_finite() && t.ystep != 0.0 { t.ystep.abs() } else { bbox.height() };
+        // Tiles that touch the region.
+        let r = inv.transform_rect(&region.to_rect());
+        let i0 = ((r.x0 - bbox.x1) / xs).ceil();
+        let i1 = ((r.x1 - bbox.x0) / xs).floor();
+        let j0 = ((r.y0 - bbox.y1) / ys).ceil();
+        let j1 = ((r.y1 - bbox.y0) / ys).floor();
+        if !(i0.is_finite() && i1.is_finite() && j0.is_finite() && j1.is_finite()) || i1 < i0 || j1 < j0 {
+            return None;
+        }
+        let count = (i1 - i0 + 1.0) * (j1 - j0 + 1.0);
+        let dx = {
+            let v = pm.apply_vec(xs, 0.0);
+            v.x.hypot(v.y)
+        };
+        let dy = {
+            let v = pm.apply_vec(0.0, ys);
+            v.x.hypot(v.y)
+        };
+        let color = if t.paint_type == 2 { Some(rgb) } else { None };
+        // Cells drawn one by one keep the sharpness of the page, but where they lie askew to the
+        // pixels every shared edge runs through pixels both cells have a part in, and what a cell
+        // paints up to its edge is conflated there. A texture of the cell has its edges between
+        // texels.
+        let askew = !pm.is_rectilinear() && 4.0 * dx.max(dy) <= ASKEW_SIDE;
+        if count <= 4.0 || (dx >= 48.0 && dy >= 48.0 && count <= 4096.0 && !askew) {
+            let tiles = (i0 as i64, i1 as i64, j0 as i64, j1 as i64);
+            return self.tiles_direct(form, &pm, xs, ys, tiles, color, region);
+        }
+        // A texture of one period, finer than the device.
+        let size = |d: f64| -> u32 {
+            let want = (4.0 * d).min(d.max(1024.0)).clamp(128.0, 4096.0);
+            (want.ceil() as u32).next_power_of_two()
+        };
+        let (tw, th) = (size(dx), size(dy));
+        let key = (form.key, tw, th, color.map(|c| c.map(f32::to_bits)).unwrap_or([u32::MAX; 3]));
+        let to_tex = Matrix::translate(-bbox.x0, -bbox.y0).then(&Matrix::scale(tw as f64 / xs, th as f64 / ys));
+        let tex = match self.cache.textures.get(&key) {
+            Some(t) => t.clone(),
+            None => {
+                let rect = IRect::new(0, 0, tw as i32, th as i32);
+                let gs = GState::new(to_tex, Clip::rect(rect), &self.gray);
+                let kx = ((bbox.width() / xs).ceil() as i64 - 1).clamp(0, 4);
+                let ky = ((bbox.height() / ys).ceil() as i64 - 1).clamp(0, 4);
+                let form = form.clone();
+                let canvas = self.aside(Canvas::transparent(rect), gs, color.is_some(), |me| {
+                    for j in -ky..=0 {
+                        for i in -kx..=0 {
+                            let m = Matrix::translate(i as f64 * xs, j as f64 * ys).then(&to_tex);
+                            me.run_cell(&form, m, rect, color);
+                        }
+                    }
+                });
+                let tex = Arc::new(Tex::new(&canvas.layers[0].px, tw as usize, th as usize, true));
+                if !self.stopped {
+                    self.cache.bytes += tex.bytes();
+                    self.cache.trim();
+                    self.cache.textures.insert(key, tex.clone());
+                }
+                tex
+            }
+        };
+        Some(Arc::new(TexShader::new(tex, inv.then(&to_tex))))
+    }
+
+    /// Runs one pattern cell with the given matrix, clipped to its box.
+    fn run_cell(&mut self, form: &Arc<Form>, m: Matrix, rect: IRect, color: Option<[f32; 3]>) {
+        let mut gs = GState::new(m, Clip::rect(rect), &self.gray);
+        if let Some(c) = color {
+            gs.fill.rgb = c;
+            gs.stroke.rgb = c;
+        }
+        self.t.gs = gs;
+        self.t.saved.clear();
+        self.clip_user_rect(&form.bbox);
+        if !self.reach().is_empty() {
+            self.run_form(form);
+        }
+    }
+
+    /// Draws the visible tiles straight into a layer over `region`.
+    #[allow(clippy::too_many_arguments)]
+    fn tiles_direct(&mut self, form: &Arc<Form>, pm: &Matrix, xs: f64, ys: f64, tiles: (i64, i64, i64, i64), color: Option<[f32; 3]>, region: IRect) -> Option<Arc<dyn Shader>> {
+        let (i0, i1, j0, j1) = tiles;
+        let w = region.width() as usize;
+        let h = region.height() as usize;
+        let mut acc = vec![0.0f32; w * h * 4];
+        let bbox = form.bbox;
+        // Tiles that do not overlap add up; overlapping ones cover each other.
+        let additive = bbox.width() <= xs * (1.0 + 1e-9) && bbox.height() <= ys * (1.0 + 1e-9);
+        for j in j0..=j1 {
+            for i in i0..=i1 {
+                if self.stopped {
+                    break;
+                }
+                let m = Matrix::translate(i as f64 * xs, j as f64 * ys).then(pm);
+                let tb = IRect::covering(&m.transform_rect(&bbox)).intersect(&region);
+                if tb.is_empty() {
+                    continue;
+                }
+                let gs = GState::new(m, Clip::rect(tb), &self.gray);
+                let form2 = form.clone();
+                let canvas = self.aside(Canvas::transparent(tb), gs, color.is_some(), |me| {
+                    let mut gs = GState::new(m, Clip::rect(tb), &me.gray);
+                    if let Some(c) = color {
+                        gs.fill.rgb = c;
+                        gs.stroke.rgb = c;
+                    }
+                    me.t.gs = gs;
+                    me.run_form(&form2);
+                });
+                // Weight by the part of each pixel inside the cell box.
+                self.raster.begin(tb);
+                let p = [m.apply(bbox.x0, bbox.y0), m.apply(bbox.x1, bbox.y0), m.apply(bbox.x1, bbox.y1), m.apply(bbox.x0, bbox.y1)];
+                self.raster.polygon(&[[p[0].x, p[0].y], [p[1].x, p[1].y], [p[2].x, p[2].y], [p[3].x, p[3].y]]);
+                let cov = self.raster.finish(FillRule::NonZero);
+                let src = &canvas.layers[0];
+                cov.for_each(&mut |y, x0, x1, span| {
+                    let so = ((y - tb.y0) as usize * src.w + (x0 - tb.x0) as usize) * 4;
+                    let d0 = ((y - region.y0) as usize * w + (x0 - region.x0) as usize) * 4;
+                    for k in 0..(x1 - x0) as usize {
+                        let c = match span {
+                            Span::Solid => 1.0,
+                            Span::Aa(v) => v[k],
+                        };
+                        let s = &src.px[so + k * 4..so + k * 4 + 4];
+                        let d = &mut acc[d0 + k * 4..d0 + k * 4 + 4];
+                        // What stops at the edge of the cell has already left out the part of the
+                        // pixel beyond it; only what goes on past the edge is cut here. Taking the
+                        // product for both leaves a seam between cells that fill their boxes.
+                        let c = if c < 1.0 && s[3] > c { c / s[3] } else { 1.0 };
+                        if additive {
+                            for q in 0..4 {
+                                d[q] += s[q] * c;
+                            }
+                        } else {
+                            let keep = 1.0 - s[3] * c;
+                            for q in 0..4 {
+                                d[q] = d[q] * keep + s[q] * c;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        Some(Arc::new(LayerShader::from_premul(region, acc)))
+    }
+
+}
+
+/// Rows from which a clip is intersected with what it had by several threads.
+const CLIP_TALL: usize = 256;
+
+/// The longest side, in texels, of the texture that stands in for cells askew to the pixels.
+const ASKEW_SIDE: f64 = 2048.0;
+
+fn cap_of(v: i64) -> Cap {
+    match v {
+        1 => Cap::Round,
+        2 => Cap::Square,
+        _ => Cap::Butt,
+    }
+}
+
+fn join_of(v: i64) -> Join {
+    match v {
+        1 => Join::Round,
+        2 => Join::Bevel,
+        _ => Join::Miter,
+    }
+}

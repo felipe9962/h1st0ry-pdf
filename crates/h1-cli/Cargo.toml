@@ -1,0 +1,20 @@
+[package]
+name = "h1st0ry"
+description = "H1st0ry PDF: lector de PDF y adaptador de pdf-arena"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "h1st0ry"
+path = "src/main.rs"
+
+[features]
+# Scope timers on stderr at the end (h1_core::prof): only for measuring.
+prof = ["h1-core/prof"]
+
+[dependencies]
+h1-core = { path = "../h1-core" }
+h1-render = { path = "../h1-render" }
+h1-view = { path = "../h1-view" }

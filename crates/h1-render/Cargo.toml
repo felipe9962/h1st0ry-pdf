@@ -1,0 +1,17 @@
+[package]
+name = "h1-render"
+description = "H1st0ry PDF: intérprete de contenido, color, imágenes, sombreados y compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+h1-color = { path = "../h1-color" }
+h1-core = { path = "../h1-core" }
+h1-fax = { path = "../h1-fax" }
+h1-font = { path = "../h1-font" }
+h1-image = { path = "../h1-image" }
+h1-jpeg = { path = "../h1-jpeg" }
+h1-mesh = { path = "../h1-mesh" }
+h1-ps = { path = "../h1-ps" }

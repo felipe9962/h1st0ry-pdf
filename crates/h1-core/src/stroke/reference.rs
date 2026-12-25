@@ -82,7 +82,7 @@ impl Pieces<'_> {
             }
             return;
         }
-        let closed = line.closed && n > 2;
+        let closed = line.closed;
         let segs = if closed { n } else { n - 1 };
         for i in 0..segs {
             let (a, b) = (pts[i].0, pts[(i + 1) % n].0);

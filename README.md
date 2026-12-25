@@ -123,7 +123,13 @@ Algunas ideas del motor:
   queda con el primero.
 - **Niveles de detalle**: lo que queda muy por debajo del píxel (trazos finísimos, glifos diminutos,
   mosaicos microscópicos) se integra como tinta en vez de dibujarse pieza a pieza, con el mismo
-  resultado medio.
+  resultado medio; también bajo un recorte de una sola figura, que deja pasar de cada píxel la parte
+  que no tapa. Las marcas opacas de un mismo color que no pasan de un píxel y van seguidas (el millón
+  de puntos de un plóter) se reúnen sobre una rejilla de muestras: cien puntos en la misma mitad de un
+  píxel cubren esa mitad, no casi todo.
+- **Figuras que comparten un borde.** Dos bordes en el mismo píxel que son uno visto desde sus dos
+  lados se pintan cada uno en su parte del píxel: entre baldosas que se tocan no queda la línea pálida
+  que deja componer coberturas como si fueran independientes.
 - **Nunca abortar**: límites de memoria y de tiempo, y cada página se dibuja a salvo de los pánicos de
   las demás.
 
@@ -133,14 +139,14 @@ Variables de entorno del adaptador: `H1ST0RY_FINO=nunca|siempre` quita o fuerza 
 ## Medidas
 
 En la máquina de desarrollo (Intel i5-7500T de 4 núcleos, Linux), con los PDFs de la arena generados
-con dos semillas de pruebas y el corpus de pdf.js:
+con la semilla de pruebas de su última ronda y el corpus de pdf.js:
 
 | Eje | Resultado |
 |---|---|
-| Monstruos | las 16 sesiones dentro del límite, con sus testigos |
-| Conformidad | 68 de 68, con las siete rejillas de JBIG2 enteras |
-| Estabilidad | los 74 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
-| Páginas corrientes | 224 de 224 con la semilla de la última medición de la arena y 200 de 200 con otra |
+| Monstruos | las 16 sesiones dentro del límite, con sus testigos y sus figuras sueltas |
+| Conformidad | 98 de 98 |
+| Estabilidad | los 120 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
+| Páginas corrientes | 320 de 320 |
 | PDFs reales (pdf.js, 816 páginas con consenso) | 811 como los lectores maduros |
 | ARM64 (binario estático bajo QEMU) | los mismos píxeles que en x86-64 en 20 páginas de los monstruos, sin el segundo pase |
 

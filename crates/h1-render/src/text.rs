@@ -6,11 +6,11 @@ use h1_core::geom::{IRect, Matrix};
 use h1_core::object::{Dict, Name, Object};
 use h1_core::path::Path;
 use h1_core::raster::FillRule;
-use h1_core::stroke::stroke_into;
+use h1_core::stroke::{dashes_many, stroke_into, stroke_parts};
 use h1_font::{Font, Glyph, NO_GLYPH};
 
 use super::{Cat, Interp, Res, Together, args, lod, num};
-use crate::canvas::Clip;
+use crate::canvas::{Clip, Mask};
 
 #[path = "sink.rs"]
 mod sink;
@@ -521,9 +521,20 @@ impl<'a> Interp<'a> {
         cx.ink = c.ink;
     }
 
+    /// The mask of the letters added to the rasteriser: they do not share borders with anything.
+    fn letters(&mut self) -> Mask {
+        match self.mask(FillRule::NonZero) {
+            Mask::Shape(mut s) => {
+                s.lone = true;
+                Mask::Shape(s)
+            }
+            Mask::Cov(c) | Mask::Lone(c) => Mask::Lone(c),
+        }
+    }
+
     fn show_end(&mut self, cx: Show) {
         let stroke = !cx.outline_path.is_empty();
-        let fill = if cx.filling { Some(self.mask(FillRule::NonZero)) } else { None };
+        let fill = if cx.filling { Some(self.letters()) } else { None };
         // Letters filled and stroked are one object too, like a path.
         let how = if fill.is_some() && stroke { self.together(&cx.ctm) } else { Together::Apart };
         let both = if how == Together::Group { self.begin_both(self.inked(&cx.outline_path, &cx.ctm, cx.lim)) } else { None };
@@ -536,10 +547,15 @@ impl<'a> Interp<'a> {
             }
         }
         if stroke {
-            self.raster.begin(if both.is_some() { self.reach() } else { cx.lim });
+            let lim = if both.is_some() { self.reach() } else { cx.lim };
             let line = Self::line_for(&self.t.gs.line, &cx.ctm, self.os * self.dev);
-            let tint = stroke_into(&cx.outline_path, &line, &cx.ctm, &mut self.raster);
-            let cov = self.mask(FillRule::NonZero);
+            let (cov, tint) = if dashes_many(&cx.outline_path, &line, &cx.ctm, lim) {
+                (Mask::Lone(stroke_parts(&cx.outline_path, &line, &cx.ctm, &mut self.raster, lim)), 1.0)
+            } else {
+                self.raster.begin(lim);
+                let tint = stroke_into(&cx.outline_path, &line, &cx.ctm, &mut self.raster);
+                (self.letters(), tint)
+            };
             match under.take() {
                 Some(fill) => self.paint_both(fill, cov, tint as f32),
                 None => self.paint(cov, true, tint as f32),
@@ -554,7 +570,7 @@ impl<'a> Interp<'a> {
     fn lay_ink(&mut self, cx: &mut Ink) {
         if cx.ink > 0.0 {
             let (alpha, rgb) = (self.t.gs.fill_alpha, self.t.gs.fill.rgb);
-            if let Some(tape) = self.t.canvas.dabbing() {
+            if let Some(tape) = self.t.canvas.dabbing(&self.t.gs.clip) {
                 lod::deposit(tape, &cx.lim, cx.at, cx.ink, alpha, rgb);
             }
         }

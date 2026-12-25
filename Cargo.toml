@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/h1-core", "crates/h1-cli", "crates/h1-crypt", "crates/h1-ttf", "crates/h1-cff", "crates/h1-fax", "crates/h1-jpeg", "crates/h1-font", "crates/h1-mesh", "crates/h1-ps", "crates/h1-color", "crates/h1-jpx", "crates/h1-jbig2", "crates/h1-image", "crates/h1-render", "crates/h1-view", "crates/h1-brotli"]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.90"

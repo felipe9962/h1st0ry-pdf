@@ -103,6 +103,47 @@ fn specks(r: &mut Rng, out: &mut String, n: usize) {
     }
 }
 
+/// Areas filled with rows of dots and small squares that overlap, some under a clip.
+fn dots(r: &mut Rng, out: &mut String, n: usize) {
+    let w = r.f(0.2, 1.8);
+    *out += "q 1 J ";
+    r.op(out, &[w], "w");
+    let (x0, y0) = (r.f(0.0, 500.0), r.f(0.0, 500.0));
+    if r.below(2) == 0 {
+        let clip = [x0 + r.f(0.0, 20.0), y0 + r.f(0.0, 20.0), r.f(20.0, 80.0), r.f(20.0, 80.0)];
+        r.op(out, &clip, "re");
+        *out += "W n ";
+    }
+    for _ in 0..1 + n / 100 {
+        if r.below(20) == 0 {
+            let c = [r.f(0.0, 1.0), r.f(0.0, 1.0), r.f(0.0, 1.0)];
+            r.op(out, &c, "rg");
+            r.op(out, &c, "RG");
+        }
+        if r.below(60) == 0 {
+            let bar = [x0 + r.f(0.0, 90.0), y0, r.f(0.5, 9.0), 90.0];
+            r.op(out, &bar, "re");
+            *out += "f ";
+        }
+        let y = y0 + (r.below(500) as f64) * 0.2;
+        let kind = r.below(3);
+        for i in 0..100 {
+            let x = x0 + i as f64;
+            match kind {
+                0 => {
+                    r.op(out, &[x, y, w * 0.8, w * 0.8], "re");
+                    *out += "f ";
+                    continue;
+                }
+                1 => write!(out, "{x} {y} m {x} {y} l ").unwrap(),
+                _ => write!(out, "{x} {y} m {} {y} l ", x + 0.02).unwrap(),
+            }
+            r.op(out, &[], "S");
+        }
+    }
+    *out += "Q ";
+}
+
 fn words(r: &mut Rng, out: &mut String, n: usize) {
     let string = |r: &mut Rng| -> String {
         let most = if r.below(30) == 0 { 90 } else { 14 };
@@ -227,6 +268,36 @@ fn states(r: &mut Rng, out: &mut String, n: usize) {
     *out += "\n/G1 gs [] 0 d 0 J 0 j 0 0 0 rg 0 0 0 RG\n";
 }
 
+/// Some of the above under a clip of one shape.
+fn clipped(r: &mut Rng, out: &mut String, n: usize) {
+    *out += "q ";
+    let (x, y, s) = (r.f(0.0, 400.0), r.f(0.0, 400.0), r.f(60.0, 500.0));
+    match r.below(3) {
+        0 => {
+            r.op(out, &[x, y], "m");
+            let (a, b) = (r.f(0.0, s), r.f(0.0, s));
+            r.op(out, &[x + s, y + a], "l");
+            r.op(out, &[x + b, y + s], "l");
+            *out += "h W n ";
+        }
+        // With a hole in it.
+        1 => {
+            r.op(out, &[x, y], "m");
+            r.op(out, &[x + s, y, x + s, y + s, x, y + s], "c");
+            r.op(out, &[x + s * 0.2, y + s * 0.3, s * 0.3, s * 0.3], "re");
+            *out += "h W* n ";
+        }
+        // Of four sides, none of them between two rows or two columns of pixels.
+        _ => {
+            r.op(out, &[x + 0.37, y + 0.61, s * 0.713, s * 0.531], "re");
+            *out += "W n ";
+        }
+    }
+    let kinds: [Kind; 4] = [lines, specks, words, dots];
+    kinds[r.below(4) as usize](r, out, n);
+    *out += "Q\n";
+}
+
 /// `data` as a zlib stream of blocks that are stored as they are.
 fn stored(data: &[u8]) -> Vec<u8> {
     let mut z = vec![0x78, 1];
@@ -313,7 +384,14 @@ fn content(seed: u64, len: usize, kinds: &[(Kind, usize)]) -> String {
 
 #[test]
 fn one_kind_at_a_time() {
-    let kinds: [(&str, Kind, usize); 4] = [("lines", lines, 150_000), ("specks", specks, 60_000), ("words", words, 30_000), ("states", states, 4000)];
+    let kinds: [(&str, Kind, usize); 6] = [
+        ("lines", lines, 150_000),
+        ("specks", specks, 60_000),
+        ("words", words, 30_000),
+        ("states", states, 4000),
+        ("dots", dots, 60_000),
+        ("clipped", clipped, 20_000),
+    ];
     for (i, (name, kind, n)) in kinds.into_iter().enumerate() {
         let c = content(1000 + i as u64, 9 << 20, &[(kind, n)]);
         same(name, &[&c], if i % 2 == 0 { 150 } else { 420 });
@@ -322,7 +400,7 @@ fn one_kind_at_a_time() {
 
 #[test]
 fn all_kinds_together() {
-    let kinds: [(Kind, usize); 4] = [(lines, 20_000), (specks, 8000), (words, 5000), (states, 500)];
+    let kinds: [(Kind, usize); 6] = [(lines, 20_000), (specks, 8000), (words, 5000), (states, 500), (dots, 8000), (clipped, 3000)];
     for seed in 1..=3 {
         let c = content(seed, 6 << 20, &kinds);
         // Small streams before, between and after the big ones; the cuts leave operands without operator.
@@ -377,4 +455,25 @@ fn small_streams_after_operands_without_end() {
     let a = draw_with(&contents, |i| i == 0, 100);
     assert!(from.elapsed().as_secs() < 20, "{:?}", from.elapsed());
     assert!(a == draw(&contents, false, 100));
+}
+
+/// Paths so long that they are only noted until something paints them, each ending in an outline
+/// smaller than a pixel: that one does not go without the rest.
+#[test]
+fn a_tiny_outline_ends_a_long_path() {
+    let mut c = String::new();
+    for k in 0..12 {
+        let (x, y) = (k % 4 * 150, k / 4 * 150);
+        write!(c, "{} 0 {} rg {x} {y} 140 140 re ", k % 3, (k + 1) % 2).unwrap();
+        for _ in 0..50 + k {
+            write!(c, "{x} {y} m ").unwrap();
+            c += &format!("{} {y} l ", x + 9).repeat(2100);
+        }
+        write!(c, "{} {y} m {}.3 {y} l {}.3 {y}.3 l h f ", x + 145, x + 145, x + 145).unwrap();
+    }
+    let rgb = draw(&[&c], true, 60);
+    for k in 0..12 {
+        let at = ((59 - (k / 4 * 15 + 7)) * 60 + k % 4 * 15 + 7) * 3;
+        assert_eq!(rgb[at..at + 3], [(k % 3).min(1) as u8 * 255, 0, ((k + 1) % 2) as u8 * 255], "path {k}");
+    }
 }

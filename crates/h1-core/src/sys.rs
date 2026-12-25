@@ -298,6 +298,40 @@ pub fn pool() -> &'static Pool {
     })
 }
 
+/// Lets go of `x` without the caller waiting for it: giving much memory back to the system takes long,
+/// and nobody needs it done to go on.
+pub fn drop_aside<T: Send + 'static>(x: T) {
+    // With no thread to be had it is dropped here, as it would have been.
+    let _ = std::thread::Builder::new().spawn(move || drop(x));
+}
+
+/// How many threads to give to work whose results are taken in order. There a thread on a core slower
+/// than the others holds all of them back while they wait for it, which costs more than the core gives:
+/// where the system tells its fast cores from its slow ones, no more threads than fast cores.
+pub fn abreast() -> usize {
+    let n = pool().threads();
+    #[cfg(target_os = "macos")]
+    if THREADS_OVERRIDE.load(Ordering::Relaxed) == 0
+        && let Some(fast) = fast_cores()
+    {
+        return n.min(fast);
+    }
+    n
+}
+
+/// The cores of the fastest kind, on a machine that has more than one kind and says so.
+#[cfg(target_os = "macos")]
+fn fast_cores() -> Option<usize> {
+    unsafe extern "C" {
+        fn sysctlbyname(name: *const std::ffi::c_char, old: *mut std::ffi::c_void, old_len: *mut usize, new: *mut std::ffi::c_void, new_len: usize) -> i32;
+    }
+    let mut n = 0i32;
+    let mut len = size_of::<i32>();
+    // SAFETY: the name ends in a zero, and the value is written in the `len` bytes of `n` at most.
+    let r = unsafe { sysctlbyname(c"hw.perflevel0.logicalcpu".as_ptr(), (&raw mut n).cast(), &mut len, std::ptr::null_mut(), 0) };
+    (r == 0 && len == size_of::<i32>() && n > 0).then_some(n as usize)
+}
+
 /// Shuts the global pool down if it was ever started.
 pub fn shutdown_pool() {
     if let Some(p) = POOL.get() {

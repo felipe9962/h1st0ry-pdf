@@ -442,6 +442,24 @@ impl Code {
         self.objs.len()
     }
 
+    /// Whether the strings among the operands `from..to`, and in the arrays among them, hold `most`
+    /// bytes or more between all. Looks at no more operands than it would take if all were strings.
+    pub fn holds_text(&self, from: usize, to: usize, most: usize) -> bool {
+        let Some(vals) = self.vals.get(from..to.min(from.saturating_add(4 * most))) else { return false };
+        let len = |v: u64| if v >= REF && v >> 48 & 7 == KIND_STR { (v >> 32 & 0xffff) as usize } else { 0 };
+        let mut n = 0;
+        for &v in vals {
+            n += match self.array(v) {
+                Some(items) => items.iter().map(|&i| len(i)).sum(),
+                None => len(v),
+            };
+            if n >= most {
+                return true;
+            }
+        }
+        false
+    }
+
     /// An operand as the general interpreter wants it.
     pub fn object(&self, v: u64) -> Object {
         match self.val(v) {
@@ -533,6 +551,14 @@ struct Reader<'a> {
     part: Option<Pos>,
 }
 
+/// Makes room for `n` in `v`, which holds nothing, and for some more: pieces are not all as long, and
+/// room that grows a little with each one is moved every time, with all it used to hold.
+fn make_room<T>(v: &mut Vec<T>, n: usize) {
+    if v.capacity() < n {
+        *v = Vec::with_capacity(n + n / 4);
+    }
+}
+
 impl<'a> Reader<'a> {
     fn new(code: &'a mut Code, d: &'a [u8], first: bool, last: bool) -> Reader<'a> {
         code.clear();
@@ -540,8 +566,8 @@ impl<'a> Reader<'a> {
         code.end = p;
         // What a piece full of numbers takes. Room that is not used is not touched, and growing it is
         // dearer than asking for it.
-        code.vals.reserve(d.len() / 4);
-        code.ops.reserve(d.len() / 6);
+        make_room(&mut code.vals, d.len() / 4);
+        make_room(&mut code.ops, d.len() / 6);
         Reader {
             code,
             d,

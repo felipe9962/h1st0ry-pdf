@@ -6,7 +6,7 @@
 //! ([`direct`]). Everything else goes through [`bands`], which sorts the chains in horizontal bands.
 
 use super::area::{greater, lesser};
-use super::bands::{DenseScratch, MAX_EVENTS, SSAA_CHUNK_ROWS, SSAA_HUGE_SHAPE, SSAA_MAX_W, SSAA_MIN_CHAINS, Strip, bands, ssaa_chunk};
+use super::bands::{DenseScratch, Heights, MAX_HEIGHTS, SSAA_CHUNK_ROWS, SSAA_HUGE_SHAPE, SSAA_MAX_W, SSAA_MIN_CHAINS, Strip, bands, ssaa_chunk};
 use super::direct::{direct, glide, sort_cuts};
 use crate::cov::Cov;
 use crate::geom::IRect;
@@ -127,7 +127,6 @@ pub struct Scratch {
     pub(super) strips: Vec<Strip>,
     /// Points of the strips.
     pub(super) verts: Vec<[f64; 2]>,
-    pub(super) events: Vec<f64>,
     pub(super) keys: Vec<u64>,
     pub(super) keys_tmp: Vec<u64>,
     /// x of every strip at the top and bottom of the current band (crossing test).
@@ -242,6 +241,14 @@ fn cut_row(cx: &Ctx, ws: &mut Scratch, y: f64) -> u32 {
     events
 }
 
+/// Whether the chains of the row start and end at few enough heights for it to be cut at each of
+/// them, which is what [`bands`] goes by.
+fn few_heights(cx: &Ctx, cuts: &[Cut], y: f64) -> bool {
+    let yn = y + 1.0;
+    let mut heights = Heights::new(cuts.len());
+    cuts.iter().all(|c| heights.add(c.t, y, yn) && heights.add(cx.chains[c.id as usize >> 1].bot, y, yn))
+}
+
 /// Collects the points of the row for [`bands`] from the cuts.
 fn strips_of_cuts(cx: &Ctx, ws: &mut Scratch, y: f64) {
     ws.strips.clear();
@@ -255,17 +262,14 @@ fn strips_of_cuts(cx: &Ctx, ws: &mut Scratch, y: f64) {
 }
 
 /// Collects the points of the row for [`bands`] and moves every live chain on to the next row,
-/// without working out the `slope` and `x` there. Returns how many of them start or end inside
-/// the row.
-fn strips_of_live(cx: &Ctx, ws: &mut Scratch, y: f64) -> u32 {
+/// without working out the `slope` and `x` there.
+fn strips_of_live(cx: &Ctx, ws: &mut Scratch, y: f64) {
     let yn = y + 1.0;
-    let mut events = 0;
     ws.strips.clear();
     ws.verts.clear();
     for l in &mut ws.live {
         let v0 = ws.verts.len() as u32;
         let top = if l.p[1] > y { l.p[1] } else { f64::NEG_INFINITY };
-        events += (l.p[1] > y) as u32 + (l.bot < yn) as u32;
         ws.verts.extend([l.p, l.q]);
         if l.q[1] <= yn {
             while l.q[1] < yn && l.q[1] < l.bot {
@@ -278,7 +282,6 @@ fn strips_of_live(cx: &Ctx, ws: &mut Scratch, y: f64) -> u32 {
         }
         ws.strips.push(Strip { top, bot: l.bot, v0, v1: ws.verts.len() as u32, id: l.id });
     }
-    events
 }
 
 /// Rasterises rows `y0..y1` into `ws.out` (exactly that many rows come out).
@@ -396,7 +399,9 @@ pub(super) fn rows(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
             }
             let events = cut_row(cx, ws, yf);
             let mut done = false;
-            if events <= MAX_EVENTS {
+            // Only rows that the bands would paint exactly as well: which way a row goes must not
+            // show.
+            if events as usize <= MAX_HEIGHTS || few_heights(cx, &ws.cuts, yf) {
                 let sorted = sort_cuts(ws);
                 done = direct(cx, ws, yf);
                 if !done {
@@ -422,7 +427,7 @@ pub(super) fn rows(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
                     ws.cuts.sort_unstable_by_key(|c| c.id);
                 }
                 strips_of_cuts(cx, ws, yf);
-                bands(cx, ws, yf, events);
+                bands(cx, ws, yf);
             }
         } else {
             wait = wait.saturating_sub(1);
@@ -430,9 +435,9 @@ pub(super) fn rows(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
                 ws.live.sort_unstable_by_key(|l| l.id);
                 moved = false;
             }
-            let events = strips_of_live(cx, ws, yf);
+            strips_of_live(cx, ws, yf);
             stale = true;
-            bands(cx, ws, yf, events);
+            bands(cx, ws, yf);
         }
         ws.out.end_row();
         y += 1;

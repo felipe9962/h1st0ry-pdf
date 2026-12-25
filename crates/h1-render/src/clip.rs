@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 
 use h1_core::cov::{Cov, Span};
 use h1_core::geom::{IRect, Matrix, Point, Rect};
@@ -288,6 +289,92 @@ pub(crate) struct ClipNode {
     /// Cumulative bytes of this node and its unbaked ancestors.
     pub(crate) chain_bytes: usize,
     pub(crate) shape: ClipShape,
+    /// What [`ClipNode::cover`] has worked out: the squares of [`TILE`] pixels of `rect`, row by row.
+    cover: OnceLock<Box<[OnceLock<Tile>]>>,
+}
+
+/// The side of the squares of pixels in which the cover of a clip is worked out.
+const TILE: u32 = 32;
+
+/// What a clip of one shape lets through in a square of pixels.
+#[derive(Debug)]
+enum Tile {
+    Nothing,
+    All,
+    /// The part of each pixel, in 255ths, row by row.
+    Part(Box<[u8]>),
+}
+
+thread_local! {
+    /// The rasteriser of the covers this thread works out.
+    static COVER: std::cell::RefCell<Raster> = std::cell::RefCell::new(Raster::new());
+}
+
+impl ClipNode {
+    /// The part of the pixel that a clip of one shape lets through, in 255ths: for the paint that is
+    /// laid pixel by pixel. It is worked out a square of pixels at a time, the first time one of them
+    /// is asked for, and once for all the threads: a clip under which one small mark is made costs
+    /// what the pixels around the mark do, and one under which millions are made, what the page does
+    /// once.
+    #[inline]
+    pub(crate) fn cover(&self, x: i32, y: i32) -> u8 {
+        debug_assert!(!self.nested);
+        let r = &self.rect;
+        if x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 {
+            return 0;
+        }
+        let (x, y) = ((x - r.x0) as u32, (y - r.y0) as u32);
+        let across = (r.width() as u32).div_ceil(TILE);
+        let tiles = self.cover.get_or_init(|| (0..across * (r.height() as u32).div_ceil(TILE)).map(|_| OnceLock::new()).collect());
+        match tiles[(y / TILE * across + x / TILE) as usize].get_or_init(|| self.cover_tile(x / TILE, y / TILE)) {
+            Tile::Nothing => 0,
+            Tile::All => 255,
+            Tile::Part(t) => t[(y % TILE * TILE + x % TILE) as usize],
+        }
+    }
+
+    #[cold]
+    fn cover_tile(&self, i: u32, j: u32) -> Tile {
+        let r = &self.rect;
+        let (x0, y0) = (r.x0 + (i * TILE) as i32, r.y0 + (j * TILE) as i32);
+        let lim = IRect { x0, y0, x1: (x0 + TILE as i32).min(r.x1), y1: (y0 + TILE as i32).min(r.y1) };
+        let mut out = vec![0u8; (TILE * TILE) as usize].into_boxed_slice();
+        let cov = COVER.with(|raster| eval_single_cov(&self.shape, lim, &mut raster.borrow_mut()));
+        // How many of its pixels are let through whole.
+        let mut whole = 0;
+        let mut any = false;
+        cov.for_each(&mut |y, x0, x1, span| {
+            if y < lim.y0 || y >= lim.y1 {
+                return;
+            }
+            let (a, b) = (x0.max(lim.x0), x1.min(lim.x1));
+            if a >= b {
+                return;
+            }
+            let row = &mut out[(y - lim.y0) as usize * TILE as usize..][(a - lim.x0) as usize..(b - lim.x0) as usize];
+            match span {
+                Span::Solid => {
+                    row.fill(255);
+                    whole += b - a;
+                    any = true;
+                }
+                Span::Aa(v) => {
+                    for (o, c) in row.iter_mut().zip(&v[(a - x0) as usize..]) {
+                        *o = (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        whole += (*o == 255) as i32;
+                        any |= *o != 0;
+                    }
+                }
+            }
+        });
+        if !any {
+            Tile::Nothing
+        } else if whole == lim.width() * lim.height() {
+            Tile::All
+        } else {
+            Tile::Part(out)
+        }
+    }
 }
 
 impl Drop for ClipNode {
@@ -302,6 +389,10 @@ impl Drop for ClipNode {
         }
     }
 }
+
+/// The side of a clipping rectangle this close to the edge of a pixel, in pixels, is taken to be on
+/// it: nothing that shows depends on it.
+const SNAP: f64 = 1.0 / 65536.0;
 
 /// A clip region: a device rectangle, optionally refined by a lazy chain of shapes inside it.
 #[derive(Clone, Debug)]
@@ -324,6 +415,26 @@ impl Clip {
     #[inline]
     pub fn is_rect(&self) -> bool {
         self.mask.is_none()
+    }
+
+    /// Whether the other is this clip: its rectangle and its very mask.
+    #[inline]
+    pub fn same(&self, other: &Clip) -> bool {
+        self.rect == other.rect
+            && match (&self.mask, &other.mask) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+
+    /// The coverage over `lim` of a clip made of one shape, as [`Clip::eval_cov`] gives it: `None`
+    /// for a rectangle of whole pixels. Not for a clip that [`Clip::is_nested`].
+    pub(crate) fn lone_cov(&self, lim: IRect, raster: &mut Raster) -> Option<Cov> {
+        let node = self.mask.as_ref()?;
+        debug_assert!(!node.nested);
+        let lim = lim.intersect(&self.rect);
+        Some(if lim.is_empty() { Cov::new(lim.y0) } else { eval_single_cov(&node.shape, lim, raster) })
     }
 
     /// True when this clip represents an intersection of two or more non-rect shapes (or a baked 8×8 mask).
@@ -372,6 +483,9 @@ impl Clip {
             }
             m => (m, own, None),
         };
+        // A side that misses the edge of a pixel by what is lost in the sums is on it: a box that is
+        // the page, or a cell of whole pixels, placed with numbers a million times larger.
+        let r = r.map(|v| if (v - v.round()).abs() < SNAP { v.round() } else { v });
         let [cx0, cy0, cx1, cy1] = r;
         if !(cx0 < cx1 && cy0 < cy1) {
             return Clip::rect(IRect::EMPTY);
@@ -469,7 +583,7 @@ impl Clip {
             None => (1, matches!(shape, ClipShape::Bit(_)), bytes),
             Some(p) => (p.depth + 1, true, p.chain_bytes.saturating_add(bytes)),
         };
-        let node = Arc::new(ClipNode { parent: self.mask.clone(), depth, nested, rect, bytes, chain_bytes, shape });
+        let node = Arc::new(ClipNode { parent: self.mask.clone(), depth, nested, rect, bytes, chain_bytes, shape, cover: OnceLock::new() });
         if depth >= MAX_CLIP_DEPTH || chain_bytes >= MAX_CLIP_BYTES {
             return bake_clip(rect, &node);
         }
@@ -872,6 +986,7 @@ fn bake_clip(rect: IRect, node: &Arc<ClipNode>) -> Clip {
         bytes,
         chain_bytes: bytes,
         shape: ClipShape::Bit(Arc::new(all)),
+        cover: OnceLock::new(),
     });
     Clip { rect: b, mask: Some(baked) }
 }

@@ -15,6 +15,7 @@ use h1_core::raster::{Raster, Shape};
 
 pub use crate::clip::Clip;
 use crate::clip::{ClipNode, ClipWork, Marks};
+use crate::seam::{Edge, Seams};
 use crate::tape::{Dab, Painted, Tape};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -230,6 +231,8 @@ pub enum Source<'a> {
 /// rasterised a few rows at a time.
 pub enum Mask {
     Cov(Cov),
+    /// Coverage of something that shares no border with anything: letters.
+    Lone(Cov),
     Shape(Shape),
 }
 
@@ -240,7 +243,7 @@ impl Mask {
 
     pub fn is_empty(&self) -> bool {
         match self {
-            Mask::Cov(c) => c.is_empty(),
+            Mask::Cov(c) | Mask::Lone(c) => c.is_empty(),
             Mask::Shape(_) => false,
         }
     }
@@ -248,7 +251,7 @@ impl Mask {
     /// The pixels it can touch.
     pub fn bounds(&self) -> IRect {
         match self {
-            Mask::Cov(c) => c.bounds(),
+            Mask::Cov(c) | Mask::Lone(c) => c.bounds(),
             Mask::Shape(s) => s.bounds(),
         }
     }
@@ -321,8 +324,8 @@ pub(crate) struct Probe {
     x0: i32,
     y0: i32,
     w: usize,
-    /// For every pixel of the watched rows: an edge has crossed it since something last
-    /// covered it whole.
+    /// For every pixel of the watched rows, one if an edge has crossed it since something last
+    /// covered it whole, and two more if that was so already before the last edge.
     marks: Vec<u8>,
     /// Edges that landed on a pixel that had one.
     met: u64,
@@ -350,16 +353,44 @@ impl Probe {
             Span::Aa(v) => {
                 let mut met = 0;
                 for (m, &c) in m.iter_mut().zip(*v) {
-                    if EDGE.contains(&c) {
-                        met += *m as u64;
-                        *m = 1;
-                    } else if covers && c >= EDGE.end {
-                        *m = 0;
-                    }
+                    met += Probe::edge(m, c, covers);
                 }
                 self.met += met;
             }
         }
+    }
+
+    /// A pixel whose mark is `m` has been covered by `c`: whether two edges have met on it.
+    #[inline(always)]
+    fn edge(m: &mut u8, c: f32, covers: bool) -> u64 {
+        if EDGE.contains(&c) {
+            let met = *m & 1;
+            *m = met << 1 | 1;
+            return met as u64;
+        }
+        if covers && c >= EDGE.end {
+            *m = 0;
+        }
+        0
+    }
+
+    /// Lays an edge on row `y` as [`Seams::lay`] does. The two sides of a border do not meet as
+    /// others do, and what they leave is as even as it was if they are alike.
+    fn lay<const BEHIND: bool>(this: Option<&mut Probe>, seams: &mut Seams, e: &Edge<'_>, from: usize, to: usize, px: &mut [f32], covers: bool) {
+        let Some(this) = this else { return seams.lay::<BEHIND>(e, from, to, px, |_, _, _| {}) };
+        let at = ((e.y - this.y0) >> 3) as usize * this.w + (e.x0 - this.x0) as usize;
+        let marks = this.marks.get_mut(at + from..at + to).unwrap_or(&mut []);
+        let mut met = 0;
+        seams.lay::<BEHIND>(e, from, to, px, |i, c, closed| {
+            let Some(m) = marks.get_mut(i) else { return };
+            match closed {
+                None => met += Probe::edge(m, c, covers),
+                Some(true) if covers => *m = 0,
+                Some(true) => *m >>= 1,
+                Some(false) => {}
+            }
+        });
+        this.met += met;
     }
 }
 
@@ -386,6 +417,10 @@ pub struct Canvas {
     /// Last evaluated clip mask on a direct (non-taping) canvas, to avoid re-rasterising it.
     clip_cache: Option<(Arc<ClipNode>, IRect, Arc<Cov>)>,
     clip_marks: Marks,
+    /// The edges of the shapes painted on the top layer of a canvas that paints at once, and which
+    /// layer that is: how many there are, and where.
+    seams: Option<Box<Seams>>,
+    seams_on: (usize, IRect),
     /// When set, nothing is painted here: the operations go to the tape, which paints them
     /// later band by band.
     tape: Option<Box<Tape>>,
@@ -396,13 +431,13 @@ impl Canvas {
     pub fn new(w: i32, h: i32) -> Canvas {
         let mut base = Layer::new(IRect { x0: 0, y0: 0, x1: w, y1: h });
         base.px.fill(1.0);
-        Canvas { layers: vec![base], scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), tape: None }
+        Canvas { layers: vec![base], scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: None }
     }
 
     /// A white page of `w × h` pixels whose paint is recorded and rendered by
     /// [`Canvas::into_rgb8`], in bands and on every thread.
     pub fn recording(w: i32, h: i32) -> Canvas {
-        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), tape: Some(Box::new(Tape::new(w, h))) }
+        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: Some(Box::new(Tape::new(w, h))) }
     }
 
     /// True when paint is being recorded instead of applied.
@@ -428,7 +463,7 @@ impl Canvas {
 
     /// A canvas that records what is painted on it.
     pub fn taped(tape: Tape) -> Canvas {
-        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), tape: Some(Box::new(tape)) }
+        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: Some(Box::new(tape)) }
     }
 
     /// Whether [`Canvas::dabbing`] gives a tape.
@@ -437,10 +472,12 @@ impl Canvas {
         self.tape.as_deref().is_some_and(|t| t.plain())
     }
 
-    /// The tape, while single-pixel dabs can stand for paint: recording, and outside any group.
+    /// The tape, while single-pixel dabs can stand for paint under `clip`: recording, outside any
+    /// group, and the clip one shape at most. The dabs laid on it are under that clip.
     #[inline]
-    pub fn dabbing(&mut self) -> Option<&mut Tape> {
-        self.tape.as_deref_mut().filter(|t| t.plain())
+    pub fn dabbing(&mut self, clip: &Clip) -> Option<&mut Tape> {
+        let t = self.tape.as_deref_mut()?;
+        (t.plain() && t.under(clip)).then_some(t)
     }
 
     /// Makes this an opaque white canvas over `rect`, keeping its buffers.
@@ -458,6 +495,7 @@ impl Canvas {
         self.behind = None;
         self.clip_cache = None;
         self.clip_marks.clear();
+        self.part_seams();
     }
 
     /// Watches the canvas as it is now for edges that meet (see [`Probe`]).
@@ -508,7 +546,7 @@ impl Canvas {
 
     /// A canvas whose bottom layer is transparent (pattern cells, masks).
     pub fn transparent(rect: IRect) -> Canvas {
-        Canvas { layers: vec![Layer::new(rect)], scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), tape: None }
+        Canvas { layers: vec![Layer::new(rect)], scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: None }
     }
 
     /// Evaluates `clip` over `lim` on a direct (non-taping) canvas, caching the last mask.
@@ -616,14 +654,47 @@ impl Canvas {
     /// Paints a mask through the clip.
     pub fn fill_mask(&mut self, m: Mask, clip: &Clip, p: &Paint<'_>) {
         match (&mut self.tape, m) {
-            (Some(t), Mask::Cov(c)) => t.fill(Arc::new(c), clip, p),
+            (Some(t), Mask::Cov(c) | Mask::Lone(c)) => t.fill(Arc::new(c), clip, p),
             (Some(t), Mask::Shape(s)) => t.shape(s, clip, p),
-            (None, Mask::Cov(c)) => self.fill(&c, clip, p),
+            (None, Mask::Cov(c)) => self.fill_seamed(&c, clip, p),
+            (None, Mask::Lone(c)) => self.fill(&c, clip, p),
             (None, Mask::Shape(s)) => {
                 let b = s.bounds();
                 let c = s.rows(&mut h1_core::raster::Scratch::default(), b.y0, b.y1);
-                self.fill(&c, clip, p);
+                if s.lone { self.fill(&c, clip, p) } else { self.fill_seamed(&c, clip, p) }
             }
+        }
+    }
+
+    /// [`Canvas::fill`] of a shape that may have a border in common with others, on a canvas that
+    /// paints at once: what a tape does band by band (see [`Canvas::fill_beside`]).
+    fn fill_seamed(&mut self, cov: &Cov, clip: &Clip, p: &Paint<'_>) {
+        debug_assert!(self.tape.is_none());
+        if cov.is_empty() || p.alpha <= 0.0 && !self.top().knockout {
+            return;
+        }
+        let top = self.top().rect;
+        let lim = top.intersect(&clip.rect);
+        if lim.is_empty() {
+            return;
+        }
+        let resolved = self.resolve_clip(clip, lim);
+        let mut seams = self.seams.take().unwrap_or_default();
+        let on = (self.layers.len(), top);
+        if self.seams_on != on {
+            self.seams_on = on;
+            seams.begin(top);
+        }
+        let bounds = IRect { x0: lim.x0, y0: cov.y0, x1: lim.x1, y1: cov.y1() };
+        self.fill_beside(cov, clip.rect, resolved.as_deref(), p, &mut seams, bounds);
+        self.seams = Some(seams);
+    }
+
+    /// Forgets the edges of the shapes painted so far: the layer painted on is another.
+    #[inline]
+    fn part_seams(&mut self) {
+        if let Some(s) = &mut self.seams {
+            s.renew();
         }
     }
 
@@ -640,7 +711,7 @@ impl Canvas {
             return self.fill_mask(fill, clip, pf);
         }
         let cov = |m: Mask| match m {
-            Mask::Cov(c) => c,
+            Mask::Cov(c) | Mask::Lone(c) => c,
             Mask::Shape(s) => {
                 let b = s.bounds();
                 s.rows(&mut h1_core::raster::Scratch::default(), b.y0, b.y1)
@@ -783,6 +854,81 @@ impl Canvas {
         }
     }
 
+    /// [`Canvas::fill_with_cov`] of a shape, given the pixels it can touch, that may have a border
+    /// in common with others: `seams` holds their edges.
+    pub(crate) fn fill_beside(&mut self, cov: &Cov, clip_rect: IRect, clip_cov: Option<&Cov>, p: &Paint<'_>, seams: &mut Seams, bounds: IRect) {
+        debug_assert!(self.tape.is_none());
+        // Only the edges of the shape count: those of the clip are the same for all that is inside.
+        let plain = p.blend == Blend::Normal && p.smask.is_none() && !cov.is_solid();
+        let top = self.top();
+        let rgb = match p.src {
+            Source::Solid(c) if plain && p.alpha > 0.0 && !top.knockout && top.ga.is_none() => c,
+            _ => return self.fill_with_cov(cov, clip_rect, clip_cov, p),
+        };
+        let Canvas { layers, probe, behind, .. } = self;
+        let layer = layers.last_mut().unwrap();
+        let lim = layer.rect.intersect(&clip_rect);
+        let covers = p.alpha >= 1.0;
+        // Paint this faint leaves no edge worth the name.
+        let mut watch = if p.alpha >= 0.1 { probe.as_mut() } else { None };
+        let mut tmp: Vec<f32> = Vec::new();
+        let coat = seams.coat(rgb, p.alpha);
+        for y in cov.y0.max(lim.y0)..cov.y1().min(lim.y1) {
+            let mut open = match behind.as_mut() {
+                Some(b) => Some((&mut b.open[(y - b.y0) as usize], &mut b.left)),
+                None => None,
+            };
+            if open.as_ref().is_some_and(|(row, _)| row.is_empty()) {
+                continue;
+            }
+            let mut probe = if watched(y) { watch.as_deref_mut() } else { None };
+            let coat = coat.on(y, bounds);
+            // Where the last stretch that is covered whole ends.
+            let mut whole = i32::MIN;
+            let mut emit = |x0: i32, x1: i32, s: Span<'_>| {
+                let (cx0, cx1) = (x0.max(lim.x0), x1.min(lim.x1));
+                if cx0 >= cx1 {
+                    return;
+                }
+                let Span::Aa(v) = s else {
+                    whole = cx1;
+                    if let Some((row, left)) = &mut open {
+                        if !row.is_empty() {
+                            span_behind(layer, row, y, cx0, cx1, s, rgb, p.alpha, probe.as_deref_mut());
+                            **left -= row.is_empty() as usize;
+                        }
+                        return;
+                    }
+                    if let Some(pr) = &mut probe {
+                        pr.note(y, cx0, cx1, &s, covers);
+                    }
+                    return span_solid_normal(layer, y, cx0, cx1, s, rgb, p.alpha);
+                };
+                // What lies outside the clip is not known.
+                let before = if whole == cx0 { Some(1.0) } else { (cx0 > lim.x0).then_some(0.0) };
+                let e = Edge { y, x0: cx0, cov: &v[(cx0 - x0) as usize..(cx1 - x0) as usize], before, coat };
+                let o = layer.offset(cx0, y);
+                let px = &mut layer.px[o..o + e.cov.len() * 4];
+                let Some((row, _)) = &open else {
+                    return Probe::lay::<false>(probe.as_deref_mut(), seams, &e, 0, e.cov.len(), px, covers);
+                };
+                for &(a, b) in &row[row.partition_point(|iv| iv.1 <= cx0)..] {
+                    if a >= cx1 {
+                        break;
+                    }
+                    let (a, b) = ((a.max(cx0) - cx0) as usize, (b.min(cx1) - cx0) as usize);
+                    Probe::lay::<true>(probe.as_deref_mut(), seams, &e, a, b, &mut px[a * 4..b * 4], false);
+                }
+            };
+            let runs = cov.row(y);
+            match clip_cov {
+                None => runs.iter().for_each(|r| emit(r.x0, r.x1, cov.span(r))),
+                Some(c) if !runs.is_empty() && !c.row(y).is_empty() => Cov::intersect_row(cov, runs, c, c.row(y), &mut tmp, &mut emit),
+                Some(_) => {}
+            }
+        }
+    }
+
     /// Paints the whole clip region.
     pub fn fill_clip(&mut self, clip: &Clip, p: &Paint<'_>) {
         if let Some(t) = &mut self.tape {
@@ -826,6 +972,7 @@ impl Canvas {
             t.push(rect, isolated, knockout, track_alpha);
             return;
         }
+        self.part_seams();
         let parent = self.layers.last().unwrap();
         let rect = rect.intersect(&parent.rect);
         let rect = if rect.is_empty() { IRect { x0: parent.rect.x0, y0: parent.rect.y0, x1: parent.rect.x0, y1: parent.rect.y0 } } else { rect };
@@ -872,6 +1019,7 @@ impl Canvas {
         if self.layers.len() < 2 {
             return;
         }
+        self.part_seams();
         let child = self.layers.pop().unwrap();
         self.draw_layer(&child, clip, alpha, blend, smask.map(|m| &**m));
     }
@@ -1052,7 +1200,7 @@ pub fn rgb8(px: &[f32], out: &mut [u8]) {
 }
 
 /// Normal blending of a constant colour: the hot path.
-#[inline]
+#[inline(always)]
 fn span_solid_normal(layer: &mut Layer, y: i32, x0: i32, x1: i32, s: Span<'_>, rgb: [f32; 3], alpha: f32) {
     let o = layer.offset(x0, y);
     let n = (x1 - x0) as usize;
@@ -1087,6 +1235,7 @@ fn span_solid_normal(layer: &mut Layer, y: i32, x0: i32, x1: i32, s: Span<'_>, r
 
 /// Lays a span behind what the layer holds, in the stretches of the row still `open`, and takes
 /// out of them what it leaves opaque.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn span_behind(layer: &mut Layer, open: &mut Vec<(i32, i32)>, y: i32, x0: i32, x1: i32, s: Span<'_>, rgb: [f32; 3], alpha: f32, mut probe: Option<&mut Probe>) {
     let src = [rgb[0], rgb[1], rgb[2], 1.0];

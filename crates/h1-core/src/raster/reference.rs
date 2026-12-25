@@ -343,9 +343,11 @@ impl Shape {
     }
 }
 
-/// A row with more chain ends than this inside it is sampled on uniform lines instead of being
-/// cut at every chain end.
-const MAX_EVENTS: usize = 32;
+/// A row of more than [`FEW_STRIPS`] chains that start or end at more heights than this is sampled
+/// on uniform bands instead of being cut at each of them.
+const MAX_HEIGHTS: usize = 32;
+/// A row of no more chains than this is cut at every height.
+const FEW_STRIPS: usize = 64;
 
 /// Scratch space of one thread.
 #[derive(Default)]
@@ -418,7 +420,6 @@ fn rows_cov(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) -> Cov {
         // Heights inside the row where a chain starts or ends: between two of them the set of
         // chains is constant and the sweep is exact (as long as they do not cross).
         ws.events.clear();
-        let mut dense = false;
         for a in &ws.active {
             let c = &chains[a.chain as usize];
             let (top, bot) = (pts[c.start as usize][1], pts[c.end as usize][1]);
@@ -428,11 +429,10 @@ fn rows_cov(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) -> Cov {
             if bot > yf && bot < yf + 1.0 {
                 ws.events.push(bot);
             }
-            if ws.events.len() > MAX_EVENTS {
-                dense = true;
-                break;
-            }
         }
+        ws.events.sort_unstable_by(f64::total_cmp);
+        ws.events.dedup();
+        let dense = na > FEW_STRIPS && ws.events.len() > MAX_HEIGHTS;
         // How often a band whose chains cross may be halved.
         let levels = if na <= 64 {
             3
@@ -446,6 +446,10 @@ fn rows_cov(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) -> Cov {
         if dense || cx.bands != 0 {
             let nb = if cx.bands != 0 {
                 cx.bands
+            } else if na <= 512 {
+                32
+            } else if na <= 2048 {
+                16
             } else {
                 8
             };
@@ -458,8 +462,7 @@ fn rows_cov(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) -> Cov {
         } else if ws.events.is_empty() {
             band(cx, ws, yf, yf + 1.0, levels, false);
         } else {
-            let mut ev = std::mem::take(&mut ws.events);
-            ev.sort_unstable_by(f64::total_cmp);
+            let ev = std::mem::take(&mut ws.events);
             let mut ya = yf;
             for &e in ev.iter().chain(std::iter::once(&(yf + 1.0))) {
                 if e - ya > 1e-9 {

@@ -6,11 +6,20 @@ use super::area::{acc_line, cell, greater, lesser, mark, x_at};
 use super::sweep::{Ctx, REACH, Scratch};
 use crate::cov::EPS;
 
-/// A row with more chain ends than this inside it is sampled on uniform bands instead of being
-/// cut at every chain end.
-pub(super) const MAX_EVENTS: u32 = 32;
-/// Bands of such a row.
-const DENSE_BANDS: u32 = 8;
+/// A row of more than [`FEW_STRIPS`] chains that start or end at more heights than this is sampled
+/// on uniform bands instead of being cut at each of them.
+pub(super) const MAX_HEIGHTS: usize = 32;
+/// A row of no more chains than this is cut at every height.
+pub(super) const FEW_STRIPS: usize = 64;
+
+/// Bands of a sampled row of so many chains: the work of a row stays within bounds.
+fn dense_bands(strips: usize) -> u32 {
+    match strips {
+        0..=512 => 32,
+        513..=2048 => 16,
+        _ => 8,
+    }
+}
 /// Max row width for the dense subpixel winding buffer.
 pub(super) const SSAA_MAX_W: usize = 4096;
 /// Active-chain threshold above which a crossing region switches from exact-x sorting (`O(N log N)`)
@@ -33,6 +42,40 @@ pub(super) struct Strip {
     pub v1: u32,
     /// Position of the chain times two, plus one for a chain that runs upwards.
     pub id: u32,
+}
+
+/// The heights inside a row at which chains start or end, in order, while they are few.
+pub(super) struct Heights {
+    n: usize,
+    most: usize,
+    y: [f64; 2 * FEW_STRIPS],
+}
+
+impl Heights {
+    /// For a row of so many chains.
+    pub(super) fn new(strips: usize) -> Heights {
+        let most = if strips <= FEW_STRIPS { 2 * FEW_STRIPS } else { MAX_HEIGHTS };
+        Heights { n: 0, most, y: [0.0; 2 * FEW_STRIPS] }
+    }
+
+    /// Takes a chain end, if it lies inside the row `y..yn`. False once there are too many.
+    #[inline]
+    pub(super) fn add(&mut self, e: f64, y: f64, yn: f64) -> bool {
+        if !(e > y && e < yn) {
+            return true;
+        }
+        let i = self.y[..self.n].partition_point(|&v| v < e);
+        if i < self.n && self.y[i] == e {
+            return true;
+        }
+        if self.n == self.most {
+            return false;
+        }
+        self.y.copy_within(i..self.n, i + 1);
+        self.y[i] = e;
+        self.n += 1;
+        true
+    }
 }
 
 /// A partial-chunk straight edge in fixed point for [`ssaa_chunk`].
@@ -77,11 +120,12 @@ pub(super) struct DenseScratch {
 
 /// Paints the row from [`Scratch::strips`], which holds the chains in their original order. The row
 /// is cut at the heights where a chain starts or ends, and bands whose chains cross are halved a
-/// few times; rows with very many ends are sampled on uniform bands.
-pub(super) fn bands(cx: &Ctx, ws: &mut Scratch, y: f64, events: u32) {
+/// few times; rows of many chains with ends at very many heights are sampled on uniform bands.
+pub(super) fn bands(cx: &Ctx, ws: &mut Scratch, y: f64) {
     let yn = y + 1.0;
-    if events > MAX_EVENTS || cx.bands != 0 {
-        let nb = if cx.bands != 0 { cx.bands } else { DENSE_BANDS };
+    let mut heights = Heights::new(ws.strips.len());
+    if cx.bands != 0 || !ws.strips.iter().all(|s| heights.add(s.top, y, yn) && heights.add(s.bot, y, yn)) {
+        let nb = if cx.bands != 0 { cx.bands } else { dense_bands(ws.strips.len()) };
         let h = 1.0 / nb as f64;
         for sb in 0..nb {
             let ya = y + sb as f64 * h;
@@ -98,16 +142,8 @@ pub(super) fn bands(cx: &Ctx, ws: &mut Scratch, y: f64, events: u32) {
         };
         // Between two of these heights the set of chains is constant and the sweep is exact (as
         // long as they do not cross).
-        let mut ev = std::mem::take(&mut ws.events);
-        ev.clear();
-        if events > 0 {
-            for s in &ws.strips {
-                ev.extend([s.top, s.bot].into_iter().filter(|&e| e > y && e < yn));
-            }
-            ev.sort_unstable_by(f64::total_cmp);
-        }
         let mut ya = y;
-        for &e in &ev {
+        for &e in &heights.y[..heights.n] {
             if e - ya > 1e-9 {
                 band(cx, ws, ya, e, levels, false);
                 ya = e;
@@ -116,7 +152,6 @@ pub(super) fn bands(cx: &Ctx, ws: &mut Scratch, y: f64, events: u32) {
         if yn > ya {
             band(cx, ws, ya, yn, levels, false);
         }
-        ws.events = ev;
     }
     // Turn the accumulated row into runs.
     let w = cx.clip.width() as usize;

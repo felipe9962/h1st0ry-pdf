@@ -299,6 +299,12 @@ impl Cov {
         }
     }
 
+    /// True when no pixel is covered in part.
+    #[inline]
+    pub fn is_solid(&self) -> bool {
+        self.aa_slice().is_empty()
+    }
+
     /// True when the mask is exactly one solid rectangle.
     pub fn as_rect(&self) -> Option<IRect> {
         if self.is_empty() || !self.aa_slice().is_empty() {

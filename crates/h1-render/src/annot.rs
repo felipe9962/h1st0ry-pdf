@@ -107,6 +107,7 @@ impl Interp<'_> {
         let form = Arc::new(Form {
             key: self.cache.fresh_key(),
             content: Arc::from(mark.content.into_bytes()),
+            heavy: None,
             resources: mark.resources,
             matrix: Matrix::IDENTITY,
             bbox: Rect::INFINITE,

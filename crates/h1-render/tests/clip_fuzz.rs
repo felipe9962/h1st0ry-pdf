@@ -287,8 +287,9 @@ trailer<</Root 1 0 R>>
     renderer.render(0, side, None).unwrap()
 }
 
-/// Opaque fills through at least two shapes that cut each other, which is where every sample is
-/// either in or out.
+/// Opaque paint of all that at least two shapes that cut each other let through, which is where
+/// every sample is either in or out. A shape is painted as one clip more and all it lets through:
+/// painted as a shape its edges are smooth, as under no clip (see `nests.rs`).
 fn solid_scene(seed: u64) -> (String, Vec<Fill>) {
     let mut r = Rng::new(seed);
     let s = SIDE as f64;
@@ -319,7 +320,8 @@ fn solid_scene(seed: u64) -> (String, Vec<Fill>) {
         seen.push(o.clone());
         let c = [r.below(11) as f32 / 10.0, r.below(11) as f32 / 10.0, r.below(11) as f32 / 10.0];
         let rgb = format!("{} {} {} rg ", c[0], c[1], c[2]);
-        let (w, f) = if o.even_odd { ("W*", "f*") } else { ("W", "f") };
+        let w = if o.even_odd { "W*" } else { "W" };
+        let all = format!("-1 -1 {} {} re f", s + 2.0, s + 2.0);
         let it = samples(&o);
         let with = |clips: &[Rc<Vec<u8>>]| clips.iter().chain([&it]).cloned().collect();
         match r.below(12) {
@@ -327,9 +329,9 @@ fn solid_scene(seed: u64) -> (String, Vec<Fill>) {
                 out += &format!("{}{w} n\n", o.ops);
                 clips.push(it);
             }
-            // Clip and paint at once: the paint is not clipped by it.
+            // All of it that the clips let through, and then it is one of them.
             2 => {
-                out += &format!("{rgb}{}{w} {f}\n", o.ops);
+                out += &format!("q {}{w} n {rgb}{all} Q {}{w} n\n", o.ops, o.ops);
                 fills.push(Fill { shapes: with(&clips), rgb: c });
                 clips.push(it);
             }
@@ -342,11 +344,11 @@ fn solid_scene(seed: u64) -> (String, Vec<Fill>) {
                 clips = saved.pop().unwrap();
             }
             8 | 9 => {
-                out += &format!("{rgb}-1 -1 {} {} re f\n", s + 2.0, s + 2.0);
+                out += &format!("{rgb}{all}\n");
                 fills.push(Fill { shapes: clips.clone(), rgb: c });
             }
             _ => {
-                out += &format!("{rgb}{}{f}\n", o.ops);
+                out += &format!("q {}{w} n {rgb}{all} Q\n", o.ops);
                 fills.push(Fill { shapes: with(&clips), rgb: c });
             }
         }

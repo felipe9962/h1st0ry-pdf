@@ -1,5 +1,5 @@
-//! The small and the thin, which are laid pixel by pixel: under a clip of one shape they are what the
-//! clip lets through of them.
+//! The small and the thin, which are laid pixel by pixel: under a clip, of one shape or of a nest of
+//! them, they are what the clip lets through of them.
 
 use std::fmt::Write;
 
@@ -206,5 +206,93 @@ fn one_clip_after_another() {
     }
     for (x, y) in [(50, 50), (50, 20), (25, 47), (42, 60), (58, 75), (95, 50), (10, 40), (40, 40)] {
         assert_eq!(at(x, y).1, [255; 3], "outside, at {x}, {y}");
+    }
+}
+
+/// A diamond around (50, 50) that reaches `r` along the axes.
+fn diamond(r: f64) -> String {
+    format!("50 {} m {} 50 l 50 {} l {} 50 l h ", 50.0 - r, 50.0 + r, 50.0 + r, 50.0 - r)
+}
+
+/// How far inside that diamond a point is.
+fn in_diamond(r: f64, x: f64, y: f64) -> f64 {
+    (r - (x - 50.0).abs() - (y - 50.0).abs()) * 0.5f64.sqrt()
+}
+
+/// A circle of straight sides, `n` of them.
+fn circle(cx: f64, cy: f64, r: f64, n: usize) -> String {
+    let mut c = String::new();
+    for i in 0..n {
+        let a = i as f64 * std::f64::consts::TAU / n as f64;
+        write!(c, "{:.4} {:.4} {} ", cx + r * a.cos(), cy + r * a.sin(), if i == 0 { "m" } else { "l" }).unwrap();
+    }
+    c + "h "
+}
+
+#[test]
+fn under_a_nest_of_two() {
+    for (what, body) in BODIES {
+        let clip = diamond(45.5) + "W n " + &circle(40.0, 50.0, 38.0, 90) + &circle(40.0, 50.0, 12.0, 60) + "W* n";
+        under(what, &body(), &clip, |x, y| {
+            let r = (x - 40.0).hypot(y - 50.0);
+            in_diamond(45.5, x, y).min(38.0 - r).min(r - 12.0)
+        });
+    }
+}
+
+#[test]
+fn under_a_deep_nest() {
+    // More shapes than are worked out one by one: each cuts a little more than the one before.
+    for (what, body) in BODIES {
+        let clip: String = (0..24).map(|i| diamond(68.5 - i as f64) + "W n ").collect();
+        under(what, &body(), &clip, |x, y| in_diamond(45.5, x, y));
+    }
+}
+
+#[test]
+fn under_shapes_of_many_sides() {
+    // Long outlines are worked out a row of the page at a time: alone, and one inside another.
+    for (what, body) in BODIES {
+        let body = body();
+        under(what, &body, &(circle(50.0, 50.0, 44.0, 9000) + "W n"), |x, y| 44.0 - (x - 50.0).hypot(y - 50.0));
+        let clip = circle(50.0, 50.0, 44.0, 9000) + "W n " + &circle(60.0, 50.0, 44.0, 9000) + "W n";
+        under(what, &body, &clip, |x, y| (44.0 - (x - 50.0).hypot(y - 50.0)).min(44.0 - (x - 60.0).hypot(y - 50.0)));
+    }
+}
+
+#[test]
+fn a_nest_that_cuts_nothing_changes_nothing() {
+    // Three shapes that hold the whole page, none of them a rectangle.
+    let around = "-300 -300 m 700 -300 l -300 700 l h W n 50 -400 m 600 50 l 50 500 l -500 50 l h W* n -50 -50 m 150 -60 l 160 150 l 50 170 l -60 150 l h W n";
+    for (what, body) in BODIES {
+        let body = body();
+        let (open, nested) = (render(&body), render(&format!("q {around} {body} Q")));
+        let differ = open.iter().zip(&nested).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "{what}: {differ} pixels are not the same");
+    }
+}
+
+#[test]
+fn the_same_shape_twice_is_one_clip() {
+    // A nest is worked out by samples and one shape by area: they differ where the edge is, and little.
+    for (what, body) in BODIES {
+        let body = body();
+        let one = render(&format!("q {}W n {body} Q", diamond(45.5)));
+        let two = render(&format!("q {}W n {}W n {body} Q", diamond(45.5), diamond(45.5)));
+        let mut seen = 0;
+        for y in 0..100 {
+            for x in 0..100 {
+                let (a, b) = (one[y * 100 + x], two[y * 100 + x]);
+                if in_diamond(45.5, x as f64 + 0.5, 99.5 - y as f64).abs() > 1.5 {
+                    assert_eq!(a, b, "{what}: far from the edge, at {x}, {y}");
+                    seen += (a != [255; 3]) as usize;
+                } else {
+                    for k in 0..3 {
+                        assert!(a[k].abs_diff(b[k]) <= 12, "{what}: on the edge, at {x}, {y}: {a:?} under one and {b:?} under two");
+                    }
+                }
+            }
+        }
+        assert!(seen > 2000, "{what}: {seen} pixels with paint");
     }
 }

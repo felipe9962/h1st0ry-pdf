@@ -472,8 +472,8 @@ impl Canvas {
         self.tape.as_deref().is_some_and(|t| t.plain())
     }
 
-    /// The tape, while single-pixel dabs can stand for paint under `clip`: recording, outside any
-    /// group, and the clip one shape at most. The dabs laid on it are under that clip.
+    /// The tape, while single-pixel dabs can stand for paint under `clip`: recording and outside any
+    /// group. The dabs laid on it are under that clip.
     #[inline]
     pub fn dabbing(&mut self, clip: &Clip) -> Option<&mut Tape> {
         let t = self.tape.as_deref_mut()?;

@@ -4,20 +4,26 @@
 //! `h1_core::pflate` and [`crate::code`]) while this thread runs it, piece by piece, in order. Between
 //! two pieces the usual lexer reads on from where the last one stopped until it stands on a place the
 //! code of the next one knows; from there the code is run, which needs no reading at all.
+//!
+//! How the content is packed makes no difference to who reads it: one long stream or thousands of
+//! short ones, deflated or not, on the page itself or in a form that the page draws
+//! ([`Interp::feed_streams`]).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use h1_core::doc::Document;
 use h1_core::geom::{IRect, Matrix, Point};
-use h1_core::object::{Dict, Name, ObjRef, Object};
+use h1_core::object::{Dict, Name, ObjRef, Object, Stream};
 use h1_core::path::Path;
 use h1_core::pflate::Side;
 use h1_core::raster::FillRule;
 use h1_core::sys::{abreast, pool};
+use h1_core::{filters, inflate, pflate};
 use h1_font::Font;
 
 use super::lod::{HAIR_PART, HAIR_SPLIT, HairInk};
@@ -28,6 +34,18 @@ use crate::code::{self, Code, KEYWORDS, NUMERIC, Pos, REF, Val, op, tokenize_int
 use crate::content::ContentLexer;
 use crate::tape::Tape;
 
+/// Bytes of content, as they are in the file, from which it is read in pieces by every core while
+/// this thread runs it.
+const HEAVY: usize = pflate::WORTH;
+/// Bytes of plain content in each piece that is read ahead by another thread.
+const PIECE: usize = 1 << 19;
+/// Bytes in the file of the short streams that one thread decodes and reads together.
+const BATCH: usize = 1 << 18;
+/// Decoded bytes of such a batch up to which whoever decoded it reads it too, as one piece: more is
+/// read in pieces, by as many threads as there are.
+const BATCH_WHOLE: usize = 8 * PIECE;
+/// How long a thread with nothing to do waits before it asks the fleet again.
+const NAP: Duration = Duration::from_micros(200);
 /// Bytes left over from a piece beyond which they are no longer taken for the operands of one
 /// operator: the rest of the content is then read in one go at the end.
 const MAX_CARRY: usize = 1 << 20;
@@ -129,6 +147,11 @@ struct Snap {
     dev: f64,
     deadline: Option<Instant>,
     tape: Tape,
+    /// The form it is in, if it is in one: how deep, inside which, and the saved states that are
+    /// not its own to restore.
+    depth: usize,
+    active: Vec<usize>,
+    floor: usize,
 }
 
 /// A stretch of code to be run on its own: no operator in it needs what the ones before it painted,
@@ -390,6 +413,9 @@ impl Unit {
         it.res_keep = snap.res_keep;
         it.os = snap.os;
         it.dev = snap.dev;
+        it.depth = snap.depth;
+        it.active = snap.active;
+        it.t.floor = snap.floor;
         it.text.stale = true;
         it.run_ops(&code, &mut Cx::default(), from, to);
         // A unit ends where it began: with no path and outside any text.
@@ -397,6 +423,235 @@ impl Unit {
         let stopped = it.stopped && !it.lost;
         fleet.done_with(code);
         Done { tape: if lost { None } else { it.into_canvas().into_tape() }, lost, stopped }
+    }
+}
+
+/// Whether the content in `streams` is so much that it is worth reading in pieces.
+pub(crate) fn heavy(doc: &Document, streams: &[Arc<Stream>]) -> bool {
+    let mut n = 0usize;
+    streams.iter().any(|s| {
+        n = n.saturating_add(doc.encoded_len(s));
+        n >= HEAVY
+    })
+}
+
+/// The deflated bytes of a stream that are worth inflating by several threads at once.
+fn big<'a>(doc: &'a Document, s: &'a Stream) -> Option<Cow<'a, [u8]>> {
+    if doc.encoded_len(s) < pflate::WORTH {
+        return None;
+    }
+    doc.deflated(s).filter(|z| z.len() >= pflate::WORTH)
+}
+
+/// Content that was decoded, or that is in the file as it is.
+enum Plain<'d> {
+    Made(Vec<u8>),
+    There(&'d [u8]),
+}
+
+impl std::ops::Deref for Plain<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Plain::Made(v) => v,
+            Plain::There(b) => b,
+        }
+    }
+}
+
+/// Runs `f` on this thread while the others do what the fleet is asked for.
+fn serve<R>(fleet: &Fleet<'_>, threads: usize, f: impl FnOnce() -> R) -> R {
+    /// Lets the others go when `f` is over, however it ends.
+    struct Over<'a>(&'a AtomicBool);
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // Fewer threads than wanted will do.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, || {
+                while !over.load(Ordering::Acquire) {
+                    // What is asked of the fleet comes without news.
+                    if !fleet.help() {
+                        std::thread::sleep(NAP);
+                    }
+                }
+            });
+        }
+        let _over = Over(&over);
+        f()
+    })
+}
+
+impl Interp<'_> {
+    /// Runs the content that `streams` hold, one after the other, read by every core ahead of this
+    /// thread: `fleet` is who is asked to. A stream that is deflated into megabytes is inflated by
+    /// several threads at once; the others are decoded each by one, and read in pieces or in batches
+    /// by whether they are long or short. [`Interp::feed_end`] ends it.
+    pub fn feed_streams<'d>(&mut self, feed: &mut Feed<'_, 'd>, fleet: &Fleet<'d>, streams: &[Arc<Stream>]) {
+        let _p = h1_core::prof!("page.feed");
+        let doc = fleet.doc;
+        let threads = abreast();
+        // The streams before one that is inflated so are run while the others begin with it.
+        let mut lead = 0;
+        for (i, s) in streams.iter().enumerate() {
+            let Some(z) = big(doc, s) else { continue };
+            let small = &streams[std::mem::replace(&mut lead, i + 1)..i];
+            // A damaged stream gives what it has, as it does when inflated in one go.
+            pflate::inflate_map_beside(
+                inflate::zlib_body(&z),
+                filters::MAX_DECODED,
+                pflate::Cuts::new(threads),
+                |seq, bytes, piece| {
+                    let _p = h1_core::prof!("feed.tokenize");
+                    let c = fleet.read(&bytes[piece.clone()], seq == 0, false);
+                    (bytes, piece, c)
+                },
+                |piece| {
+                    match piece {
+                        None => self.feed_batches(feed, fleet, small),
+                        Some((bytes, piece, c)) => {
+                            self.feed_code(feed, &bytes[piece], &c);
+                            let _p = h1_core::prof!("feed.spent");
+                            fleet.spent(bytes);
+                            fleet.done_with(c);
+                        }
+                    }
+                    !self.stopped
+                },
+                Some(fleet),
+            );
+            feed.gap();
+        }
+        let rest = &streams[lead..];
+        let mut n = 0usize;
+        if rest.iter().any(|s| {
+            n = n.saturating_add(doc.encoded_len(s));
+            n >= BATCH
+        }) {
+            serve(fleet, threads, || self.feed_batches(feed, fleet, rest));
+        } else {
+            // So little is not worth waking anybody for.
+            for s in rest {
+                if self.stopped {
+                    return;
+                }
+                let _p = h1_core::prof!("feed.small");
+                let bytes = doc.stream_bytes(s);
+                self.feed(feed, &bytes);
+                feed.gap();
+            }
+        }
+    }
+
+    /// Runs streams that are decoded whole, by the threads at work beside, before this one gets
+    /// there. The short ones go in batches, each decoded and read by one thread; one that is long is
+    /// decoded by one and read in pieces by several.
+    fn feed_batches<'d>(&mut self, feed: &mut Feed<'_, 'd>, fleet: &Fleet<'d>, streams: &[Arc<Stream>]) {
+        let _p = h1_core::prof!("feed.small");
+        let doc = fleet.doc;
+        let ahead = 2 * abreast() + 2;
+        let mut next = 0;
+        let mut sent = VecDeque::new();
+        loop {
+            // Those left are not waited for: a page that has to be run again drops all that waits.
+            if self.stopped {
+                return;
+            }
+            while sent.len() < ahead && next < streams.len() {
+                let from = next;
+                let mut n = 0usize;
+                while next < streams.len() && n < BATCH {
+                    n = n.saturating_add(doc.encoded_len(&streams[next]));
+                    next += 1;
+                }
+                let batch = streams[from..next].to_vec();
+                let mut code = fleet.blank();
+                sent.push_back(fleet.send(move || {
+                    // What they hold, with a line feed between one and the next, as
+                    // `Document::page_content` has it.
+                    let bytes = match &batch[..] {
+                        [s] => doc.stored(s).map(Plain::There).unwrap_or_else(|| Plain::Made(doc.stream_bytes(s))),
+                        _ => {
+                            let mut bytes = Vec::new();
+                            for (i, s) in batch.iter().enumerate() {
+                                if i > 0 {
+                                    bytes.push(b'\n');
+                                }
+                                match doc.stored(s) {
+                                    Some(b) => bytes.extend_from_slice(b),
+                                    None if i == 0 => bytes = doc.stream_bytes(s),
+                                    None => bytes.extend_from_slice(&doc.stream_bytes(s)),
+                                }
+                            }
+                            Plain::Made(bytes)
+                        }
+                    };
+                    let whole = bytes.len() <= BATCH_WHOLE;
+                    if whole {
+                        let _p = h1_core::prof!("feed.tokenize");
+                        tokenize_into(&mut code, &bytes, true, false);
+                    }
+                    (Arc::new(bytes), code, whole)
+                }));
+            }
+            let Some(b) = sent.pop_front() else { break };
+            let (bytes, code, whole) = fleet.wait(b);
+            let code = Arc::new(code);
+            if whole {
+                self.feed_code(feed, &bytes, &code);
+                fleet.done_with(code);
+            } else {
+                fleet.done_with(code);
+                let part = |i: usize| i * PIECE..((i + 1) * PIECE).min(bytes.len());
+                let n = bytes.len().div_ceil(PIECE);
+                let mut codes = VecDeque::new();
+                for i in 0..n {
+                    if self.stopped {
+                        return;
+                    }
+                    while codes.len() < ahead && i + codes.len() < n {
+                        let (k, bytes) = (i + codes.len(), bytes.clone());
+                        let r = part(k);
+                        let mut code = fleet.blank();
+                        codes.push_back(fleet.send(move || {
+                            let _p = h1_core::prof!("feed.tokenize");
+                            tokenize_into(&mut code, &bytes[r], k == 0, false);
+                            code
+                        }));
+                    }
+                    let Some(c) = codes.pop_front() else { break };
+                    let c = Arc::new(fleet.wait(c));
+                    self.feed_code(feed, &bytes[part(i)], &c);
+                    fleet.done_with(c);
+                }
+            }
+            feed.gap();
+        }
+    }
+
+    /// Runs the content of a form that has much in it as that of a page is run: read by every core,
+    /// and what allows it run by them out of order. It has a fleet of its own, whatever there is
+    /// around it.
+    pub(super) fn run_beside(&mut self, s: &Arc<Stream>) {
+        let fleet = Fleet::new(self.doc, self.layers);
+        let mut feed = Feed::with(&fleet);
+        // What the content around it left for later is not of this feed.
+        let lazy = std::mem::take(&mut self.lazy);
+        let strokes = std::mem::take(&mut self.strokes);
+        let fleeted = self.fleeted;
+        // One at a time: the forms inside it are read by this thread alone.
+        self.beside = false;
+        self.feed_streams(&mut feed, &fleet, std::slice::from_ref(s));
+        self.feed_end(&mut feed);
+        self.beside = true;
+        self.fleeted = fleeted;
+        self.strokes = strokes;
+        self.lazy = lazy;
     }
 }
 
@@ -825,10 +1080,7 @@ impl Interp<'_> {
     /// Whether what follows can be run by somebody else, given only the graphics state.
     fn can_fork(&self) -> bool {
         let t = &self.t;
-        self.depth == 0
-            && self.glyph_depth == 0
-            && self.active.is_empty()
-            && t.floor == 0
+        self.glyph_depth == 0
             && t.path.is_empty()
             && self.lazy.is_empty()
             && t.pending_clip.is_none()
@@ -871,7 +1123,7 @@ impl Interp<'_> {
                         let lo = states.partition_point(|p| p.0 < e.0);
                         let hi = states.partition_point(|p| p.0 < l.0);
                         let mut out = std::mem::take(&mut cx.lasting);
-                        if lasting(code, &states[lo..hi], self.t.saved.len(), &mut out) {
+                        if lasting(code, &states[lo..hi], self.t.saved.len() - self.t.floor.min(self.t.saved.len()), &mut out) {
                             for &p in &out.warm {
                                 self.warm(code, p);
                             }
@@ -947,6 +1199,9 @@ impl Interp<'_> {
             dev: self.dev,
             deadline: self.deadline,
             tape,
+            depth: self.depth,
+            active: self.active.clone(),
+            floor: self.t.floor,
         }
     }
 

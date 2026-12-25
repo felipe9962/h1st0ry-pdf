@@ -294,7 +294,7 @@ fn random_small_scenes_match_brute_force_8x8() {
                     clips = stack.pop().unwrap();
                 }
                 _ => {
-                    // Paint either full page or a partial random shape with an opaque colour.
+                    // Paint either the full page or all of a random shape with an opaque colour.
                     let c = [rng.f64(0.0, 1.0) as f32, rng.f64(0.0, 1.0) as f32, rng.f64(0.0, 1.0) as f32];
                     // Quantise colour decimals to match PDF text exactly.
                     let c = [(c[0] * 1000.0).round() / 1000.0, (c[1] * 1000.0).round() / 1000.0, (c[2] * 1000.0).round() / 1000.0];
@@ -303,10 +303,14 @@ fn random_small_scenes_match_brute_force_8x8() {
                         pdf += &format!("0 0 {side} {side} re f\n");
                         ops.push((clips.clone(), None, c));
                     } else {
+                        // All of a shape that the clips let through: the shape is one clip more. Painted
+                        // as a shape its own edges are smooth, as under no clip, and not of the samples.
                         let feo = rng.usize(2) == 1;
                         let (fs, fpoly) = random_shape(&mut rng, side as f64, feo, false);
+                        pdf += "q ";
                         pdf += &fs;
-                        pdf += if feo { "f*\n" } else { "f\n" };
+                        pdf += if feo { "W* n " } else { "W n " };
+                        pdf += &format!("0 0 {side} {side} re f Q\n");
                         ops.push((clips.clone(), Some(fpoly), c));
                     }
                 }

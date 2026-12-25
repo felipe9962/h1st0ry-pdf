@@ -1029,22 +1029,22 @@ impl HairJob {
 }
 
 impl Interp<'_> {
-    /// Whether paint in the state as it is can be laid as dabs, under a clip of one shape at most, if
-    /// the canvas takes them.
+    /// Whether paint in the state as it is can be laid as dabs, under whatever clip there is, if the
+    /// canvas takes them.
     #[inline]
     pub(super) fn lod_ok(&self, stroke: bool) -> bool {
         let gs = &self.t.gs;
         let p = if stroke { &gs.stroke } else { &gs.fill };
-        gs.blend == Blend::Normal && gs.smask.is_none() && !gs.clip.is_nested() && p.pattern.is_none() && self.t.hidden == 0 && self.t.canvas.can_dab()
+        gs.blend == Blend::Normal && gs.smask.is_none() && p.pattern.is_none() && self.t.hidden == 0 && self.t.canvas.can_dab()
     }
 
-    /// Whether opaque marks in the state as it is can be laid as specks, under a clip of one shape at
-    /// most, if the canvas takes them.
+    /// Whether opaque marks in the state as it is can be laid as specks, under whatever clip there
+    /// is, if the canvas takes them.
     #[inline]
     fn specks_ok(&self, stroke: bool) -> bool {
         let gs = &self.t.gs;
         let (p, alpha) = if stroke { (&gs.stroke, gs.stroke_alpha) } else { (&gs.fill, gs.fill_alpha) };
-        alpha >= 1.0 && gs.blend == Blend::Normal && gs.smask.is_none() && !gs.clip.is_nested() && p.pattern.is_none() && self.t.hidden == 0 && self.t.canvas.can_dab()
+        alpha >= 1.0 && gs.blend == Blend::Normal && gs.smask.is_none() && p.pattern.is_none() && self.t.hidden == 0 && self.t.canvas.can_dab()
     }
 
     /// Lays the stroke of the line from `a` to `b` as a speck, if it is no more than a dot. Says whether

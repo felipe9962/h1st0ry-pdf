@@ -10,6 +10,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use h1_core::cov::{Cov, Span};
 use h1_core::geom::{IRect, Matrix, Point, Rect};
@@ -289,14 +290,28 @@ pub(crate) struct ClipNode {
     /// Cumulative bytes of this node and its unbaked ancestors.
     pub(crate) chain_bytes: usize,
     pub(crate) shape: ClipShape,
-    /// What [`ClipNode::cover`] has worked out: the squares of [`TILE`] pixels of `rect`, row by row.
-    cover: OnceLock<Box<[OnceLock<Tile>]>>,
+    /// What [`ClipNode::cover`] has worked out.
+    cover: OnceLock<Cover>,
+}
+
+/// What a clip lets through of each pixel, as far as it has been asked for.
+#[derive(Debug)]
+struct Cover {
+    /// The squares of [`TILE`] pixels of the rectangle of the clip, row by row.
+    tiles: Box<[OnceLock<Tile>]>,
+    /// The rows of squares that are done, of a clip that is worked out a row of them at a time.
+    rows: Box<[OnceLock<()>]>,
 }
 
 /// The side of the squares of pixels in which the cover of a clip is worked out.
 const TILE: u32 = 32;
 
-/// What a clip of one shape lets through in a square of pixels.
+/// The bytes of a chain of clips from which its cover is worked out a row of squares at a time: going
+/// through shapes this long once for each square would cost more than the squares are worth. The
+/// cover is the same either way.
+const ROW_BYTES: usize = 1 << 16;
+
+/// What a clip lets through in a square of pixels.
 #[derive(Debug)]
 enum Tile {
     Nothing,
@@ -305,28 +320,66 @@ enum Tile {
     Part(Box<[u8]>),
 }
 
+/// What a thread works out the covers of clips with.
+#[derive(Default)]
+struct CoverWork {
+    raster: Raster,
+    work: ClipWork,
+    /// The page whose clips `work` knows of.
+    page: u64,
+}
+
 thread_local! {
-    /// The rasteriser of the covers this thread works out.
-    static COVER: std::cell::RefCell<Raster> = std::cell::RefCell::new(Raster::new());
+    static COVER: std::cell::RefCell<CoverWork> = std::cell::RefCell::default();
+}
+
+/// The pages begun: what a thread keeps of the clips of one is of no use for the next.
+static PAGE: AtomicU64 = AtomicU64::new(0);
+
+/// To be called when a page is begun.
+pub(crate) fn new_page() {
+    PAGE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The coverage over `lim` of the clip that ends at `node`, as [`Clip::eval_cov`] gives it: smooth
+/// for one shape, on 8×8 samples for a nest. `whole` is the canvas painted on.
+fn chain_cov(node: &Arc<ClipNode>, lim: IRect, whole: IRect, w: &mut CoverWork) -> Cov {
+    if !node.nested {
+        return eval_single_cov(&node.shape, lim, &mut w.raster);
+    }
+    if node.depth < MARK_DEPTH {
+        return eval_nested_cov(node, lim, &mut w.work.alive, &mut w.work.scan);
+    }
+    let page = PAGE.load(Ordering::Relaxed);
+    if w.page != page {
+        w.page = page;
+        w.work.clear_cache();
+    }
+    eval_deep_cov(node, lim, whole, &mut w.work)
 }
 
 impl ClipNode {
-    /// The part of the pixel that a clip of one shape lets through, in 255ths: for the paint that is
-    /// laid pixel by pixel. It is worked out a square of pixels at a time, the first time one of them
-    /// is asked for, and once for all the threads: a clip under which one small mark is made costs
-    /// what the pixels around the mark do, and one under which millions are made, what the page does
-    /// once.
+    /// The part of the pixel that the clip which ends at this node lets through, in 255ths: for the
+    /// paint that is laid pixel by pixel. `whole` is the canvas painted on. It is worked out a square
+    /// of pixels at a time, the first time one of them is asked for, and once for all the threads: a
+    /// clip under which one small mark is made costs what the pixels around the mark do, and one under
+    /// which millions are made, what the page does once. A nest of clips is as good as one shape
+    /// here, however deep: what it lets through of a pixel is the samples of it inside them all.
     #[inline]
-    pub(crate) fn cover(&self, x: i32, y: i32) -> u8 {
-        debug_assert!(!self.nested);
-        let r = &self.rect;
+    pub(crate) fn cover(this: &Arc<ClipNode>, x: i32, y: i32, whole: IRect) -> u8 {
+        let r = &this.rect;
         if x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 {
             return 0;
         }
         let (x, y) = ((x - r.x0) as u32, (y - r.y0) as u32);
         let across = (r.width() as u32).div_ceil(TILE);
-        let tiles = self.cover.get_or_init(|| (0..across * (r.height() as u32).div_ceil(TILE)).map(|_| OnceLock::new()).collect());
-        match tiles[(y / TILE * across + x / TILE) as usize].get_or_init(|| self.cover_tile(x / TILE, y / TILE)) {
+        let cover = this.cover.get_or_init(|| this.cover_new());
+        let at = (y / TILE * across + x / TILE) as usize;
+        let tile = match cover.tiles[at].get() {
+            Some(t) => t,
+            None => Self::cover_miss(this, cover, x / TILE, y / TILE, whole),
+        };
+        match tile {
             Tile::Nothing => 0,
             Tile::All => 255,
             Tile::Part(t) => t[(y % TILE * TILE + x % TILE) as usize],
@@ -334,46 +387,100 @@ impl ClipNode {
     }
 
     #[cold]
-    fn cover_tile(&self, i: u32, j: u32) -> Tile {
+    fn cover_new(&self) -> Cover {
         let r = &self.rect;
-        let (x0, y0) = (r.x0 + (i * TILE) as i32, r.y0 + (j * TILE) as i32);
-        let lim = IRect { x0, y0, x1: (x0 + TILE as i32).min(r.x1), y1: (y0 + TILE as i32).min(r.y1) };
-        let mut out = vec![0u8; (TILE * TILE) as usize].into_boxed_slice();
-        let cov = COVER.with(|raster| eval_single_cov(&self.shape, lim, &mut raster.borrow_mut()));
-        // How many of its pixels are let through whole.
-        let mut whole = 0;
-        let mut any = false;
-        cov.for_each(&mut |y, x0, x1, span| {
-            if y < lim.y0 || y >= lim.y1 {
-                return;
-            }
-            let (a, b) = (x0.max(lim.x0), x1.min(lim.x1));
-            if a >= b {
-                return;
-            }
-            let row = &mut out[(y - lim.y0) as usize * TILE as usize..][(a - lim.x0) as usize..(b - lim.x0) as usize];
-            match span {
-                Span::Solid => {
-                    row.fill(255);
-                    whole += b - a;
-                    any = true;
-                }
-                Span::Aa(v) => {
-                    for (o, c) in row.iter_mut().zip(&v[(a - x0) as usize..]) {
-                        *o = (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        whole += (*o == 255) as i32;
-                        any |= *o != 0;
-                    }
-                }
-            }
-        });
-        if !any {
-            Tile::Nothing
-        } else if whole == lim.width() * lim.height() {
-            Tile::All
-        } else {
-            Tile::Part(out)
+        let (across, down) = ((r.width() as u32).div_ceil(TILE), (r.height() as u32).div_ceil(TILE));
+        // A shape of many points gives whole rows at once, and a long chain goes through all of it
+        // for each window: neither is asked for one square at a time. A deep chain goes on from
+        // what the thread knows of the rows of the canvas, which is as good for a square.
+        let by_rows = match &self.shape {
+            ClipShape::Shape(_) if !self.nested => true,
+            _ => self.nested && self.depth < MARK_DEPTH && self.chain_bytes >= ROW_BYTES,
+        };
+        Cover {
+            tiles: (0..across * down).map(|_| OnceLock::new()).collect(),
+            rows: (0..if by_rows { down } else { 0 }).map(|_| OnceLock::new()).collect(),
         }
+    }
+
+    #[cold]
+    fn cover_miss<'a>(this: &Arc<ClipNode>, cover: &'a Cover, i: u32, j: u32, whole: IRect) -> &'a Tile {
+        static NOTHING: Tile = Tile::Nothing;
+        let r = &this.rect;
+        let across = (r.width() as u32).div_ceil(TILE);
+        let at = (j * across + i) as usize;
+        let y0 = r.y0 + (j * TILE) as i32;
+        let y1 = (y0 + TILE as i32).min(r.y1);
+        let Some(row) = cover.rows.get(j as usize) else {
+            return cover.tiles[at].get_or_init(|| {
+                let x0 = r.x0 + (i * TILE) as i32;
+                let lim = IRect { x0, y0, x1: (x0 + TILE as i32).min(r.x1), y1 };
+                let cov = COVER.with(|w| chain_cov(this, lim, whole, &mut w.borrow_mut()));
+                let mut tile = Tile::Nothing;
+                tiles_of(&cov, lim, |_, t| tile = t);
+                tile
+            });
+        };
+        row.get_or_init(|| {
+            let lim = IRect { x0: r.x0, y0, x1: r.x1, y1 };
+            let cov = COVER.with(|w| chain_cov(this, lim, whole, &mut w.borrow_mut()));
+            tiles_of(&cov, lim, |k, t| {
+                let _ = cover.tiles[(j * across) as usize + k].set(t);
+            });
+        });
+        cover.tiles[at].get().unwrap_or(&NOTHING)
+    }
+}
+
+/// The squares of [`TILE`] pixels of `lim`, which is one of them high, from left to right, as `cov`
+/// covers them.
+fn tiles_of(cov: &Cov, lim: IRect, mut put: impl FnMut(usize, Tile)) {
+    let side = TILE as usize;
+    let n = (lim.width() as usize).div_ceil(side);
+    let wide = n * side;
+    let mut all = vec![0u8; wide * side];
+    cov.for_each(&mut |y, x0, x1, span| {
+        if y < lim.y0 || y >= lim.y1 {
+            return;
+        }
+        let (a, b) = (x0.max(lim.x0), x1.min(lim.x1));
+        if a >= b {
+            return;
+        }
+        let row = &mut all[(y - lim.y0) as usize * wide..][(a - lim.x0) as usize..(b - lim.x0) as usize];
+        match span {
+            Span::Solid => row.fill(255),
+            Span::Aa(v) => {
+                for (o, c) in row.iter_mut().zip(&v[(a - x0) as usize..]) {
+                    *o = (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            }
+        }
+    });
+    let rows = lim.height() as usize;
+    for k in 0..n {
+        let w = (lim.width() as usize - k * side).min(side);
+        let mut out = vec![0u8; side * side].into_boxed_slice();
+        // How many of its pixels are let through whole, and whether any is at all.
+        let (mut whole, mut any) = (0, false);
+        for y in 0..rows {
+            let from = &all[y * wide + k * side..][..w];
+            out[y * side..][..w].copy_from_slice(from);
+            for &v in from {
+                whole += (v == 255) as usize;
+                any |= v != 0;
+            }
+        }
+        put(
+            k,
+            if !any {
+                Tile::Nothing
+            } else if whole == w * rows {
+                Tile::All
+            } else {
+                Tile::Part(out)
+            },
+        );
     }
 }
 
@@ -428,13 +535,18 @@ impl Clip {
             }
     }
 
-    /// The coverage over `lim` of a clip made of one shape, as [`Clip::eval_cov`] gives it: `None`
-    /// for a rectangle of whole pixels. Not for a clip that [`Clip::is_nested`].
-    pub(crate) fn lone_cov(&self, lim: IRect, raster: &mut Raster) -> Option<Cov> {
+    /// The coverage over `lim` of the clip, as [`Clip::eval_cov`] gives it, for who keeps it: `None`
+    /// for a rectangle of whole pixels. `whole` is the canvas painted on.
+    pub(crate) fn own_cov(&self, lim: IRect, whole: IRect, raster: &mut Raster) -> Option<Cov> {
         let node = self.mask.as_ref()?;
-        debug_assert!(!node.nested);
         let lim = lim.intersect(&self.rect);
-        Some(if lim.is_empty() { Cov::new(lim.y0) } else { eval_single_cov(&node.shape, lim, raster) })
+        Some(if lim.is_empty() {
+            Cov::new(lim.y0)
+        } else if node.nested {
+            COVER.with(|w| chain_cov(node, lim, whole, &mut w.borrow_mut()))
+        } else {
+            eval_single_cov(&node.shape, lim, raster)
+        })
     }
 
     /// True when this clip represents an intersection of two or more non-rect shapes (or a baked 8×8 mask).

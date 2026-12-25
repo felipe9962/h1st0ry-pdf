@@ -110,7 +110,8 @@ Algunas ideas del motor:
 
 - **Todo en paralelo y por bandas.** El contenido se convierte en una cinta de órdenes por bandas
   horizontales que se rasterizan y componen en todos los núcleos; los flujos Deflate enormes se
-  descomprimen y se leen a trozos mientras se dibuja.
+  descomprimen y se leen a trozos mientras se dibuja. Dónde se corta cada trozo no depende de qué
+  hilo llegue antes: la misma página da los mismos píxeles cada vez.
 - **Cobertura exacta por área**, no por muestreo: el borde de cada figura aporta a cada píxel la
   fracción exacta que cubre.
 - **Recortes que no se calculan hasta que alguien pinta.** Un recorte solo (o cortado por un rectángulo)
@@ -124,7 +125,9 @@ Algunas ideas del motor:
 - **Niveles de detalle**: lo que queda muy por debajo del píxel (trazos finísimos, glifos diminutos,
   mosaicos microscópicos) se integra como tinta en vez de dibujarse pieza a pieza, con el mismo
   resultado medio; también bajo un recorte de una sola figura, que deja pasar de cada píxel la parte
-  que no tapa. Las marcas opacas de un mismo color que no pasan de un píxel y van seguidas (el millón
+  que no tapa. Un trazo es una sola figura por muchas veces que su path pase por la misma línea, así
+  que cada línea de un trazo fino se deposita una vez, se escriba desde el extremo que se escriba
+  (dos que solo se pisan en parte, o que casi coinciden, siguen sumándose). Las marcas opacas de un mismo color que no pasan de un píxel y van seguidas (el millón
   de puntos de un plóter) se reúnen sobre una rejilla de muestras: cien puntos en la misma mitad de un
   píxel cubren esa mitad, no casi todo.
 - **Figuras que comparten un borde.** Dos bordes en el mismo píxel que son uno visto desde sus dos
@@ -147,8 +150,8 @@ con la semilla de pruebas de su última ronda y el corpus de pdf.js:
 | Conformidad | 98 de 98 |
 | Estabilidad | los 120 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
 | Páginas corrientes | 320 de 320 |
-| PDFs reales (pdf.js, 816 páginas con consenso) | 811 como los lectores maduros |
-| ARM64 (binario estático bajo QEMU) | los mismos píxeles que en x86-64 en 20 páginas de los monstruos, sin el segundo pase |
+| PDFs reales (pdf.js, 813 páginas con consenso) | 810 como los lectores maduros |
+| ARM64 (binario estático bajo QEMU) | los mismos píxeles que en x86-64 en 21 páginas de los monstruos, la gigante entre ellas, sin el segundo pase |
 
 Las notas de verdad son las que mida la arena en su máquina y con su semilla.
 

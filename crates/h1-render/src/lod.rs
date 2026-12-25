@@ -12,7 +12,11 @@
 //! lay side by side to fill whole areas, are joined first if they are opaque (see
 //! [`crate::speck`]). Only plain paint is laid this way: a solid colour, normal
 //! blending, no soft mask, no clipping path, no group.
+//!
+//! A stroke is one shape however many times its path goes over the same line, so each line of a
+//! thin stroke is laid once (see [`Seen`]): drawings are full of lines written twice.
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
 use h1_core::geom::{IRect, Matrix, Point, Rect};
@@ -43,6 +47,8 @@ pub(super) const HAIR_PART: usize = 1 << 15;
 /// Pixels in the box of a part, for each of its points, up to which its ink is gathered pixel by
 /// pixel before it is laid: lines that crowd a few pixels, as those of a grid seen from afar do.
 const HAIR_CROWD: usize = 16;
+/// The pixels of a box are gone through one by one when fewer than one in so many have anything.
+const HAIR_SPARSE: usize = 4;
 /// Lengths gathered one by one before they are added to the grid all threads share.
 const LOOSE: usize = 1 << 14;
 /// Opacity below which a dab is not worth laying.
@@ -309,6 +315,45 @@ impl Lengths for Grid {
     fn flush(&mut self) {}
 }
 
+/// The lengths one thread gathers in the box of its lines, and which of its pixels have any: when
+/// the lines are far apart few do, and only those are added to the grid all the threads share.
+struct Own {
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    len: Vec<u64>,
+    /// The pixels that have a length, as [`Own::place`] writes them, and room for one more.
+    some: Vec<u64>,
+    n: usize,
+}
+
+impl Own {
+    #[inline(always)]
+    fn place(cx: i32, cy: i32) -> u64 {
+        (cy as u64) << 32 | cx as u64
+    }
+}
+
+impl Lengths for Own {
+    #[inline]
+    fn add(&mut self, x: i32, y: i32, len: f64) {
+        let (cx, cy) = (x.wrapping_sub(self.x0), y.wrapping_sub(self.y0));
+        if (cx as u32) < self.w as u32 && (cy as u32) < self.h as u32 {
+            let (i, more) = (cy as usize * self.w as usize + cx as usize, steps(len));
+            let was = self.len[i];
+            // Written down whether it is new or not, and kept only when it is: a pixel is new once,
+            // when it is given its first length.
+            self.some[self.n] = Own::place(cx, cy);
+            self.n += ((was == 0) & (more != 0)) as usize;
+            self.len[i] = was + more;
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {}
+}
+
 /// Lengths on their way to the grid all the threads share, from lines too far apart to be gathered
 /// in one of their own.
 struct Loose<'g> {
@@ -471,6 +516,316 @@ fn walk(p: Point, q: Point, edge: &[f64; 4], add: &mut impl FnMut(i32, i32, f64)
     }
 }
 
+/// Two numbers made one that tells them from any other two.
+#[inline(always)]
+fn mix(a: u64, b: u64) -> u64 {
+    let m = (a as u128).wrapping_mul(b as u128);
+    m as u64 ^ (m >> 64) as u64
+}
+
+/// What the numbers of points are made with, one for each time the program runs: lines are told
+/// apart by a number each, and nobody can write two lines that have the same without knowing this.
+/// Which lines are laid does not depend on it.
+fn salt() -> [u64; 2] {
+    static SALT: std::sync::OnceLock<[u64; 2]> = std::sync::OnceLock::new();
+    *SALT.get_or_init(|| {
+        use std::hash::BuildHasher;
+        let any = std::collections::hash_map::RandomState::new();
+        [any.hash_one(1u64), any.hash_one(2u64)]
+    })
+}
+
+/// A number for a point. Nought is nought whatever its sign.
+#[inline(always)]
+fn point_key(p: Point, salt: [u64; 2]) -> u64 {
+    let (x, y) = ((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits());
+    // What is added keeps the two apart when one of the factors comes to nought.
+    mix(x ^ salt[0], y ^ salt[1]).wrapping_add(x.rotate_left(29)).wrapping_add(y.wrapping_mul(0xff51_afd7_ed55_8ccd))
+}
+
+/// What is known of a line before it is laid: nought if there is nothing to lay, and if there is,
+/// [`TURNED`] says that it is laid from its second end. The rest is a number for the line, the same
+/// whichever end it is written from; once sifted, only [`FRESH`] is left of it.
+///
+/// The end a line is laid from is the one further left, or further up of two that are as far: it
+/// is where the line is that says so, and not the numbers of its ends, which are others every time
+/// the program runs.
+#[inline(always)]
+fn line_key(a: Point, ka: u64, b: Point, kb: u64) -> u64 {
+    if a.x == b.x && a.y == b.y {
+        return 0;
+    }
+    let back = b.x < a.x || (b.x == a.x && b.y < a.y);
+    let (lo, hi) = if back { (kb, ka) } else { (ka, kb) };
+    let k = mix(lo ^ 0x1656_67b1_9e37_79f9, hi ^ 0x27d4_eb2f_1656_67c5).wrapping_add(hi);
+    (k | FRESH) & !TURNED | if back { TURNED } else { 0 }
+}
+
+const FRESH: u64 = 1;
+const TURNED: u64 = 2;
+
+/// Where a key is looked for first among `room` places.
+#[inline(always)]
+fn home(key: u64, room: usize) -> usize {
+    ((key >> 32) * room as u64 >> 32) as usize
+}
+
+/// Leaves of every key what [`line_key`] says, and nought of those that are in `table` already or
+/// come twice. `table` is all nought where it is free, and has room to spare for all the keys.
+/// Tells how many it took in.
+#[inline]
+fn sift_own(table: &mut [u64], keys: &mut [u64]) -> usize {
+    let (room, mut held) = (table.len(), 0);
+    for e in keys {
+        if *e == 0 {
+            continue;
+        }
+        let key = *e & !TURNED;
+        let mut i = home(key, room);
+        *e = loop {
+            if table[i] == 0 {
+                table[i] = key;
+                held += 1;
+                break FRESH | *e & TURNED;
+            }
+            if table[i] == key {
+                break 0;
+            }
+            i += 1;
+            if i == room {
+                i = 0;
+            }
+        };
+    }
+    held
+}
+
+/// The lines of a square of the page that are laid already.
+#[derive(Default)]
+struct Tile {
+    slots: Vec<u64>,
+    held: usize,
+}
+
+/// A square holds little until it is seen to have lines.
+const TILE_FIRST: usize = 64;
+/// The lines a square is meant for.
+const TILE_LINES: usize = 384;
+/// Places for each of the lines a square is meant for, once it is seen to have them: the squares
+/// that have lines have more than their share, and making room again costs more than the room.
+const TILE_ROOM: usize = 4;
+/// The lines sifted at a time: a square has room for all of them before any is looked for.
+const TILE_RUN: usize = 64;
+
+impl Tile {
+    /// As [`sift_own`]; `room` is what a square with as many lines as most is given.
+    fn sift(&mut self, keys: &mut [u64], room: usize) {
+        for some in keys.chunks_mut(TILE_RUN) {
+            // Never more than seven parts in ten full.
+            let need = self.held + some.len();
+            if need * 10 > self.slots.len() * 7 {
+                let most = if need * 10 > TILE_FIRST * 7 { room } else { TILE_FIRST };
+                let mut more = vec![0; most.max(need * 5 / 3 + 1).max(self.slots.len() * 2)];
+                sift_own(&mut more, &mut self.slots);
+                self.slots = more;
+            }
+            self.held += sift_own(&mut self.slots, some);
+        }
+    }
+}
+
+/// The lines of a path that are laid already or are being laid, by whatever thread: the stroke of a
+/// path is one shape, and a line it goes over again adds nothing to it. Which of the two a thread
+/// lays makes no difference, since both are the same line laid from the same end.
+///
+/// They are kept by where they are on the page, in squares of it: a drawing goes from one line to
+/// another nearby, so a thread looks where it has just looked, and seldom where another is looking.
+struct Seen {
+    x0: f64,
+    y0: f64,
+    /// Squares to the pixel, and how many of them there are across and down.
+    fine: f64,
+    wide: i32,
+    high: i32,
+    tiles: Box<[Mutex<Tile>]>,
+    room: usize,
+}
+
+impl Seen {
+    /// For a path of some `lines`, more or less, laid within `lim`.
+    fn new(lim: IRect, lines: usize) -> Seen {
+        let (w, h) = ((lim.x1 - lim.x0).max(1) as f64, (lim.y1 - lim.y0).max(1) as f64);
+        let side = (w * h / (lines / TILE_LINES).max(1) as f64).sqrt().max(4.0);
+        let (wide, high) = ((w / side).ceil().max(1.0) as i32, (h / side).ceil().max(1.0) as i32);
+        let tiles = wide as usize * high as usize;
+        let room = (lines / tiles).saturating_mul(TILE_ROOM).max(TILE_FIRST);
+        Seen {
+            x0: lim.x0 as f64,
+            y0: lim.y0 as f64,
+            fine: 1.0 / side,
+            wide,
+            high,
+            tiles: (0..tiles).map(|_| Mutex::default()).collect(),
+            room,
+        }
+    }
+
+    /// The square of a line: that of its middle, which is the same whichever end it is written from.
+    #[inline(always)]
+    fn tile(&self, a: Point, b: Point) -> u32 {
+        let (x, y) = ((a.x + b.x) * 0.5 - self.x0, (a.y + b.y) * 0.5 - self.y0);
+        // What is beyond the squares goes to the nearest, and what is no number to the first.
+        let (tx, ty) = (((x * self.fine) as i32).clamp(0, self.wide - 1), ((y * self.fine) as i32).clamp(0, self.high - 1));
+        (ty * self.wide + tx) as u32
+    }
+
+    /// As [`sift_own`], for some lines of the path, each in the square `at` says.
+    fn sift(&self, keys: &mut [u64], at: &[u32]) {
+        let mut i = 0;
+        while i < keys.len() {
+            let tile = at[i];
+            let mut j = i + 1;
+            while j < keys.len() && at[j] == tile {
+                j += 1;
+            }
+            // One thread at a time in a square, for as long as its lines are there.
+            let mut held = self.tiles[tile as usize].lock().unwrap_or_else(|e| e.into_inner());
+            held.sift(&mut keys[i..j], self.room);
+            drop(held);
+            i = j;
+        }
+    }
+}
+
+/// Whether `a` and `b`, which hold a curve between `p` and `q`, lie on the line from one to the other
+/// as near as curves are followed, and between the two: the curve is that line then.
+#[inline]
+fn level(p: Point, a: Point, b: Point, q: Point) -> bool {
+    let (dx, dy) = (q.x - p.x, q.y - p.y);
+    let long = dx * dx + dy * dy;
+    let on = |c: Point| {
+        let (cx, cy) = (c.x - p.x, c.y - p.y);
+        let (along, off) = (cx * dx + cy * dy, cx * dy - cy * dx);
+        along >= 0.0 && along <= long && off * off <= TOLERANCE * TOLERANCE * long
+    };
+    long > 0.0 && on(a) && on(b)
+}
+
+/// Whether a curve from `p` to `q` held by `a` and then `b` is followed from `q`: the same curve is
+/// followed from the same end whichever way it is written, and so cut at the same places.
+#[inline]
+fn turned(p: Point, a: Point, b: Point, q: Point) -> bool {
+    let after = |u: Point, v: Point| u.x > v.x || (u.x == v.x && u.y > v.y);
+    after(p, q) || (p.x == q.x && p.y == q.y && after(a, b))
+}
+
+/// Tells `to` every line of the subpaths `verbs`, whose points in device space are given by `p`, and
+/// with `None` that a subpath is over. Curves are told as the lines they are followed by.
+#[inline(always)]
+fn lines(verbs: &[Verb], p: impl Fn(usize) -> Point, guard: &Rect, mut to: impl FnMut(Option<(Point, Point)>)) {
+    let (mut start, mut cur) = (Point::new(0.0, 0.0), Point::new(0.0, 0.0));
+    let mut i = 0;
+    for v in verbs {
+        match v {
+            Verb::Move => {
+                to(None);
+                start = p(i);
+                cur = start;
+                i += 1;
+            }
+            Verb::Line => {
+                let q = p(i);
+                to(Some((cur, q)));
+                cur = q;
+                i += 1;
+            }
+            Verb::Quad | Verb::Cubic => {
+                let n = if *v == Verb::Quad { 2 } else { 3 };
+                let (a, b, q) = (p(i), p(i + n - 2), p(i + n - 1));
+                if level(cur, a, b, q) {
+                    to(Some((cur, q)));
+                } else {
+                    let back = turned(cur, a, b, q);
+                    let (from, a, b, end) = if back { (q, b, a, cur) } else { (cur, a, b, q) };
+                    let mut at = from;
+                    let mut out = |x: f64, y: f64| {
+                        let next = Point::new(x, y);
+                        to(Some((at, next)));
+                        at = next;
+                    };
+                    if n == 2 {
+                        flatten_quad(from, a, end, guard, TOLERANCE, &mut out);
+                    } else {
+                        flatten_cubic(from, a, b, end, guard, TOLERANCE, &mut out);
+                    }
+                }
+                cur = q;
+                i += n;
+            }
+            Verb::Close => {
+                to(Some((cur, start)));
+                cur = start;
+            }
+        }
+    }
+    to(None);
+}
+
+/// The keys of the lines of the subpaths `verbs`, in the order [`lines`] tells them, each given to `to`
+/// with the ends of its line. A line wholly beyond one side of `edge` has nothing to lay.
+#[inline(always)]
+fn keys_of(verbs: &[Verb], p: impl Fn(usize) -> Point, guard: &Rect, edge: &[f64; 4], mut to: impl FnMut(u64, Point, Point)) {
+    let salt = salt();
+    let [x0, y0, x1, y1] = *edge;
+    // The end of a line is most often where the next begins.
+    let (mut last, mut key) = (Point::new(f64::NAN, f64::NAN), 0);
+    lines(verbs, p, guard, |l| {
+        if let Some((a, b)) = l {
+            let out = (a.x < x0 && b.x < x0) || (a.x > x1 && b.x > x1) || (a.y < y0 && b.y < y0) || (a.y > y1 && b.y > y1);
+            let line = if out {
+                0
+            } else {
+                let ka = if a.x.to_bits() == last.x.to_bits() && a.y.to_bits() == last.y.to_bits() { key } else { point_key(a, salt) };
+                (last, key) = (b, point_key(b, salt));
+                line_key(a, ka, b, key)
+            };
+            to(line, a, b);
+        }
+    });
+}
+
+thread_local! {
+    /// The keys of the lines of a short path a thread is about to lay, and a table to sift them.
+    static KEYS: Cell<Vec<u64>> = const { Cell::new(Vec::new()) };
+    static TABLE: Cell<Vec<u64>> = const { Cell::new(Vec::new()) };
+}
+
+/// The lines sifted and then walked at a time by [`HairJob::trace_new`].
+const BATCH: usize = 128;
+
+/// Some lines of a path on their way to being laid: their keys, the squares they are in and their ends.
+struct Batch {
+    n: usize,
+    keys: [u64; BATCH],
+    at: [u32; BATCH],
+    ends: [(Point, Point); BATCH],
+}
+
+impl Batch {
+    /// Walks those that `seen` did not have, and is left with none.
+    #[inline(always)]
+    fn lay<L: Lengths>(&mut self, seen: &Seen, edge: &[f64; 4], to: &mut L) {
+        let n = std::mem::take(&mut self.n);
+        seen.sift(&mut self.keys[..n], &self.at[..n]);
+        for (key, &(a, b)) in self.keys[..n].iter().zip(&self.ends) {
+            if *key != 0 {
+                let (a, b) = if key & TURNED != 0 { (b, a) } else { (a, b) };
+                walk(a, b, edge, &mut |x, y, len| to.add(x, y, len));
+            }
+        }
+    }
+}
+
 /// A thin stroke to lay: the matrix of its path, where it may fall, and its ink.
 pub(super) struct HairJob {
     m: Matrix,
@@ -484,14 +839,16 @@ pub(super) struct HairJob {
 }
 
 thread_local! {
-    /// The lengths a thread gathers before it adds them to those of all: see [`HairInk::gather`].
-    static OWN: std::cell::Cell<Vec<u64>> = const { std::cell::Cell::new(Vec::new()) };
+    /// The lengths a thread gathers before it adds them to those of all, and where they are: see
+    /// [`HairInk::gather`].
+    static OWN: Cell<(Vec<u64>, Vec<u64>)> = const { Cell::new((Vec::new(), Vec::new())) };
 }
 
 /// The ink of a long thin stroke, gathered by several threads.
 pub(super) struct HairInk {
     job: HairJob,
     grid: Mutex<Grid>,
+    seen: Seen,
 }
 
 impl HairJob {
@@ -499,21 +856,47 @@ impl HairJob {
         [self.lim.x0 as f64, self.lim.y0 as f64, self.lim.x1 as f64, self.lim.y1 as f64]
     }
 
-    /// Lays the subpaths `verbs`, whose points are `p`, on `tape`.
+    /// Beyond it a curve is as good as the line between its ends.
+    fn guard(&self) -> Rect {
+        let edge = self.edge();
+        Rect::new(edge[0] - 1.0, edge[1] - 1.0, edge[2] + 1.0, edge[3] + 1.0)
+    }
+
+    /// Lays the subpaths `verbs`, whose points are `p`, on `tape`: all of the path.
     fn lay(&self, tape: &mut Tape, verbs: &[Verb], p: &[Point]) {
         if !tape.under(&self.clip) {
             return;
         }
         let mut hair = Hair { tape, lim: self.lim, weight: self.weight, alpha: self.alpha, rgb: self.rgb, cells: [(0, 0, 0.0); 8], used: 0 };
-        self.trace(&mut hair, verbs, |i| self.m.apply(p[i].x, p[i].y));
+        let at = |i: usize| self.m.apply(p[i].x, p[i].y);
+        // One line is there once.
+        if verbs.len() <= 2 {
+            return self.trace(&mut hair, verbs, at, None);
+        }
+        let mut keys = KEYS.take();
+        keys.clear();
+        keys_of(verbs, at, &self.guard(), &self.edge(), |key, _, _| keys.push(key));
+        let room = keys.len() * 2;
+        if room <= 64 {
+            sift_own(&mut [0; 64][..room], &mut keys);
+        } else {
+            let mut table = TABLE.take();
+            table.clear();
+            table.resize(room, 0);
+            sift_own(&mut table, &mut keys);
+            TABLE.set(table);
+        }
+        self.trace(&mut hair, verbs, at, Some(&keys));
+        KEYS.set(keys);
     }
 }
 
 impl HairInk {
-    pub fn new(job: HairJob) -> HairInk {
+    /// For a path of some `lines`, more or less.
+    pub fn new(job: HairJob, lines: usize) -> HairInk {
         let l = job.lim;
         let (w, h) = ((l.x1 - l.x0).max(0), (l.y1 - l.y0).max(0));
-        HairInk { job, grid: Mutex::new(Grid { x0: l.x0, y0: l.y0, w, h, len: vec![0; w as usize * h as usize] }) }
+        HairInk { job, grid: Mutex::new(Grid { x0: l.x0, y0: l.y0, w, h, len: vec![0; w as usize * h as usize] }), seen: Seen::new(l, lines) }
     }
 
     /// Adds the subpaths `verbs`, whose points are `p`; leaves these in device space.
@@ -535,31 +918,45 @@ impl HairInk {
         let (bx1, by1) = (clamp(x1.floor() + 1.0, lim.x0, lim.x1), clamp(y1.floor() + 1.0, lim.y0, lim.y1));
         let (w, h) = ((bx1 - bx0).max(0), (by1 - by0).max(0));
         let area = w as usize * h as usize;
+        // Only the lines that no other part of the path has, nor this one twice.
         if area > p.len().saturating_mul(HAIR_CROWD) {
             let mut loose = Loose { grid: &self.grid, some: Vec::with_capacity(LOOSE) };
-            self.job.trace(&mut loose, verbs, |i| p[i]);
-            loose.send();
-            return;
+            self.job.trace_new(&mut loose, verbs, |i| p[i], &self.seen);
+            return loose.send();
         }
         // In room this thread keeps, which is nought everywhere from one time to the next: asking for it
         // and clearing it every time takes as long as a good part of the lines do.
-        let mut len = OWN.take();
+        // What there was is not kept when more is needed: the one is nought and the other nothing.
+        let (mut len, mut some) = OWN.take();
         if len.len() < area {
-            len.resize(area, 0);
+            len = vec![0; area];
         }
-        let mut own = Grid { x0: bx0, y0: by0, w, h, len };
-        self.job.trace(&mut own, verbs, |i| p[i]);
+        if some.len() <= area {
+            some = vec![0; area + 1];
+        }
+        let mut own = Own { x0: bx0, y0: by0, w, h, len, some, n: 0 };
+        self.job.trace_new(&mut own, verbs, |i| p[i], &self.seen);
         let mut all = self.grid.lock().unwrap_or_else(|e| e.into_inner());
-        let wide = all.w as usize;
+        let (wide, w) = (all.w as usize, w as usize);
         let at = (by0 - all.y0) as usize * wide + (bx0 - all.x0) as usize;
-        for (r, row) in own.len[..area].chunks_exact_mut(w.max(1) as usize).enumerate() {
-            for (d, v) in all.len[at + r * wide..].iter_mut().zip(row) {
-                *d += *v;
+        if own.n.saturating_mul(HAIR_SPARSE) < area {
+            // Few pixels have anything: one by one, which comes to the same sums.
+            for &place in &own.some[..own.n] {
+                let (cx, cy) = (place as u32 as usize, (place >> 32) as usize);
+                let v = &mut own.len[cy * w + cx];
+                all.len[at + cy * wide + cx] += *v;
                 *v = 0;
+            }
+        } else {
+            for (r, row) in own.len[..area].chunks_exact_mut(w.max(1)).enumerate() {
+                for (d, v) in all.len[at + r * wide..].iter_mut().zip(row) {
+                    *d += *v;
+                    *v = 0;
+                }
             }
         }
         drop(all);
-        OWN.set(own.len);
+        OWN.set((own.len, own.some));
     }
 
     /// Lays what was gathered: a dab for all the line in each pixel, row after row.
@@ -586,56 +983,48 @@ impl HairInk {
 
 impl HairJob {
     /// Walks the subpaths `verbs`, whose points in device space are given by `p`, and tells `to` the
-    /// length of line in each pixel.
+    /// length of line in each pixel. With `keys`, those of its lines once sifted: only the ones
+    /// that are left are walked.
     #[inline(always)]
-    fn trace<L: Lengths>(&self, to: &mut L, verbs: &[Verb], p: impl Fn(usize) -> Point) {
+    fn trace<L: Lengths>(&self, to: &mut L, verbs: &[Verb], p: impl Fn(usize) -> Point, keys: Option<&[u64]>) {
         let edge = self.edge();
-        let guard = Rect::new(edge[0] - 1.0, edge[1] - 1.0, edge[2] + 1.0, edge[3] + 1.0);
-        let (mut start, mut cur) = (Point::new(0.0, 0.0), Point::new(0.0, 0.0));
-        let mut i = 0;
-        for v in verbs {
-            match v {
-                Verb::Move => {
-                    to.flush();
-                    start = p(i);
-                    cur = start;
-                    i += 1;
+        let mut k = 0;
+        lines(verbs, p, &self.guard(), |l| {
+            let Some((mut a, mut b)) = l else { return to.flush() };
+            if let Some(keys) = keys {
+                let key = keys.get(k).copied().unwrap_or(FRESH);
+                k += 1;
+                if key == 0 {
+                    return;
                 }
-                Verb::Line => {
-                    let q = p(i);
-                    walk(cur, q, &edge, &mut |x, y, len| to.add(x, y, len));
-                    cur = q;
-                    i += 1;
-                }
-                Verb::Quad => {
-                    let (a, b) = (p(i), p(i + 1));
-                    let mut at = cur;
-                    flatten_quad(cur, a, b, &guard, TOLERANCE, &mut |x, y| {
-                        let q = Point::new(x, y);
-                        walk(at, q, &edge, &mut |x, y, len| to.add(x, y, len));
-                        at = q;
-                    });
-                    cur = b;
-                    i += 2;
-                }
-                Verb::Cubic => {
-                    let (a, b, c) = (p(i), p(i + 1), p(i + 2));
-                    let mut at = cur;
-                    flatten_cubic(cur, a, b, c, &guard, TOLERANCE, &mut |x, y| {
-                        let q = Point::new(x, y);
-                        walk(at, q, &edge, &mut |x, y, len| to.add(x, y, len));
-                        at = q;
-                    });
-                    cur = c;
-                    i += 3;
-                }
-                Verb::Close => {
-                    walk(cur, start, &edge, &mut |x, y, len| to.add(x, y, len));
-                    cur = start;
+                if key & TURNED != 0 {
+                    (a, b) = (b, a);
                 }
             }
-        }
-        to.flush();
+            walk(a, b, &edge, &mut |x, y, len| to.add(x, y, len));
+        });
+    }
+
+    /// As [`HairJob::trace`] for the lines `seen` does not have, which it has from then on: the
+    /// path is gone through once, and its lines are sifted and walked a few at a time. `to` is not
+    /// told where a subpath ends.
+    #[inline(always)]
+    fn trace_new<L: Lengths>(&self, to: &mut L, verbs: &[Verb], p: impl Fn(usize) -> Point, seen: &Seen) {
+        let edge = self.edge();
+        let nowhere = Point::new(0.0, 0.0);
+        let mut some = Batch { n: 0, keys: [0; BATCH], at: [0; BATCH], ends: [(nowhere, nowhere); BATCH] };
+        keys_of(verbs, p, &self.guard(), &edge, |key, a, b| {
+            // A line with nothing to lay is in no square.
+            if key == 0 {
+                return;
+            }
+            (some.keys[some.n], some.at[some.n], some.ends[some.n]) = (key, seen.tile(a, b), (a, b));
+            some.n += 1;
+            if some.n == BATCH {
+                some.lay(seen, &edge, to);
+            }
+        });
+        some.lay(seen, &edge, to);
     }
 }
 
@@ -933,7 +1322,7 @@ impl Interp<'_> {
             };
         }
         parts.push((path.verbs.len(), path.pts.len()));
-        let ink = HairInk::new(job);
+        let ink = HairInk::new(job, path.verbs.len());
         pool().run(parts.len() - 1, |k| {
             let ((v0, p0), (v1, p1)) = (parts[k], parts[k + 1]);
             ink.gather(&path.verbs[v0..v1], &mut path.pts[p0..p1].to_vec());
@@ -976,6 +1365,7 @@ impl Interp<'_> {
 mod tests {
     use super::*;
     use h1_core::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn area_of_curves() {
@@ -1169,7 +1559,7 @@ mod tests {
         let ink = |cuts: &[(usize, usize)]| {
             let lim = IRect { x0: 3, y0: 0, x1: 100, y1: 90 };
             let m = Matrix::new(0.9, 0.1, -0.1, 0.9, 2.0, 1.0);
-            let ink = HairInk::new(HairJob { m, lim, weight: 0.05, alpha: 1.0, rgb: [0.0; 3], clip: Clip::rect(lim) });
+            let ink = HairInk::new(HairJob { m, lim, weight: 0.05, alpha: 1.0, rgb: [0.0; 3], clip: Clip::rect(lim) }, 16);
             for w in cuts.windows(2) {
                 ink.gather(&path.verbs[w[0].0..w[1].0], &mut path.pts[w[0].1..w[1].1].to_vec());
             }
@@ -1179,6 +1569,182 @@ mod tests {
         assert!(whole.iter().filter(|&&v| v > 0).count() > 5000);
         assert!(cuts.len() > 40);
         assert!(whole == ink(&cuts));
+    }
+
+    /// A shape of a drawing: a line of several sides, closed or not, or a curve.
+    enum Shape {
+        Sides(Vec<(f64, f64)>, bool),
+        Curve([(f64, f64); 4]),
+    }
+
+    /// Writes a shape in one of four ways that stroke the same.
+    fn write(path: &mut Path, shape: &Shape, how: usize) {
+        match shape {
+            Shape::Sides(p, closed) => match how {
+                // As it is, and from the other end.
+                0 | 1 => {
+                    let p: Vec<_> = if how == 0 { p.clone() } else { p.iter().rev().copied().collect() };
+                    path.move_to(p[0].0, p[0].1);
+                    p[1..].iter().for_each(|q| path.line_to(q.0, q.1));
+                    if *closed {
+                        path.close();
+                    }
+                }
+                // Every side a subpath of its own, there and back.
+                2 => {
+                    let n = p.len();
+                    for k in 0..n - 1 + *closed as usize {
+                        let (a, b) = (p[k], p[(k + 1) % n]);
+                        path.move_to(a.0, a.1);
+                        path.line_to(b.0, b.1);
+                        path.line_to(a.0, a.1);
+                        path.close();
+                    }
+                }
+                // Sides that are curves with nothing round about them.
+                _ => {
+                    path.move_to(p[0].0, p[0].1);
+                    for (k, w) in p.windows(2).enumerate() {
+                        let (a, b) = (w[0], w[1]);
+                        let on = |t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                        match k % 3 {
+                            0 => path.cubic_to(a.0, a.1, on(0.7).0, on(0.7).1, b.0, b.1),
+                            1 => path.cubic_to(on(0.2).0, on(0.2).1, b.0, b.1, b.0, b.1),
+                            _ => path.quad_to(on(0.9).0, on(0.9).1, b.0, b.1),
+                        }
+                    }
+                    if *closed {
+                        path.close();
+                    }
+                }
+            },
+            Shape::Curve(c) => {
+                let c = if how % 2 == 0 { *c } else { [c[3], c[2], c[1], c[0]] };
+                path.move_to(c[0].0, c[0].1);
+                path.cubic_to(c[1].0, c[1].1, c[2].0, c[2].1, c[3].0, c[3].1);
+            }
+        }
+    }
+
+    /// A drawing, and how many of its shapes: once each, and then with every one of them several times
+    /// more, far from where it was first and written in other ways.
+    fn drawing(shapes: usize) -> (Path, Path, Vec<(usize, usize)>) {
+        let mut n = 3u64;
+        let mut some = |max: f64| {
+            n = n.wrapping_mul(0x5851f42d4c957f2d).wrapping_add(0x14057b7ef767814f);
+            (n >> 40) as f64 / (1u64 << 24) as f64 * max
+        };
+        let all: Vec<Shape> = (0..shapes)
+            .map(|i| {
+                let (x, y) = (some(110.0) - 5.0, some(100.0) - 5.0);
+                match i % 3 {
+                    0 => Shape::Sides(vec![(x, y), (x + 0.2 + some(3.0), y), (x + 0.3 + some(3.0), y + 0.2 + some(3.0)), (x, y + 0.4 + some(2.0))], true),
+                    1 => Shape::Sides(vec![(x, y), (x + 0.1 + some(40.0), y - some(9.0)), (x - 0.1 - some(2.0), y + 0.1 + some(5.0))], false),
+                    _ => Shape::Curve([(x, y), (x + 1.0 + some(4.0), y), (x, y + 1.0 + some(4.0)), (x + 1.0, y + 1.0)]),
+                }
+            })
+            .collect();
+        let (mut once, mut again) = (Path::new(), Path::new());
+        let mut cuts = vec![(0, 0)];
+        all.iter().for_each(|s| write(&mut once, s, 0));
+        for round in 0..5 {
+            for i in 0..all.len() {
+                // The first time as they are and in their order, and then from the last to the first.
+                let k = if round == 0 { i } else { all.len() - 1 - i };
+                write(&mut again, &all[k], if round == 0 { 0 } else { (k + round) % 4 });
+                if some(300.0) < 1.0 {
+                    cuts.push((again.verbs.len(), again.pts.len()));
+                }
+            }
+        }
+        cuts.push((again.verbs.len(), again.pts.len()));
+        (once, again, cuts)
+    }
+
+    #[test]
+    fn every_line_is_new_once() {
+        // All the threads have the same lines, each from another one on.
+        let seen = Seen::new(IRect { x0: 0, y0: 0, x1: 40, y1: 40 }, 16 * TILE_LINES);
+        assert_eq!(seen.tiles.len(), 16);
+        let new = AtomicUsize::new(0);
+        let key = |i: u64| (mix(i, 0x9e37_79b9_7f4a_7c15) | FRESH) & !TURNED | (i & 1) * TURNED;
+        // A line is always in the same square, and those that follow it are often there too.
+        let tile = |i: u64| (i / 40 % 16) as u32;
+        std::thread::scope(|s| {
+            for t in 0..6u64 {
+                let (seen, new) = (&seen, &new);
+                s.spawn(move || {
+                    for part in 0..60 {
+                        let which = |i: u64| (t * 9000 + part * 1000 + i) % 60_000;
+                        let mut keys: Vec<u64> = (0..1000).map(|i| key(which(i))).chain([0, key(7)]).collect();
+                        let tiles: Vec<u32> = (0..1000).map(|i| tile(which(i))).chain([tile(which(999)), tile(7)]).collect();
+                        seen.sift(&mut keys, &tiles);
+                        assert!(keys.iter().all(|k| *k & !(FRESH | TURNED) == 0 && (*k == 0 || *k & FRESH != 0)));
+                        new.fetch_add(keys.iter().filter(|k| **k != 0).count(), Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(new.into_inner(), 60_000);
+        assert_eq!(seen.tiles.iter().map(|t| t.lock().unwrap().held).sum::<usize>(), 60_000);
+        // And alone, with a table of its own.
+        let mut keys: Vec<u64> = (0..500).map(|i| key(i % 200)).collect();
+        sift_own(&mut vec![0; 1024], &mut keys);
+        assert_eq!(keys.iter().filter(|k| **k != 0).count(), 200);
+        assert!(keys[..200].iter().enumerate().all(|(i, k)| *k == FRESH | (i as u64 & 1) * TURNED));
+    }
+
+    #[test]
+    fn a_line_written_again_adds_nothing() {
+        let (once, again, cuts) = drawing(4000);
+        let lim = IRect { x0: 3, y0: 0, x1: 100, y1: 90 };
+        let m = Matrix::new(0.9, 0.1, -0.1, 0.9, 2.0, 1.0);
+        let job = || HairJob { m, lim, weight: 0.05, alpha: 1.0, rgb: [0.0; 3], clip: Clip::rect(lim) };
+        // Gathered: the path whole, and in parts that several threads take as they come.
+        let whole = |path: &Path| {
+            let ink = HairInk::new(job(), path.verbs.len());
+            ink.gather(&path.verbs, &mut path.pts.clone());
+            ink.grid.into_inner().unwrap().len
+        };
+        let want = whole(&once);
+        assert!(want.iter().filter(|&&v| v > 0).count() > 5000);
+        assert!(want == whole(&again));
+        assert!(cuts.len() > 40);
+        for threads in [1, 4] {
+            let ink = HairInk::new(job(), 16);
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        while let Some(w) = cuts.windows(2).nth(next.fetch_add(1, Ordering::Relaxed)) {
+                            ink.gather(&again.verbs[w[0].0..w[1].0], &mut again.pts[w[0].1..w[1].1].to_vec());
+                        }
+                    });
+                }
+            });
+            assert!(want == ink.grid.into_inner().unwrap().len);
+        }
+        // Laid at once, as a short path is: the same picture.
+        let (once, again, _) = drawing(600);
+        let picture = |path: &Path| {
+            let mut tape = Tape::new(100, 90);
+            job().lay(&mut tape, &path.verbs, &path.pts);
+            tape.finish()
+        };
+        let want = picture(&once);
+        assert!(want.iter().filter(|&&v| v < 250).count() > 1000);
+        assert!(want == picture(&again));
+        // One that goes over itself and nothing else: one line.
+        let mut line = Path::new();
+        line.move_to(10.0, 10.5);
+        line.line_to(60.0, 10.5);
+        let mut over = line.clone();
+        for _ in 0..40 {
+            over.line_to(10.0, 10.5);
+            over.line_to(60.0, 10.5);
+        }
+        over.close();
+        assert!(picture(&line) == picture(&over));
     }
 
     #[test]

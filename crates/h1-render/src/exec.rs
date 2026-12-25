@@ -777,15 +777,17 @@ impl Interp<'_> {
     /// and thin enough. Says whether it did; the path is gone then.
     pub(super) fn stroke_later(&mut self, lim: IRect) -> bool {
         // A path as long as this is laid as one, whoever does it (see `stroke_hair`).
-        if !self.fleeted || self.lazy.iter().map(Seg::ops).sum::<usize>() < 2 * HAIR_SPLIT {
+        let ops = self.lazy.iter().map(Seg::ops).sum::<usize>();
+        if !self.fleeted || ops < 2 * HAIR_SPLIT {
             return false;
         }
         let Some(job) = self.hair_job(lim) else { return false };
         let Some(side) = self.t.canvas.tape().map(|t| t.side()) else { return false };
         let Some(before) = self.t.canvas.swap_tape(side) else { return false };
         let mut path = std::mem::take(&mut self.lazy);
+        let lines = ops + self.t.path.verbs.len();
         path.push(Seg::Built(std::mem::take(&mut self.t.path)));
-        self.strokes.push((before, Stroke { ink: HairInk::new(job), path }));
+        self.strokes.push((before, Stroke { ink: HairInk::new(job, lines), path }));
         true
     }
 
@@ -970,10 +972,15 @@ impl Interp<'_> {
     }
 
     /// Puts on the tape of the page what the units that are over painted, in order; with `wait`,
-    /// all of them.
+    /// all of them, and what is painted in order from then on goes on it again.
     fn settle(&mut self, feed: &mut Feed, wait: bool) {
         self.release(feed);
         let Some(fleet) = feed.fleet else { return };
+        // Until then it is kept apart, however soon the units are over: a tape makes one of the dabs
+        // that fall on the same pixel, which comes to the same only up to rounding, and what goes on
+        // each must not depend on how long the others take. Much of it is not kept: how much there is
+        // does not depend on that either.
+        let wait = wait || (feed.main.is_some() && self.t.canvas.tape().is_some_and(|t| t.long()));
         let Some(main) = &mut feed.main else { return };
         let _p = h1_core::prof!("feed.join");
         loop {
@@ -1001,7 +1008,8 @@ impl Interp<'_> {
                 lock(&fleet.queue).clear();
             }
         }
-        if feed.pending.is_empty()
+        if wait
+            && feed.pending.is_empty()
             && let Some(main) = feed.main.take()
             && let Some(last) = self.t.canvas.swap_tape(main)
             && let Some(main) = self.t.canvas.tape()

@@ -90,10 +90,12 @@ mod sampler {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const MOST: usize = 1 << 18;
-    /// Callers written with each sample (found only in builds that keep frame pointers).
+    /// Places written with each sample: where the program was, and what may be its callers.
     const DEEP: usize = 8;
     static PCS: [[AtomicUsize; DEEP]; MOST] = [const { [const { AtomicUsize::new(0) }; DEEP] }; MOST];
     static SEEN: AtomicUsize = AtomicUsize::new(0);
+    /// Where the program itself is in memory.
+    static TEXT: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
     const SIGPROF: i32 = 27;
     const ITIMER_PROF: i32 = 2;
@@ -101,7 +103,6 @@ mod sampler {
     const SA_RESTART: i32 = 0x1000_0000;
     /// Where the instruction pointer is in the context a handler gets.
     const RIP: usize = 40 + 16 * 8;
-    const RBP: usize = 40 + 10 * 8;
     const RSP: usize = 40 + 15 * 8;
 
     #[repr(C)]
@@ -121,23 +122,22 @@ mod sampler {
         let i = SEEN.fetch_add(1, Ordering::Relaxed);
         if i < MOST {
             // SAFETY: the kernel hands a context of this layout to a handler set with SA_SIGINFO.
-            let (pc, mut bp, sp) = unsafe {
-                (context.add(RIP).cast::<usize>().read(), context.add(RBP).cast::<usize>().read(), context.add(RSP).cast::<usize>().read())
-            };
+            let (pc, sp) = unsafe { (context.add(RIP).cast::<usize>().read(), context.add(RSP).cast::<usize>().read()) };
             PCS[i][0].store(pc, Ordering::Relaxed);
-            let mut low = sp;
-            for slot in &PCS[i][1..] {
-                // A frame pointer is a place in the stack above the last one.
-                if bp % 8 != 0 || bp < low || bp - sp > 1 << 20 {
-                    break;
+            // What looks like a place in the program among the first things on the stack: the
+            // callers, most likely, with now and then one left over from an earlier call.
+            let (from, to) = (TEXT[0].load(Ordering::Relaxed), TEXT[1].load(Ordering::Relaxed));
+            let mut slots = PCS[i][1..].iter();
+            for k in 0..160 {
+                // SAFETY: the stack of the thread the signal found running goes on well past its
+                // pointer, down in `main` or in the function a thread starts in.
+                let v = unsafe { (sp as *const usize).add(k).read() };
+                if v >= from && v < to {
+                    match slots.next() {
+                        Some(slot) => slot.store(v, Ordering::Relaxed),
+                        None => break,
+                    }
                 }
-                // SAFETY: within the megabyte of stack above the stack pointer, which is mapped as far
-                // as the frames that are in use go; a register that only looks like a frame pointer
-                // can still fault, and this is only for measuring.
-                let (next, ret) = unsafe { ((bp as *const usize).read(), (bp as *const usize).add(1).read()) };
-                slot.store(ret, Ordering::Relaxed);
-                low = bp + 16;
-                bp = next;
             }
         }
     }
@@ -145,6 +145,18 @@ mod sampler {
     pub fn start() {
         if std::env::var_os("H1_SAMPLES").is_none() {
             return;
+        }
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        let own = maps.lines().next().and_then(|l| l.split_whitespace().nth(5)).unwrap_or("").to_string();
+        let ends = |l: &str| {
+            let (a, b) = l.split_whitespace().next()?.split_once('-')?;
+            Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?))
+        };
+        for l in maps.lines().filter(|l| l.contains(" r-xp ") && l.ends_with(&own)) {
+            if let Some((a, b)) = ends(l) {
+                TEXT[0].store(a, Ordering::Relaxed);
+                TEXT[1].store(b, Ordering::Relaxed);
+            }
         }
         let action = Action { handler: tick as *const () as usize, mask: [0; 16], flags: SA_SIGINFO | SA_RESTART, restorer: 0 };
         let every = [0i64, 1000, 0, 1000];

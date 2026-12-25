@@ -11,6 +11,12 @@
 //! * each piece is then turned into bytes and given to `map`, on whatever thread is free, and what
 //!   `map` makes of it goes to `sink`, in order, on the calling thread.
 //!
+//! Where one piece ends and the next begins does not depend on which guesses got there in time, nor on
+//! how many threads there are: what is decoded from the block the chain is at to the first one that
+//! begins in the next chunk is cut every `piece` bytes, whoever decoded it. Whoever gets the pieces may
+//! do with each what cannot be told apart from doing it with all of them only up to rounding, and the
+//! same stream then gives the same result every time.
+//!
 //! Memory stays bounded: no more than a few pieces per thread are alive at a time.
 
 use crate::inflate::{self, Inflater, MARK, Step, WINDOW};
@@ -25,17 +31,15 @@ pub struct Cuts {
     pub threads: usize,
     /// Compressed bytes in a chunk.
     pub chunk: usize,
-    /// The most bytes in a piece decoded in order.
+    /// The most bytes in a piece: what a chunk decodes to is cut at every multiple of it. Data that
+    /// deflate well would otherwise make pieces many times longer than the rest, and the last ones
+    /// are waited for with nothing else left to do.
     pub piece: usize,
-    /// About how many bytes there are in each piece of what a chunk decodes to, when it is far more
-    /// than that: data that deflate well would otherwise make pieces many times longer than the rest,
-    /// and the last ones are waited for with nothing else left to do.
-    pub part: usize,
 }
 
 impl Cuts {
     pub fn new(threads: usize) -> Cuts {
-        Cuts { threads, chunk: 512 << 10, piece: 3 << 20, part: 2 << 20 }
+        Cuts { threads, chunk: 512 << 10, piece: 3 << 20 }
     }
 }
 
@@ -49,6 +53,10 @@ const TRIES: usize = 8;
 const PATIENCE: usize = 8;
 /// A guess that decodes to more than this many times its chunk is left to the chain.
 const MOST_RATIO: usize = 64;
+/// The room a guess starts with, in times its chunk: enough for what packs well, as long lists of
+/// numbers do, since making more of it half way costs as much as decoding a good part of it. Room
+/// that is never written to takes up no memory.
+const FIRST_RATIO: usize = 16;
 /// Symbols that make an error in a guess one of the stream, and not of a false start.
 const TRUSTED: usize = 128 << 10;
 /// Room past the end of a piece: more than the longest match.
@@ -102,6 +110,8 @@ struct Chain<'a> {
     chunk: usize,
     /// The last bytes decoded, `WINDOW` at most.
     window: Vec<u8>,
+    /// How many of them are of the next piece: decoded beyond the end of the last one.
+    over: usize,
     seq: usize,
     total: usize,
     misses: usize,
@@ -195,7 +205,7 @@ where
     M: Fn(usize, Vec<u8>, Range<usize>) -> T + Sync,
     S: FnMut(Option<T>) -> bool,
 {
-    let cuts = Cuts { threads: cuts.threads.max(1), chunk: cuts.chunk.max(1024), piece: cuts.piece.max(WINDOW), part: cuts.part.max(WINDOW) };
+    let cuts = Cuts { threads: cuts.threads.max(1), chunk: cuts.chunk.max(1024), piece: cuts.piece.max(WINDOW) };
     let chunk = cuts.chunk as u64 * 8;
     let chunks = (body.len() as u64 * 8).div_ceil(chunk).max(1) as usize;
     let p = Pipeline {
@@ -211,6 +221,7 @@ where
                 pos: 0,
                 chunk: 0,
                 window: Vec::new(),
+                over: 0,
                 seq: 0,
                 total: 0,
                 misses: 0,
@@ -549,12 +560,11 @@ where
                     drop(st);
                     let seq = chain.seq;
                     let t = now();
-                    let (raw, last, ok, wasted) = {
+                    let (parts, last, ok, wasted) = {
                         let _p = crate::prof!("pflate.follow");
                         self.follow(&mut chain, guess)
                     };
                     late(slow, t);
-                    let parts = self.parts(raw);
                     let n = parts.len();
                     chain.seq += n - 1;
                     st = self.lock();
@@ -655,19 +665,6 @@ where
         None
     }
 
-    /// A piece as the pieces to map: itself, or its parts when it is a guess that came to far more than
-    /// a piece usually holds.
-    fn parts(&self, raw: Raw) -> Vec<Raw> {
-        match raw {
-            Raw::Marked(g, window, all) if all.len() >= self.cuts.part + self.cuts.part / 2 => {
-                let n = all.len().div_ceil(self.cuts.part);
-                let each = all.len().div_ceil(n);
-                (0..n).map(|i| Raw::Marked(g.clone(), window.clone(), all.start + i * each..(all.start + (i + 1) * each).min(all.end))).collect()
-            }
-            raw => vec![raw],
-        }
-    }
-
     /// Decodes from the first block that seems to begin in a chunk to the first one that begins after it.
     fn guess(&self, c: usize, spare: Option<Vec<u16>>) -> Option<Guess> {
         let from = c as u64 * self.chunk;
@@ -675,7 +672,7 @@ where
         let stop = self.end_of(c);
         let mut syms = spare.unwrap_or_default();
         let most = WINDOW + self.cuts.chunk.saturating_mul(MOST_RATIO);
-        let want = (WINDOW + self.cuts.chunk.saturating_mul(6)).min(most);
+        let want = (WINDOW + self.cuts.chunk.saturating_mul(FIRST_RATIO)).min(most);
         if syms.len() < want {
             syms = vec![0; want];
         }
@@ -709,11 +706,12 @@ where
         None
     }
 
-    /// Takes the chain one piece further: the piece, whether it is the last one and whether the stream is
-    /// still good, and the symbols of a guess that was of no use.
-    fn follow(&self, ch: &mut Chain<'a>, guess: Option<Guess>) -> (Raw, bool, bool, Option<Vec<u16>>) {
+    /// Takes the chain further: the pieces it got to, whether they are the last ones and whether the
+    /// stream is still good, and the symbols of a guess that was of no use.
+    fn follow(&self, ch: &mut Chain<'a>, guess: Option<Guess>) -> (Vec<Raw>, bool, bool, Option<Vec<u16>>) {
         let stop = self.end_of(ch.chunk);
         let room = self.max - ch.total.min(self.max);
+        let piece = self.cuts.piece;
         let mut wasted = None;
         ch.seq += 1;
         if let Some(mut g) = guess {
@@ -729,21 +727,27 @@ where
                     (last, ok) = (true, false);
                 }
                 let window = window_after(&ch.window, &g.syms[WINDOW..WINDOW + g.len]);
-                let before = std::mem::replace(&mut ch.window, window);
+                let before = Arc::new(std::mem::replace(&mut ch.window, window));
                 ch.pos = g.end;
                 ch.chunk += 1;
                 ch.total += g.len;
                 let len = g.len;
-                return (Raw::Marked(Arc::new(g), Arc::new(before), 0..len), last, ok, None);
+                let g = Arc::new(g);
+                // Cut where the chain would have cut it.
+                let n = len.div_ceil(piece).max(1);
+                let raws = (0..n).map(|i| Raw::Marked(g.clone(), before.clone(), i * piece..((i + 1) * piece).min(len))).collect();
+                return (raws, last, ok, None);
             }
             ch.misses += 1;
             wasted = Some(g.syms);
         }
         let mut inf = ch.open.take().unwrap_or_else(|| Box::new(Inflater::at_bit(self.body, ch.pos)));
         let pre = ch.window.len();
+        // The piece begins with what was decoded beyond the end of the last one.
+        let start = pre - ch.over;
         // The decoder stops short of the end when a whole match does not fit: with some slack, it always
-        // gets somewhere.
-        let need = pre + self.cuts.piece.min(room) + SLACK;
+        // gets past the end of the piece.
+        let need = (start + piece).min(pre + room) + SLACK;
         let mut buf = self.room();
         at_least(&mut buf, need);
         buf[..pre].copy_from_slice(&ch.window);
@@ -768,7 +772,14 @@ where
                 (false, true)
             }
         };
-        (Raw::Plain(buf, pre..op), last, ok, wasted)
+        // The piece ends where it would in a guess, which knows nothing of where the decoder stopped.
+        // What there is beyond it waits for the next call, or is a piece now if the decoder is done here.
+        let cut = op.min(start + piece);
+        ch.over = if ch.open.is_some() { op - cut } else { 0 };
+        let tail = (ch.over == 0 && cut < op).then(|| Raw::Plain(buf[cut..op].to_vec(), 0..op - cut));
+        let mut raws = vec![Raw::Plain(buf, start..cut)];
+        raws.extend(tail);
+        (raws, last, ok, wasted)
     }
 }
 
@@ -801,9 +812,9 @@ mod tests {
             let (z, plain, _) = sample(31 + i as u32, 60, 3000, matches);
             for threads in [1, 2, 4, 7] {
                 for chunk in [1024, 3000, 20_000, 1 << 20] {
-                    for (piece, part) in [(WINDOW, WINDOW), (100_000, 1 << 30), (100_000, 40_000)] {
-                        let (out, ok, _) = decode(&z, 1 << 30, Cuts { threads, chunk, piece, part });
-                        assert!(ok && out == plain, "{matches} {threads} {chunk} {piece} {part}");
+                    for piece in [WINDOW, 40_000, 100_000, 1 << 30] {
+                        let (out, ok, _) = decode(&z, 1 << 30, Cuts { threads, chunk, piece });
+                        assert!(ok && out == plain, "{matches} {threads} {chunk} {piece}");
                     }
                 }
             }
@@ -813,7 +824,7 @@ mod tests {
     #[test]
     fn guesses_are_taken() {
         let (z, plain, _) = sample(3, 80, 3000, 180);
-        let cuts = Cuts { threads: 4, chunk: 4096, piece: 1 << 30, part: 1 << 30 };
+        let cuts = Cuts { threads: 4, chunk: 4096, piece: 1 << 30 };
         let (out, ok, pieces) = decode(&z, 1 << 30, cuts);
         assert!(ok && out == plain);
         // Had the chain decoded it all, there would be a piece per chunk at most; guesses make as many.
@@ -822,9 +833,47 @@ mod tests {
         let cuts = Cuts { chunk: 1 << 16, ..cuts };
         let (out, ok, pieces) = decode(&z, 1 << 30, cuts);
         assert!(ok && out == plain);
-        let (out, ok, parts) = decode(&z, 1 << 30, Cuts { part: WINDOW, ..cuts });
+        let (out, ok, parts) = decode(&z, 1 << 30, Cuts { piece: WINDOW, ..cuts });
         assert!(ok && out == plain);
         assert!(parts > 2 * pieces && parts >= plain.len() / (2 * WINDOW), "{parts} and {pieces} in {}", plain.len());
+    }
+
+    #[test]
+    fn cuts_do_not_depend_on_who_decodes() {
+        let lens = |z: &[u8], cuts: Cuts| {
+            let mut lens = Vec::new();
+            let ok = inflate_map(
+                z,
+                1 << 30,
+                cuts,
+                |_, bytes| bytes.len(),
+                |n| {
+                    lens.push(n);
+                    true
+                },
+            );
+            assert!(ok);
+            lens
+        };
+        let mut cut = 0;
+        for (i, matches) in [60u32, 200, 250, 254].into_iter().enumerate() {
+            let (z, plain, _) = sample(71 + i as u32, 40, 3000, matches);
+            for chunk in [1024, 4096, 1 << 16] {
+                for piece in [WINDOW, 50_000, 1 << 30] {
+                    // Alone there are no guesses: the chain decodes it all.
+                    let alone = lens(&z, Cuts { threads: 1, chunk, piece });
+                    assert_eq!(alone.iter().sum::<usize>(), plain.len());
+                    assert!(alone.iter().all(|&n| n <= piece));
+                    cut += alone.iter().filter(|&&n| n == piece).count();
+                    // Who gets there first changes from one time to the next.
+                    for threads in [2, 4, 7].repeat(4) {
+                        assert!(lens(&z, Cuts { threads, chunk, piece }) == alone, "{matches} {threads} {chunk} {piece}");
+                    }
+                }
+            }
+        }
+        // Some of what a chunk came to was longer than a piece.
+        assert!(cut > 100, "{cut}");
     }
 
     #[test]
@@ -837,7 +886,7 @@ mod tests {
         let (plain, whole) = inflate::inflate(&cut, false, 0, 1 << 30);
         // Who gets there first changes from one time to the next.
         for threads in [1, 4].repeat(20) {
-            let (out, ok, _) = decode(&cut, 1 << 30, Cuts { threads, chunk: 1024, piece: 1 << 20, part: 1 << 16 });
+            let (out, ok, _) = decode(&cut, 1 << 30, Cuts { threads, chunk: 1024, piece: 1 << 16 });
             assert!(ok == whole && out == plain, "{threads}: {} bytes and not {}", out.len(), plain.len());
         }
     }
@@ -846,7 +895,7 @@ mod tests {
     fn capped_truncated_and_stopped() {
         let (z, plain, _) = sample(8, 40, 3000, 200);
         for threads in [1, 3] {
-            let cuts = Cuts { threads, chunk: 2048, piece: 50_000, part: 40_000 };
+            let cuts = Cuts { threads, chunk: 2048, piece: 50_000 };
             let (out, ok, _) = decode(&z, 70_001, cuts);
             assert!(!ok && out == plain[..70_001]);
             let (out, ok, _) = decode(&z[..z.len() / 2], 1 << 30, cuts);
@@ -881,7 +930,7 @@ mod tests {
                 })
                 .collect();
             let (plain, _) = inflate::inflate(&v, false, 0, 1 << 20);
-            let (out, _, _) = decode(&v, 1 << 20, Cuts { threads: 3, chunk: 1024, piece: WINDOW, part: WINDOW });
+            let (out, _, _) = decode(&v, 1 << 20, Cuts { threads: 3, chunk: 1024, piece: WINDOW });
             assert!(out == plain, "{len}");
         }
     }

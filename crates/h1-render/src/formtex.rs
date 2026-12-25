@@ -4,8 +4,10 @@
 //!
 //! A texture holds the group at four samples per device pixel or more (sides are
 //! powers of two, so that near sizes share one), which is what keeps a copy of a
-//! copy of a copy sharp. A group whose content depends on the graphics state it
-//! inherits is kept once per state.
+//! copy of a copy sharp. The texture of a group too large for that is not as sharp
+//! as the group: it saves drawing the group again within a page, but a page that
+//! shows the group once draws it directly, whatever other pages left. A group whose
+//! content depends on the graphics state it inherits is kept once per state.
 
 use std::sync::Arc;
 
@@ -82,6 +84,8 @@ impl Inherit {
 pub(super) struct FormTex {
     inherit: Inherit,
     tex: Option<Arc<Tex>>,
+    /// The last drawing of a page that asked for it.
+    asked: usize,
 }
 
 /// The side of the texture for a footprint of `d` device pixels.
@@ -133,6 +137,9 @@ impl<'a> Interp<'a> {
             no_color: self.t.no_color,
         };
         let key = (form.key, tw, th);
+        // Fewer texels per pixel of the page than a texture should have.
+        let coarse = (tw as f64 / dw).min(th as f64 / dh) * self.dev < OVERSAMPLE;
+        let drawing = self.cache.drawing;
         let list = self.cache.form_tex.entry(key).or_default();
         let tex = match list.iter().position(|e| e.inherit.same(&inherit)) {
             None => {
@@ -140,10 +147,16 @@ impl<'a> Interp<'a> {
                 if list.len() >= MAX_VARIANTS {
                     list.clear();
                 }
-                list.push(FormTex { inherit, tex: None });
+                list.push(FormTex { inherit, tex: None, asked: drawing });
                 return false;
             }
-            Some(i) => list[i].tex.clone(),
+            Some(i) => {
+                let e = &mut list[i];
+                if std::mem::replace(&mut e.asked, drawing) != drawing && coarse {
+                    return false;
+                }
+                e.tex.clone()
+            }
         };
         let to_tex = Matrix::translate(-b.x0, -b.y0).then(&Matrix::scale(tw as f64 / b.width(), th as f64 / b.height()));
         let tex = match tex {
@@ -171,7 +184,7 @@ impl<'a> Interp<'a> {
                 let list = self.cache.form_tex.entry(key).or_default();
                 match list.iter_mut().find(|e| e.inherit.same(&inherit)) {
                     Some(e) => e.tex = Some(t.clone()),
-                    None => list.push(FormTex { inherit, tex: Some(t.clone()) }),
+                    None => list.push(FormTex { inherit, tex: Some(t.clone()), asked: drawing }),
                 }
                 t
             }

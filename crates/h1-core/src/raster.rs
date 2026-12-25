@@ -607,7 +607,7 @@ impl Raster {
             self.held = Held::None;
             self.contour.clear();
             self.reset();
-            return Some(Shape { clip: b, body });
+            return Some(Shape { clip: b, body, lone: false });
         }
         self.points();
         let clip = self.prepare()?;
@@ -617,6 +617,7 @@ impl Raster {
         }
         let shape = Shape {
             clip,
+            lone: false,
             body: Body::Outline {
                 pts: take(&mut self.pts),
                 chains: take(&mut self.chains),
@@ -641,7 +642,7 @@ impl Raster {
             self.held = Held::None;
             self.contour.clear();
             self.reset();
-            return Some(Shape { clip: b, body: Body::Rect(r) });
+            return Some(Shape { clip: b, body: Body::Rect(r), lone: false });
         }
         self.points();
         let clip = self.prepare()?;
@@ -658,6 +659,7 @@ impl Raster {
                 bands: self.bands,
                 scale: key_scale(clip.width()),
             },
+            lone: false,
         };
         self.reset();
         Some(shape)
@@ -694,6 +696,8 @@ fn parallel(cx: &Ctx, b: IRect) -> Cov {
 pub struct Shape {
     clip: IRect,
     body: Body,
+    /// Nothing is expected to have a border in common with it, as with letters.
+    pub lone: bool,
 }
 
 /// Most pixels a shape stores as they are.

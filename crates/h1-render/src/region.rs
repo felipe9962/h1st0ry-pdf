@@ -96,6 +96,7 @@ impl Renderer {
         // Whole pixels, so everything lands on the same fractions of a pixel as in the full page.
         let ctm = frame.pixel_matrix(side).then(&Matrix::translate(-f64::from(r.x0), -f64::from(r.y0)));
         let (partial, canvas) = self.draw(&page, rw, rh, ctm, 1.0, deadline, Pass::Plain);
-        Ok(Rendered { width: rw, height: rh, rgb: canvas.into_rgb8(), pt: frame.size(), partial, met: 0, work: 0, fine: false })
+        let painted = canvas.into_rgb8_of(1);
+        Ok(Rendered { width: rw, height: rh, rgb: painted.rgb, pt: frame.size(), partial: partial || painted.late, met: 0, work: 0, fine: false })
     }
 }

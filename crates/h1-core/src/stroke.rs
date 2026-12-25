@@ -11,9 +11,10 @@
 
 use std::cell::Cell;
 
-use crate::geom::{Matrix, Point, Rect};
+use crate::cov::{Cov, Span};
+use crate::geom::{IRect, Matrix, Point, Rect};
 use crate::path::{Path, TOLERANCE, Verb};
-use crate::raster::Raster;
+use crate::raster::{FillRule, Raster};
 
 #[cfg(test)]
 mod reference;
@@ -63,7 +64,8 @@ const SCALLOP: f64 = 1.0 / 256.0;
 /// a point.
 const FLAT_JOIN: f64 = 1.0 / 1024.0;
 
-/// Most dashes of one path; the gaps after them are filled in.
+/// Most dashes that are made at once. A path that takes more is stroked in parts of the page (see
+/// [`stroke_parts`]); those of one pixel that still take more have the gaps after them filled in.
 const MOST_DASHES: usize = 1 << 20;
 
 #[derive(Default)]
@@ -270,9 +272,8 @@ impl Ctx<'_> {
         self.left = c;
     }
 
-    /// Whether a segment covers the whole visible area, with its caps if it is `alone`.
-    fn covers(&self, view: &[Point; 4], a: Point, (d, len): (Point, f64), alone: bool) -> bool {
-        let caps = if alone { self.cap } else { Cap::Butt };
+    /// Whether a segment covers the whole visible area, with these caps.
+    fn covers(&self, view: &[Point; 4], a: Point, (d, len): (Point, f64), caps: Cap) -> bool {
         view.iter().all(|&p| {
             let (along, beside) = place(p, a, d);
             let off = along - along.clamp(0.0, len);
@@ -310,7 +311,11 @@ impl Ctx<'_> {
             }
             return;
         }
-        if n == 2 {
+        let mut caps = [self.cap; 2];
+        if n == 2 && closed {
+            // A line that goes back to where it began has a join at each end and no cap: a round one goes
+            // around the end, and the others leave it as it is cut.
+            caps = [0, 1].map(|i| if self.join == Join::Round || self.smooth[i] { Cap::Round } else { Cap::Butt });
             closed = false;
         }
         let segs = if closed { n } else { n - 1 };
@@ -321,7 +326,7 @@ impl Ctx<'_> {
             self.dirs.push((Point::new(d.x / l, d.y / l), l));
         }
         if let Some(view) = &self.view {
-            self.covered = self.dirs.iter().zip(&self.pts).any(|(&d, &a)| self.covers(view, a, d, n == 2));
+            self.covered = self.dirs.iter().zip(&self.pts).any(|(&d, &a)| self.covers(view, a, d, if n == 2 && caps[0] == caps[1] { caps[0] } else { Cap::Butt }));
             if self.covered {
                 return;
             }
@@ -335,7 +340,7 @@ impl Ctx<'_> {
             let ((d0, l0), (d1, l1)) = (self.dirs[n - 1], self.dirs[0]);
             self.corner(self.pts[0], d0, d1, l0.min(l1), self.smooth[0], true);
         } else {
-            Self::cap(&mut self.left, self.cap, self.step, self.pts[0], mul(left(self.dirs[0].0), -hw));
+            Self::cap(&mut self.left, caps[0], self.step, self.pts[0], mul(left(self.dirs[0].0), -hw));
         }
         for i in 1..segs {
             let ((d0, l0), (d1, l1)) = (self.dirs[i - 1], self.dirs[i]);
@@ -346,7 +351,7 @@ impl Ctx<'_> {
             self.emit(l.iter().rev());
             self.emit(r.iter());
         } else {
-            Self::cap(&mut l, self.cap, self.step, self.pts[n - 1], mul(left(self.dirs[segs - 1].0), hw));
+            Self::cap(&mut l, caps[1], self.step, self.pts[n - 1], mul(left(self.dirs[segs - 1].0), hw));
             self.emit(r.iter().chain(l.iter().rev()));
         }
         l.clear();
@@ -459,6 +464,8 @@ struct Dashes<'a> {
     closes: f64,
     /// The caps fill in every gap.
     solid: bool,
+    /// After this many dashes the gaps are filled in.
+    most: usize,
     /// Corners of the visible area, half the width of the pen and its cap, and what to add to
     /// every distance to be on the safe side.
     view: [Point; 4],
@@ -611,7 +618,7 @@ impl Dashes<'_> {
             } else {
                 more.set(out(cur));
             }
-            *made >= MOST_DASHES
+            *made >= self.most
         };
         let mut solid = self.solid;
         let mut cur = Poly::default();
@@ -742,15 +749,88 @@ impl Dashes<'_> {
 /// which the resulting coverage must be scaled (1 except for dash patterns
 /// too fine to resolve, see [`MIN_DASH_PERIOD_PX`]).
 pub fn stroke_into(path: &Path, style: &StrokeStyle, m: &Matrix, r: &mut Raster) -> f64 {
+    let clip = r.clip();
+    stroke_within(path, style, m, clip, Some(r), MOST_DASHES).0
+}
+
+/// Whether stroking `path` within `clip` takes more dashes than are made at once: [`stroke_parts`]
+/// strokes it then.
+pub fn dashes_many(path: &Path, style: &StrokeStyle, m: &Matrix, clip: IRect) -> bool {
+    if style.dash.is_empty() || clip.is_empty() {
+        return false;
+    }
+    // No more of them than fit along the whole path, a bound that costs nothing.
+    let period: f64 = style.dash.iter().sum();
+    let long: f64 = path.pts.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum();
+    let most = (long / period + path.pts.len() as f64) * style.dash.len() as f64;
+    if most < MOST_DASHES as f64 {
+        return false;
+    }
+    stroke_within(path, style, m, clip, None, MOST_DASHES).1 >= MOST_DASHES
+}
+
+/// The coverage within `clip` of the stroked `path`, drawn part by part of `clip` so that none takes
+/// more dashes than are made at once: what each part holds is the same as if it were drawn whole.
+pub fn stroke_parts(path: &Path, style: &StrokeStyle, m: &Matrix, r: &mut Raster, clip: IRect) -> Cov {
+    let mut out = Cov::new(clip.y0);
+    stroke_part(path, style, m, r, clip, MOST_DASHES, &mut out);
+    out.trim();
+    out
+}
+
+/// Appends to `out`, which ends above `clip`, the coverage of the stroked `path` within it, made
+/// with fewer than `most` dashes at once.
+fn stroke_part(path: &Path, style: &StrokeStyle, m: &Matrix, r: &mut Raster, clip: IRect, most: usize, out: &mut Cov) {
+    fn join(out: &mut Cov, part: &Cov) {
+        if !part.is_empty() {
+            out.skip_rows(part.y0 - out.y1());
+            out.append(part);
+        }
+    }
+    if clip.is_empty() {
+        return;
+    }
+    let (wide, high) = (clip.width() > 1, clip.height() > 1);
+    if !(wide || high) || stroke_within(path, style, m, clip, None, most).1 < most {
+        r.begin(clip);
+        stroke_within(path, style, m, clip, Some(r), most);
+        join(out, &r.finish(FillRule::NonZero));
+    } else if high {
+        let mid = clip.y0 + clip.height() / 2;
+        stroke_part(path, style, m, r, IRect { y1: mid, ..clip }, most, out);
+        stroke_part(path, style, m, r, IRect { y0: mid, ..clip }, most, out);
+    } else {
+        // A single row: its halves side by side.
+        let mid = clip.x0 + clip.width() / 2;
+        let mut row = Cov::new(clip.y0);
+        for half in [IRect { x1: mid, ..clip }, IRect { x0: mid, ..clip }] {
+            let mut part = Cov::new(clip.y0);
+            stroke_part(path, style, m, r, half, most, &mut part);
+            for run in part.row(clip.y0) {
+                match part.span(run) {
+                    Span::Solid => row.push_solid(run.x0, run.x1),
+                    Span::Aa(v) => row.push_values(run.x0, v),
+                }
+            }
+        }
+        row.end_row();
+        join(out, &row);
+    }
+}
+
+/// Strokes `path` as far as it shows within `clip` into `r`, whose clip that is, with the gaps
+/// after `most` dashes filled in; with no raster it only counts the dashes, up to `most` of them.
+/// Returns the factor by which the coverage must be scaled and the dashes made, none if the path is
+/// not drawn dash by dash.
+fn stroke_within(path: &Path, style: &StrokeStyle, m: &Matrix, clip: IRect, r: Option<&mut Raster>, most: usize) -> (f64, usize) {
     let scale = m.mean_scale();
     let max_scale = m.max_scale();
     if !(scale.is_finite() && scale > 0.0 && max_scale.is_finite()) || !style.width.is_finite() {
-        return 1.0;
+        return (1.0, 0);
     }
     // A zero width means the thinnest line the device can draw.
     let hw = if style.width <= 0.0 { 0.5 / scale } else { style.width * 0.5 };
     let hw_dev = hw * max_scale;
-    let clip = r.clip();
     let grow = hw_dev * style.miter_limit.max(1.5) + 2.0;
     let guard = Rect::new(clip.x0 as f64 - grow, clip.y0 as f64 - grow, clip.x1 as f64 + grow, clip.y1 as f64 + grow);
 
@@ -761,6 +841,65 @@ pub fn stroke_into(path: &Path, style: &StrokeStyle, m: &Matrix, r: &mut Raster)
     let back = m.invert();
     let view = back.map(|b| [b.apply(x0, y0), b.apply(x1, y0), b.apply(x1, y1), b.apply(x0, y1)]);
     let wide = 2.0 * hw_dev >= (x1 - x0).min(y1 - y0);
+    let doubled: Vec<f64>;
+    let pattern: &[f64] = if style.dash.len() % 2 == 1 {
+        doubled = style.dash.iter().chain(style.dash.iter()).copied().collect();
+        &doubled
+    } else {
+        &style.dash
+    };
+    let period: f64 = pattern.iter().sum();
+    let ok = pattern.iter().all(|d| *d >= 0.0) && period > 0.0 && period.is_finite() && style.dash_phase.is_finite();
+    let mut tint = 1.0;
+    let dashes = match (back, view) {
+        (Some(back), Some(view)) if ok && period * scale >= MIN_DASH_PERIOD_PX => {
+            let closes = match style.cap {
+                Cap::Butt => 0.0,
+                Cap::Square => 2.0 * hw,
+                Cap::Round => {
+                    let s = (SCALLOP / max_scale).min(hw);
+                    2.0 * (s * (2.0 * hw - s)).sqrt()
+                }
+            };
+            let mut ends = pattern.to_vec();
+            for i in 1..ends.len() {
+                ends[i] += ends[i - 1];
+            }
+            Some(Dashes {
+                pattern,
+                ends,
+                phase: style.dash_phase.rem_euclid(period),
+                closes,
+                solid: pattern.chunks(2).all(|p| p[1] <= closes),
+                most,
+                view,
+                hw,
+                cap: style.cap,
+                // Two pixels, in whatever direction they are longest.
+                margin: 2.0 * back.max_scale(),
+                m,
+                guard,
+            })
+        }
+        _ => None,
+    };
+    let mut made = 0;
+    let Some(r) = r else {
+        // The last dash of a line is given without being counted as made.
+        let mut given = 0;
+        if let Some(dashes) = &dashes {
+            for p in &polys {
+                dashes.split(p, &mut made, &mut |_| {
+                    given += 1;
+                    given < most
+                });
+                if made.max(given) >= most {
+                    break;
+                }
+            }
+        }
+        return (1.0, made.max(given));
+    };
     let mut cx = Ctx {
         r,
         m: *m,
@@ -779,45 +918,8 @@ pub fn stroke_into(path: &Path, style: &StrokeStyle, m: &Matrix, r: &mut Raster)
         right: Vec::new(),
         dev: Vec::new(),
     };
-    let doubled: Vec<f64>;
-    let pattern: &[f64] = if style.dash.len() % 2 == 1 {
-        doubled = style.dash.iter().chain(style.dash.iter()).copied().collect();
-        &doubled
-    } else {
-        &style.dash
-    };
-    let period: f64 = pattern.iter().sum();
-    let ok = pattern.iter().all(|d| *d >= 0.0) && period > 0.0 && period.is_finite() && style.dash_phase.is_finite();
-    let mut tint = 1.0;
-    match (back, view) {
-        (Some(back), Some(view)) if ok && period * scale >= MIN_DASH_PERIOD_PX => {
-            let closes = match style.cap {
-                Cap::Butt => 0.0,
-                Cap::Square => 2.0 * hw,
-                Cap::Round => {
-                    let s = (SCALLOP / max_scale).min(hw);
-                    2.0 * (s * (2.0 * hw - s)).sqrt()
-                }
-            };
-            let mut ends = pattern.to_vec();
-            for i in 1..ends.len() {
-                ends[i] += ends[i - 1];
-            }
-            let dashes = Dashes {
-                pattern,
-                ends,
-                phase: style.dash_phase.rem_euclid(period),
-                closes,
-                solid: pattern.chunks(2).all(|p| p[1] <= closes),
-                view,
-                hw,
-                cap: style.cap,
-                // Two pixels, in whatever direction they are longest.
-                margin: 2.0 * back.max_scale(),
-                m,
-                guard,
-            };
-            let mut made = 0;
+    match &dashes {
+        Some(dashes) => {
             for p in &polys {
                 dashes.split(p, &mut made, &mut |dash| {
                     cx.polyline(dash);
@@ -825,7 +927,7 @@ pub fn stroke_into(path: &Path, style: &StrokeStyle, m: &Matrix, r: &mut Raster)
                 });
             }
         }
-        _ => {
+        None => {
             polys.iter().for_each(|p| cx.polyline(p));
             if ok {
                 // Inked fraction of one period, caps included.
@@ -839,7 +941,7 @@ pub fn stroke_into(path: &Path, style: &StrokeStyle, m: &Matrix, r: &mut Raster)
         // The visible area itself, the same way around as everything else.
         if m.det() > 0.0 { cx.emit(view.iter()) } else { cx.emit(view.iter().rev()) }
     }
-    tint
+    (tint, made)
 }
 
 #[cfg(test)]
@@ -896,6 +998,21 @@ mod tests {
         let st = StrokeStyle { width: 2.0, ..Default::default() };
         let a = area(&s, &st, &Matrix::scale(3.0, 3.0));
         assert!((a - 9.0 * (22.0 * 22.0 - 18.0 * 18.0)).abs() < 1e-2, "{a}");
+        // A line that is closed turns right back at each end: its ends are joins, whatever the caps are.
+        let mut back = Path::new();
+        back.move_to(20.5, 50.25);
+        back.line_to(120.5, 50.25);
+        back.close();
+        for cap in [Cap::Butt, Cap::Round, Cap::Square] {
+            let mut st = StrokeStyle { width: 6.0, cap, join: Join::Round, ..Default::default() };
+            let a = area(&back, &st, &m);
+            assert!((a - (600.0 + std::f64::consts::PI * 9.0)).abs() < 0.1, "{cap:?}: {a}");
+            for join in [Join::Miter, Join::Bevel] {
+                st.join = join;
+                let a = area(&back, &st, &m);
+                assert!((a - 600.0).abs() < 1e-3, "{cap:?} {join:?}: {a}");
+            }
+        }
         // Zero-length subpath with round caps: a dot.
         let mut d = Path::new();
         d.move_to(60.0, 60.0);
@@ -1116,5 +1233,100 @@ mod tests {
         assert!((250.0..=650.0).contains(&a), "anisotropic 1e13: {a}");
 
         assert!(t.elapsed() < Duration::from_secs(1), "huge dash tests took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn parts_hold_what_the_whole_does() {
+        let clip = IRect { x0: 0, y0: 0, x1: 96, y1: 80 };
+        // Steep lines apart from each other: dashes begin or end at few heights in any one row
+        // and none cross, which is what the raster is exact with.
+        let mut lines = Path::new();
+        for i in 0..12 {
+            lines.move_to(2.3 + 7.8 * i as f64, -20.0 - 1.37 * i as f64);
+            lines.line_to(3.8 + 7.8 * i as f64, 100.0);
+        }
+        // Corners, where the outline of a dash crosses itself, and a curve.
+        let mut closed = Path::new();
+        closed.move_to(10.0, 2.5);
+        closed.line_to(30.0, 78.0);
+        closed.line_to(50.0, 2.0);
+        closed.line_to(70.0, 78.5);
+        closed.line_to(90.0, 2.5);
+        closed.close();
+        closed.move_to(40.25, 30.5);
+        closed.cubic_to(44.0, 50.0, 52.0, 50.0, 55.5, 31.0);
+        let mut seed = 7u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut split = 0;
+        for case in 0..60 {
+            let (path, near) = if case % 2 == 0 { (&lines, 1e-4) } else { (&closed, 0.05) };
+            let cap = [Cap::Butt, Cap::Round, Cap::Square][case % 3];
+            let join = [Join::Miter, Join::Round, Join::Bevel][case / 3 % 3];
+            let dash: Vec<f64> = (0..[2, 4, 3][case % 3]).map(|_| 6.0 + 8.0 * rnd()).collect();
+            let style =
+                StrokeStyle { width: 0.3 + 1.7 * rnd(), cap, join, miter_limit: 1.5, dash: dash.into(), dash_phase: 9.0 * rnd() };
+            let a = 0.05 * rnd();
+            let m = Matrix::new(a.cos(), a.sin(), -a.sin(), a.cos(), 3.0 * rnd(), 2.0 * rnd());
+            let mut r = Raster::new();
+            r.begin(clip);
+            assert_eq!(stroke_into(path, &style, &m, &mut r), 1.0);
+            let whole = r.finish(FillRule::NonZero);
+            assert!(whole.area() > 50.0);
+            for most in [16, 60] {
+                split += (stroke_within(path, &style, &m, clip, None, most).1 >= most) as usize;
+                let mut parts = Cov::new(clip.y0);
+                stroke_part(path, &style, &m, &mut r, clip, most, &mut parts);
+                for y in clip.y0..clip.y1 {
+                    for x in clip.x0..clip.x1 {
+                        let (w, p) = (whole.at(x, y), parts.at(x, y));
+                        assert!((w - p).abs() < near as f32, "case {case}, {most} at once, {x},{y}: {w} whole, {p} in parts");
+                    }
+                }
+                assert!((whole.area() - parts.area()).abs() < 20.0 * near, "case {case}: {} whole, {} in parts", whole.area(), parts.area());
+            }
+        }
+        assert!(split > 60, "{split}");
+    }
+
+    #[test]
+    fn dashes_beyond_the_millionth_are_dashes_still() {
+        // 2200 lines of 512 dashes each, a pixel long and a pixel apart: every other column is inked.
+        let clip = IRect { x0: 0, y0: 0, x1: 1024, y1: 2200 };
+        let mut lines = Path::new();
+        for i in 0..2200 {
+            lines.move_to(0.0, i as f64 + 0.5);
+            lines.line_to(1024.0, i as f64 + 0.5);
+        }
+        let style = StrokeStyle { width: 1.0, dash: vec![1.0, 1.0].into(), ..Default::default() };
+        let m = Matrix::IDENTITY;
+        assert!(dashes_many(&lines, &style, &m, clip));
+        let few = IRect { y1: 2000, ..clip };
+        assert!(!dashes_many(&lines, &style, &m, few));
+        let mut r = Raster::new();
+        let cov = stroke_parts(&lines, &style, &m, &mut r, clip);
+        assert!((cov.area() - 512.0 * 2200.0).abs() < 1e-3, "{}", cov.area());
+        for y in [0, 1, 1023, 1024, 2047, 2048, 2050, 2199] {
+            for x in [0, 1, 2, 3, 510, 511, 1022, 1023] {
+                assert_eq!(cov.at(x, y), if x % 2 == 0 { 1.0 } else { 0.0 }, "{x},{y}");
+            }
+        }
+        // A single row with that many: its parts, side by side. Four lines an eighth of a pixel
+        // wide with 32 dashes to the pixel.
+        let row = IRect { x0: 0, y0: 0, x1: 16384, y1: 1 };
+        let mut flat = Path::new();
+        for i in 0..4 {
+            flat.move_to(0.0, 0.0625 + 0.25 * i as f64);
+            flat.line_to(16384.0, 0.0625 + 0.25 * i as f64);
+        }
+        let style = StrokeStyle { width: 0.125, dash: vec![1.0 / 64.0, 1.0 / 64.0].into(), ..Default::default() };
+        assert!(dashes_many(&flat, &style, &m, row));
+        let cov = stroke_parts(&flat, &style, &m, &mut r, row);
+        assert!((cov.area() - 0.25 * 16384.0).abs() < 1.0, "{}", cov.area());
+        for x in 0..16384 {
+            assert!((cov.at(x, 0) - 0.25).abs() < 0.02, "{x}: {}", cov.at(x, 0));
+        }
     }
 }

@@ -485,6 +485,52 @@ fn requested_bands_match_the_reference() {
 }
 
 #[test]
+fn rows_of_aligned_shapes_are_exact() {
+    // However many shapes start and end at the same heights in a row: a long dashed line, the
+    // cells of a table, the bars of a chart.
+    let mut r = Raster::new();
+    let b = IRect { x0: 0, y0: 0, x1: 2000, y1: 8 };
+    for n in [8, 16, 17, 40, 399] {
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            r.begin(b);
+            for i in 0..n {
+                let x = 0.5 + 5.0 * i as f64;
+                rect(&mut r, x, 2.3, x + 3.0, 4.7);
+            }
+            let c = r.finish(rule);
+            assert!((c.area() - n as f64 * 3.0 * 2.4).abs() < 1e-3, "{n}: {}", c.area());
+            for i in 0..n {
+                let x = 1 + 5 * i as i32;
+                let (top, mid, low) = (c.at(x, 2), c.at(x, 3), c.at(x, 4));
+                assert!((top - 0.7).abs() < 1e-5 && mid == 1.0 && (low - 0.7).abs() < 1e-5, "{n}, {i}: {top} {mid} {low}");
+            }
+        }
+    }
+}
+
+#[test]
+fn aligned_ends_match_the_reference() {
+    // Many chain ends in a row at few heights, where the row is cut at each of them whether the
+    // shapes overlap or not, and at a few too many, where it is sampled.
+    let mut c = Check::new(11);
+    let mut rng = Rng(16);
+    for (i, heights) in [1, 2, 5, 16, 17, 32, 33, 40].into_iter().enumerate() {
+        let ys: Vec<f64> = (0..heights).map(|_| rng.range(0.1, 0.9)).collect();
+        for count in [20, 200] {
+            let all: Contours = (0..count)
+                .map(|k| {
+                    let (x, w) = (rng.range(0.0, 120.0), rng.range(0.05, if i % 2 == 0 { 0.5 } else { 6.0 }));
+                    let (t, b) = (ys[(k + rng.int(0, 2) as usize) % heights], 3.0 + ys[rng.int(0, heights as i32) as usize]);
+                    let skew = if k % 3 == 0 { rng.range(-0.5, 0.5) } else { 0.0 };
+                    vec![[x, t], [x + w, t], [x + w + skew, b], [x + skew, b]]
+                })
+                .collect();
+            c.contours("aligned", IRect { x0: 0, y0: 0, x1: 128, y1: 7 }, &all);
+        }
+    }
+}
+
+#[test]
 fn extreme_coordinates() {
     let mut c = Check::new(11);
     let mut rng = Rng(16);

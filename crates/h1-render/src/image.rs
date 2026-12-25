@@ -175,6 +175,7 @@ impl Interp<'_> {
     }
 
     fn paint_image(&mut self, img: &Image) {
+        self.clock();
         if img.width == 0 || img.height == 0 {
             return;
         }

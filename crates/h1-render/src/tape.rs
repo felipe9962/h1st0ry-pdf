@@ -20,6 +20,8 @@ use h1_core::sys::{SharedMut, pool};
 
 use crate::canvas::{Blend, Canvas, Clip, Paint, Shader, SoftMask, Source, dabs, rgb8};
 use crate::clip::{ClipNode, ClipWork, collect_step_nodes, commit_span, intersect_chain_leaf_to_root, intersect_clip_shape, intersect_raster_shape, is_descendant};
+use crate::seam::Seams;
+use crate::speck::{Speck, Specks};
 
 /// A run of plain paint this long that would cover its band this many times over is laid from
 /// the front (see `canvas::Behind`).
@@ -60,6 +62,15 @@ impl Dab {
     #[inline(always)]
     pub fn new(x: i32, y: i32, a: f32, rgb: [f32; 3]) -> Dab {
         Dab { x, y, a, ink: [rgb[0] * a, rgb[1] * a, rgb[2] * a] }
+    }
+
+    /// Leaves the part `k` of it.
+    #[inline(always)]
+    fn scale(&mut self, k: f32) {
+        self.a *= k;
+        for c in &mut self.ink {
+            *c *= k;
+        }
     }
 
     /// Lays `d` over this one: a dab that does what the two of them do, one after the other.
@@ -143,6 +154,11 @@ pub struct Tape {
     /// For the pixels of each band with many dabs, the last one on each, counted from one. One from
     /// before the open run began says nothing.
     last: Vec<Vec<u32>>,
+    /// Marks painted after all the rest, not laid as dabs yet since more may join them…
+    specks: Specks,
+    /// … and, on a tape that is held, those painted before all the rest: they may join the last of
+    /// the tape it is appended to.
+    ahead_of_all: Option<Box<Specks>>,
     /// The band of every row.
     band_of: Vec<u32>,
     /// The open groups, the page first: where paint can reach, and whether it is a knockout group.
@@ -158,6 +174,8 @@ pub struct Tape {
     clips: HashSet<usize>,
     /// Some operation recorded is under a nest of clips (see `clip_run`).
     nested: bool,
+    /// The clip of one shape that the dabs laid from now on are under (see [`Tape::under`]).
+    under: Option<Arc<ClipNode>>,
     /// The buffers behind the paint of the operations recorded, and how many bytes they are.
     buffers: HashSet<usize>,
     holding: usize,
@@ -190,10 +208,17 @@ struct Work {
     ws: Scratch,
     raster: Raster,
     clip: ClipWork,
+    seams: Seams,
 }
 
 thread_local! {
-    static WORK: RefCell<Work> = RefCell::new(Work { canvas: Canvas::new(0, 0), ws: Scratch::default(), raster: Raster::new(), clip: ClipWork::default() });
+    static WORK: RefCell<Work> = RefCell::new(Work {
+        canvas: Canvas::new(0, 0),
+        ws: Scratch::default(),
+        raster: Raster::new(),
+        clip: ClipWork::default(),
+        seams: Seams::default(),
+    });
 }
 
 impl Tape {
@@ -212,6 +237,8 @@ impl Tape {
             stores: Vec::new(),
             open: vec![SHUT; n],
             last: vec![Vec::new(); n],
+            specks: Specks::default(),
+            ahead_of_all: None,
             band_of: (0..h).map(|y| (y / rows) as u32).collect(),
             groups: vec![(IRect { x0: 0, y0: 0, x1: w, y1: h }, false)],
             bytes: 0,
@@ -219,6 +246,7 @@ impl Tape {
             held: false,
             clip_seen: 0,
             nested: false,
+            under: None,
             clips: HashSet::new(),
             buffers: HashSet::new(),
             holding: 0,
@@ -271,6 +299,15 @@ impl Tape {
             debug_assert!(false, "tapes that cannot be joined");
             return;
         }
+        if let Some(first) = other.ahead_of_all.take() {
+            self.join(*first);
+        }
+        if other.blank() {
+            self.join(other.specks);
+            return;
+        }
+        self.settle();
+        std::mem::swap(&mut self.specks, &mut other.specks);
         let base = self.cmds.len() as u32;
         self.cmds.append(&mut other.cmds);
         let first = self.stores.len() as u32 + 1;
@@ -327,6 +364,54 @@ impl Tape {
         self.ahead();
     }
 
+    /// Whether nothing but specks has been recorded.
+    fn blank(&self) -> bool {
+        self.cmds.is_empty() && self.bins.iter().all(|b| b.is_empty())
+    }
+
+    /// Paints an opaque mark no larger than a pixel. Only while [`Tape::plain`].
+    #[inline]
+    pub fn speck(&mut self, s: &Speck, clip: &Clip, rgb: [f32; 3]) {
+        if self.specks.is_empty() || !self.specks.takes(rgb, clip) {
+            self.settle();
+            self.specks.begin(rgb, clip, self.w, self.h);
+        }
+        self.specks.add(s);
+    }
+
+    /// Paints the marks gathered on another tape after those of this one.
+    fn join(&mut self, other: Specks) {
+        let Some((rgb, clip)) = other.kind().filter(|_| !other.is_empty()) else { return };
+        if self.specks.is_empty() || !self.specks.takes(rgb, clip) {
+            self.settle();
+            self.specks.begin(rgb, clip, self.w, self.h);
+        }
+        self.specks.join(&other);
+    }
+
+    /// Lays the marks gathered so far: something else comes after them.
+    #[inline]
+    fn settle(&mut self) {
+        if !self.specks.is_empty() {
+            self.lay_specks();
+        }
+    }
+
+    #[cold]
+    fn lay_specks(&mut self) {
+        let mut specks = std::mem::take(&mut self.specks);
+        if self.held && self.ahead_of_all.is_none() && self.blank() {
+            specks.close();
+            self.ahead_of_all = Some(Box::new(specks));
+            return;
+        }
+        // They come with what their own clips let through.
+        let under = self.under.take();
+        specks.lay(|d| self.dab(d));
+        self.under = under;
+        self.specks = specks;
+    }
+
     /// The device rectangle paint can currently reach.
     #[inline]
     pub fn rect(&self) -> IRect {
@@ -342,6 +427,7 @@ impl Tape {
         if a >= b || r.x0 >= r.x1 {
             return false;
         }
+        self.settle();
         let i = self.cmds.len() as u32;
         self.cmds.push(cmd);
         for band in (a / self.rows) as usize..=((b - 1) / self.rows) as usize {
@@ -356,12 +442,38 @@ impl Tape {
         self.groups.len() == 1
     }
 
+    /// Has the dabs laid from now on be under `clip`: each of them is left with the part of it that
+    /// the clip lets through on its pixel, as the coverage of any other paint is. Says whether it
+    /// can be done: not under a nest of clips.
+    #[inline]
+    pub fn under(&mut self, clip: &Clip) -> bool {
+        match (&self.under, &clip.mask) {
+            (None, None) => true,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+            (_, Some(b)) if b.nested => false,
+            (_, mask) => {
+                self.under = mask.clone();
+                true
+            }
+        }
+    }
+
     /// Lays a dab on a pixel of the page. Only while [`Tape::plain`].
     #[inline]
-    pub fn dab(&mut self, d: Dab) {
+    pub fn dab(&mut self, mut d: Dab) {
         if d.x < 0 || d.x >= self.w || d.y < 0 || d.y >= self.h {
             return;
         }
+        if let Some(clip) = &self.under {
+            let part = clip.cover(d.x, d.y);
+            if part < 255 {
+                if part == 0 {
+                    return;
+                }
+                d.scale(part as f32 * (1.0 / 255.0));
+            }
+        }
+        self.settle();
         let b = self.band_of[d.y as usize] as usize;
         let (bin, store, last) = (&mut self.bins[b], &mut self.dabs[b], &mut self.last[b]);
         let at = store.len() as u32 & !DABS;
@@ -399,6 +511,37 @@ impl Tape {
     /// Lays `dabs` one after the other, as [`Tape::dab`] would each of them: those that follow each
     /// other in a band, at once.
     pub fn dabs(&mut self, dabs: &[Dab]) {
+        let Some(clip) = self.under.take() else { return self.whole(dabs) };
+        // Those that follow each other where the clip lets everything through go as they are.
+        let mut at = 0;
+        while at < dabs.len() {
+            let mut end = at;
+            while end < dabs.len() && clip.cover(dabs[end].x, dabs[end].y) == 255 {
+                end += 1;
+            }
+            if end > at {
+                self.whole(&dabs[at..end]);
+                at = end;
+            }
+            while at < dabs.len() {
+                let mut d = dabs[at];
+                let part = clip.cover(d.x, d.y);
+                if part == 255 {
+                    break;
+                }
+                at += 1;
+                if part > 0 {
+                    d.scale(part as f32 * (1.0 / 255.0));
+                    self.dab(d);
+                }
+            }
+        }
+        self.under = Some(clip);
+    }
+
+    /// [`Tape::dabs`], for dabs that no clip takes anything from.
+    fn whole(&mut self, dabs: &[Dab]) {
+        self.settle();
         let (w, h) = (self.w, self.h);
         let inside = move |d: &Dab| d.x >= 0 && d.x < w && d.y >= 0 && d.y < h;
         let mut at = 0;
@@ -609,13 +752,14 @@ impl Tape {
             if k & DABS != 0 {
                 break;
             }
-            let (pen, r) = match &self.cmds[k as usize] {
-                Cmd::Fill { cov, clip, pen } => (pen, cov.bounds().intersect(&clip.rect)),
-                Cmd::Shape { shape, clip, pen } => (pen, shape.bounds().intersect(&clip.rect)),
-                Cmd::Area { clip, pen } => (pen, clip.rect),
+            let (pen, clip, r) = match &self.cmds[k as usize] {
+                Cmd::Fill { cov, clip, pen } => (pen, clip, cov.bounds().intersect(&clip.rect)),
+                Cmd::Shape { shape, clip, pen } => (pen, clip, shape.bounds().intersect(&clip.rect)),
+                Cmd::Area { clip, pen } => (pen, clip, clip.rect),
                 _ => break,
             };
-            if !(matches!(pen.ink, Ink::Solid(_)) && pen.blend == Blend::Normal && pen.smask.is_none() && pen.alpha > 0.0) {
+            // What is under a nest of clips is for `clip_run`, which does not work each of them out.
+            if clip.is_nested() || !(matches!(pen.ink, Ink::Solid(_)) && pen.blend == Blend::Normal && pen.smask.is_none() && pen.alpha > 0.0) {
                 break;
             }
             let r = r.intersect(&band);
@@ -845,8 +989,9 @@ impl Tape {
     }
 
     /// Paints the operations of band `i` on its canvas.
-    fn replay(&self, i: usize, canvas: &mut Canvas, ws: &mut Scratch, raster: &mut Raster, cw: &mut ClipWork) {
+    fn replay(&self, i: usize, canvas: &mut Canvas, ws: &mut Scratch, raster: &mut Raster, cw: &mut ClipWork, seams: &mut Seams) {
         cw.clear_cache();
+        seams.begin(self.band_rect(i));
         let bin = &self.bins[i];
         let mut at = 0;
         let mut seen = 0;
@@ -861,6 +1006,7 @@ impl Tape {
                 let n = self.clip_run(i, at, &mut clip_seen);
                 if n > 0 {
                     self.replay_clipped(&bin[at..at + n], canvas, cw, &mut asked);
+                    seams.renew();
                     at += n;
                     continue;
                 }
@@ -869,13 +1015,15 @@ impl Tape {
                 let n = self.coats(i, at, &mut seen);
                 if n > 0 {
                     canvas.begin_behind();
+                    seams.renew();
                     for &k in bin[at..at + n].iter().rev() {
                         if canvas.behind_done() || self.over(&mut asked) {
                             break;
                         }
-                        self.one(k, canvas, ws, raster, cw);
+                        self.one(k, canvas, ws, raster, cw, seams);
                     }
                     canvas.end_behind();
+                    seams.renew();
                     at += n;
                     continue;
                 }
@@ -893,13 +1041,13 @@ impl Tape {
                 dabs(&mut canvas.layers[0], &store[a..b]);
                 continue;
             }
-            self.one(k, canvas, ws, raster, cw);
+            self.one(k, canvas, ws, raster, cw, seams);
         }
     }
 
     /// Paints operation `k` on the canvas of a band.
     #[inline]
-    fn one(&self, k: u32, canvas: &mut Canvas, ws: &mut Scratch, raster: &mut Raster, cw: &mut ClipWork) {
+    fn one(&self, k: u32, canvas: &mut Canvas, ws: &mut Scratch, raster: &mut Raster, cw: &mut ClipWork, seams: &mut Seams) {
         {
             let whole = canvas.rect();
             match &self.cmds[k as usize] {
@@ -919,7 +1067,11 @@ impl Tape {
                         };
                         let _p = h1_core::prof!("band.fill");
                         let c = clip.cov_in(r, whole, raster, cw);
-                        canvas.fill_with_cov(&cov, clip.rect, c, &pen.paint());
+                        if shape.lone {
+                            canvas.fill_with_cov(&cov, clip.rect, c, &pen.paint());
+                        } else {
+                            canvas.fill_beside(&cov, clip.rect, c, &pen.paint(), seams, b);
+                        }
                     }
                 }
                 Cmd::Both { fill, stroke, clip, pens } => {
@@ -940,8 +1092,12 @@ impl Tape {
                     let c = clip.cov_in(r, whole, raster, cw);
                     canvas.fill_clip_with_cov(clip.rect, c, &pen.paint());
                 }
-                Cmd::Push { rect, isolated, knockout, track_alpha } => canvas.push_group(*rect, *isolated, *knockout, *track_alpha),
+                Cmd::Push { rect, isolated, knockout, track_alpha } => {
+                    seams.renew();
+                    canvas.push_group(*rect, *isolated, *knockout, *track_alpha)
+                }
                 Cmd::Pop { clip, alpha, blend, smask } => {
+                    seams.renew();
                     let lim = if canvas.layers.len() >= 2 {
                         let n = canvas.layers.len();
                         canvas.layers[n - 1].rect.intersect(&clip.rect).intersect(&canvas.layers[n - 2].rect)
@@ -983,7 +1139,7 @@ impl Tape {
                 let canvas = unsafe { &mut shared.get()[i] };
                 WORK.with(|w| {
                     let w = &mut *w.borrow_mut();
-                    me.replay(i, canvas, &mut w.ws, &mut w.raster, &mut w.clip);
+                    me.replay(i, canvas, &mut w.ws, &mut w.raster, &mut w.clip, &mut w.seams);
                 });
             });
         }
@@ -1016,6 +1172,8 @@ impl Tape {
     /// or 8, that divide its sides).
     pub fn finish_of(mut self, k: usize) -> Painted {
         let _p = h1_core::prof!("tape.finish");
+        debug_assert!(self.ahead_of_all.is_none(), "a tape that is held is for another");
+        self.settle();
         let n = self.bins.len();
         let k = if matches!(k, 2 | 4 | 8) && self.w as usize % k == 0 && self.h as usize % k == 0 { k } else { 1 };
         let stride = self.w as usize / k * 3;
@@ -1058,7 +1216,7 @@ impl Tape {
                                 w.canvas.watch();
                             }
                         }
-                        me.replay(i, &mut w.canvas, &mut w.ws, &mut w.raster, &mut w.clip);
+                        me.replay(i, &mut w.canvas, &mut w.ws, &mut w.raster, &mut w.clip, &mut w.seams);
                         me.met.fetch_add(w.canvas.met(), Ordering::Relaxed);
                         let _p = h1_core::prof!("band.rgb8");
                         rgb(&w.canvas.layers[0].px, dst);

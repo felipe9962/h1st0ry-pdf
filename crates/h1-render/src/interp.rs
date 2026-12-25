@@ -9,9 +9,9 @@ use h1_core::cov::Span;
 use h1_core::doc::Document;
 use h1_core::geom::{IRect, Matrix, Rect};
 use h1_core::object::{Dict, Name, ObjRef, Object, Stream};
-use h1_core::path::Path;
+use h1_core::path::{Path, Verb};
 use h1_core::raster::{FillRule, Raster};
-use h1_core::stroke::{Cap, Join, StrokeStyle, stroke_into};
+use h1_core::stroke::{Cap, Join, StrokeStyle, dashes_many, stroke_into, stroke_parts};
 
 use crate::canvas::{Blend, Canvas, Clip, Mask, Paint, Shader, SoftMask, Source};
 use crate::color::ColorSpace;
@@ -160,6 +160,8 @@ pub struct Cache {
     images: HashMap<ObjRef, Option<Arc<h1_image::Image>>>,
     /// Isolated groups seen so far, by form, texture width and height.
     form_tex: HashMap<(usize, u32, u32), Vec<FormTex>>,
+    /// Tells one drawing of a page from the next.
+    pub(crate) drawing: usize,
     fallback_font: Option<Arc<Font>>,
     /// What the form fields of the document share.
     book: field::Book,
@@ -400,6 +402,8 @@ pub struct Interp<'a> {
     glyphs: Vec<Glyph>,
     /// The ink of glyphs drawn smaller than a pixel.
     inks: lod::Inks,
+    /// Room for the outlines drawn smaller than a pixel.
+    outline: lod::Outline,
     tiny: Option<Box<text::Tiny>>,
     /// Nesting of Type 3 glyph procedures being run.
     glyph_depth: u32,
@@ -490,6 +494,7 @@ impl<'a> Interp<'a> {
             text: TextObject::default(),
             glyphs: Vec::new(),
             inks: lod::Inks::default(),
+            outline: lod::Outline::default(),
             tiny: None,
             glyph_depth: 0,
             os: 1.0,
@@ -1115,13 +1120,20 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
-            if stroke && !self.stroke_hair(lim) {
+            if stroke && !(fill.is_none() && self.path_dot()) && !self.stroke_hair(lim) {
+                if !self.t.gs.line.dash.is_empty() {
+                    self.clock();
+                }
                 let (cov, tint) = {
                     let _p = h1_core::prof!("stroke.raster");
                     self.raster.begin(lim);
                     let line = Self::line_for(&self.t.gs.line, &self.t.gs.ctm, self.os * self.dev);
-                    let tint = stroke_into(&self.t.path, &line, &self.t.gs.ctm, &mut self.raster);
-                    (self.mask(FillRule::NonZero), tint)
+                    if dashes_many(&self.t.path, &line, &self.t.gs.ctm, lim) {
+                        (Mask::Cov(stroke_parts(&self.t.path, &line, &self.t.gs.ctm, &mut self.raster, lim)), 1.0)
+                    } else {
+                        let tint = stroke_into(&self.t.path, &line, &self.t.gs.ctm, &mut self.raster);
+                        (self.mask(FillRule::NonZero), tint)
+                    }
                 };
                 let _p = h1_core::prof!("stroke.paint");
                 match under.take() {
@@ -1153,6 +1165,11 @@ impl<'a> Interp<'a> {
             }
         }
         self.t.path.clear();
+    }
+
+    /// Lays the stroke of the path as a speck if it is one line, no more than a dot.
+    fn path_dot(&mut self) -> bool {
+        self.t.path.verbs == [Verb::Move, Verb::Line] && self.stroke_dot(self.t.path.pts[0], self.t.path.pts[1])
     }
 
     /// The pixels within `lim` that filling and stroking `path` can touch.
@@ -1284,6 +1301,7 @@ impl<'a> Interp<'a> {
         if self.hidden() {
             return;
         }
+        self.clock();
         let saved_clip = self.t.gs.clip.clone();
         if let Some(b) = &s.bbox {
             self.clip_user_rect(b);

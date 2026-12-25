@@ -207,7 +207,7 @@ fn paint(p: &Painter<'_>, s: &Samples<'_>, out: &mut [f32], deadline: Option<Ins
         return Some(());
     }
     if let Body::Flate { data, predictor } = &s.body {
-        return stream::run(p, s, data, predictor, &canvas, stream::Cuts::new(pool().threads()), deadline);
+        return stream::run(p, s, data, predictor, &canvas, stream::Cuts::new(h1_core::sys::abreast()), deadline);
     }
     // Bands of output rows, each with the rows of samples that it needs.
     let h = p.size().1;

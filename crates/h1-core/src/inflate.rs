@@ -1226,8 +1226,18 @@ pub fn inflate(data: &[u8], zlib: bool, hint: usize, max: usize) -> (Vec<u8>, bo
                 if op >= max {
                     break false;
                 }
-                let new_len = (out.len() * 2).min(max.saturating_add(640)).max(out.len() + 1024);
-                out.resize(new_len, 0);
+                // How far it is through the data says how much there is to come better than doubling
+                // does, and within bounds it is believed: at least half as much again, so that it
+                // gets there in few steps, and no more than four times, so that data that begin like
+                // nothing else in them do not ask for the earth.
+                let read = (inf.bit_pos() / 8) as usize;
+                let whole = (op as u128 * data.len() as u128 / read.max(1) as u128).min(usize::MAX as u128 / 2) as usize;
+                let new_len = (whole + whole / 16).clamp(out.len() + out.len() / 2, out.len().saturating_mul(4));
+                let new_len = new_len.min(max.saturating_add(640)).max(out.len() + 1024);
+                // Fresh room is not written until it is used; room that grows where it is, is.
+                let mut more = vec![0u8; new_len];
+                more[..op].copy_from_slice(&out[..op]);
+                out = more;
             }
         }
     };

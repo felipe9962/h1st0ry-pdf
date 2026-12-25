@@ -8,7 +8,7 @@ use h1_core::doc::{Document, PageInfo};
 use h1_core::error::{Error, Result};
 use h1_core::geom::{Matrix, Rect};
 use h1_core::object::Stream;
-use h1_core::sys::pool;
+use h1_core::sys::abreast;
 use h1_core::{filters, inflate, pflate};
 
 use crate::canvas::{Blend, Canvas, Clip};
@@ -43,7 +43,7 @@ pub(crate) enum Pass {
     Plain,
     /// Watching for edges that meet.
     Watched,
-    /// Of no use unless it ends in time: the painting too gives up when time runs out.
+    /// Of no use unless it ends in time: the painting gives up as soon as time runs out.
     Fine,
 }
 
@@ -135,10 +135,11 @@ impl Renderer {
         };
         let begun = Instant::now();
         let (partial, canvas) = self.draw(&page, w, h, ctm, 1.0, deadline, if self.fine == Fine::Auto { Pass::Watched } else { Pass::Plain });
-        let Painted { mut rgb, met, work, .. } = {
+        let Painted { mut rgb, met, work, late } = {
             let _p = h1_core::prof!("page.rgb8");
             canvas.into_rgb8_of(1)
         };
+        let partial = partial || late;
         // Too many edges met for coverage to tell what the page asks for: again, finer.
         let (again, until) = match self.fine {
             Fine::Never => (false, deadline),
@@ -170,7 +171,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(&mut self, page: &PageInfo, w: usize, h: usize, ctm: Matrix, dev: f64, deadline: Option<Instant>, pass: Pass) -> (bool, Canvas) {
         // Content deflated into many megabytes is inflated and read on every core while it runs.
-        let threads = pool().threads();
+        let threads = abreast();
         let streams = self.doc.page_content_streams(&page);
         let doc = &self.doc;
         fn big<'a>(doc: &'a Document, s: &'a h1_core::object::Stream) -> Option<std::borrow::Cow<'a, [u8]>> {
@@ -187,19 +188,21 @@ impl Renderer {
             .doc
             .key_dict(&page.dict, b"Group")
             .is_some_and(|g| self.doc.resolve_key(&g, b"S").as_name() == Some(b"Transparency"));
+        // What was read in time is still painted, for as long again: a small file may ask for hours of it.
+        let painted = deadline.and_then(|d| d.checked_add(d.saturating_duration_since(Instant::now())));
         // Out of order first, where the content allows it; in order if that came to nothing.
         let mut fleet_on = piecewise;
         loop {
             let mut canvas = Canvas::recording(w as i32, h as i32);
             if let Some(t) = canvas.tape() {
-                match pass {
-                    Pass::Plain => {}
-                    Pass::Watched => t.watch(),
-                    Pass::Fine => t.until(deadline),
+                t.until(if pass == Pass::Fine { deadline } else { painted });
+                if pass == Pass::Watched {
+                    t.watch();
                 }
             }
             let rect = canvas.rect();
             let fleet = Fleet::new(&self.doc, &self.layers);
+            self.cache.drawing += 1;
             let mut it = Interp::new(&self.doc, &mut self.cache, &self.layers, canvas, ctm, deadline);
             it.set_device(dev);
             it.set_resources(page.resources.clone());
@@ -220,16 +223,16 @@ impl Renderer {
                         inflate::zlib_body(&z),
                         filters::MAX_DECODED,
                         pflate::Cuts::new(threads),
-                        |seq, bytes, from| {
+                        |seq, bytes, piece| {
                             let _p = h1_core::prof!("feed.tokenize");
-                            let c = fleet.read(&bytes[from..], seq == 0, false);
-                            (bytes, from, c)
+                            let c = fleet.read(&bytes[piece.clone()], seq == 0, false);
+                            (bytes, piece, c)
                         },
                         |piece| {
                             match piece {
                                 None => feed_small(&mut it, &mut feed, &fleet, doc, small),
-                                Some((bytes, from, c)) => {
-                                    it.feed_code(&mut feed, &bytes[from..], &c);
+                                Some((bytes, piece, c)) => {
+                                    it.feed_code(&mut feed, &bytes[piece], &c);
                                     let _p = h1_core::prof!("feed.spent");
                                     fleet.spent(bytes);
                                     fleet.done_with(c);
@@ -265,7 +268,10 @@ impl Renderer {
                     }
                     feed.gap();
                 }
-                it.feed_end(&mut feed);
+                {
+                    let _p = h1_core::prof!("feed.end");
+                    it.feed_end(&mut feed);
+                }
                 if it.lost && fleet_on {
                     fleet_on = false;
                     continue;
@@ -288,7 +294,7 @@ impl Renderer {
 fn feed_small<'d>(it: &mut Interp, feed: &mut Feed, fleet: &Fleet<'d>, doc: &'d Document, streams: &'d [Arc<Stream>]) {
     let _p = h1_core::prof!("feed.small");
     let whole: Vec<_> = streams.iter().map(|s| fleet.send(move || Arc::new(doc.stream_bytes(s)))).collect();
-    let ahead = 2 * pool().threads() + 2;
+    let ahead = 2 * abreast() + 2;
     for bytes in whole {
         // Those left are not waited for: a page that has to be run again drops all that waits.
         if it.stopped {

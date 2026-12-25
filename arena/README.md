@@ -4,7 +4,7 @@ Lo que lleva el PR a [pdf-arena](https://github.com/devruso-php-caca/pdf-arena) 
 PDF. El binario `h1st0ry` ya es el adaptador (protocolo `estandar`), así que no hay nada que copiar a
 `medir/adaptadores/`: Cargo baja el motor de este repositorio en una etiqueta fija y lo compila.
 
-El repositorio es público y la etiqueta que se mide es `v0.1.2`: Cargo lo baja sin credenciales desde
+El repositorio es público y la etiqueta que se mide es `v0.1.3`: Cargo lo baja sin credenciales desde
 la máquina de la arena.
 
 ## 1. La ficha: `medir/contrincantes/h1st0ry.json`
@@ -26,12 +26,12 @@ Dentro del bloque `if cargo:`, junto a las de los demás motores en Rust:
             shlex.join(['cp', os.path.join(dir_h1st0ry, 'bin', 'h1st0ry'), os.path.join(BIN, 'h1st0ry')])]))
 ```
 
-y, con las demás constantes de versiones, `H1ST0RY_TAG = 'v0.1.2'`.
+y, con las demás constantes de versiones, `H1ST0RY_TAG = 'v0.1.3'`.
 
 ## 3. El párrafo de `TEXTO_LECTORES`
 
 ```
-- **[H1st0ry PDF](https://github.com/felipe9962/h1st0ry-pdf)** (MIT o Apache-2.0): motor propio en Rust, escrito desde la especificación, sin MuPDF ni PDFium y sin dependencias (solo la biblioteca estándar): analizador, Deflate, intérprete, fuentes (Type 1, CFF, TrueType, Type 3), imágenes (JPEG, JPEG 2000, JBIG2, CCITT), color, sombreados, transparencia y rasterizador por área cubierta. Cargo lo descarga de su repositorio en la etiqueta fijada en `medir/arena.py` y lo compila; su binario `h1st0ry` ya es el adaptador. Dibuja con todos los núcleos: descomprime y lee a trozos los flujos Deflate enormes mientras dibuja, y reparte la página en bandas. Lo que queda muy por debajo del píxel (trazos, glifos, mosaicos) lo integra como tinta. Compila las funciones PostScript (tipo 4) a un núcleo vectorial (NEON en ARM64, AVX2 en x86-64). Mide mientras dibuja cuántos bordes distintos caen en los mismos píxeles y, si son muchos, la repite a 4 × 4 y la reduce, salvo que el trabajo contado en el primer pase (no el reloj) diga que saldría demasiado cara; como red de seguridad, si los dos pases pasan de 40 s se queda con el primero. Los recortes encadenados no los calcula hasta que algo pinta dentro, y entonces resuelve la cadena entera sobre 8 × 8 muestras por píxel. Las 14 fuentes estándar sin incrustar las dibuja con TeX Gyre, que lleva dentro; las demás que el documento no trae, con la del sistema si está instalada.
+- **[H1st0ry PDF](https://github.com/felipe9962/h1st0ry-pdf)** (MIT o Apache-2.0): motor propio en Rust, escrito desde la especificación, sin MuPDF ni PDFium y sin dependencias (solo la biblioteca estándar): analizador, Deflate, intérprete, fuentes (Type 1, CFF, TrueType, Type 3), imágenes (JPEG, JPEG 2000, JBIG2, CCITT), color, sombreados, transparencia y rasterizador por área cubierta. Cargo lo descarga de su repositorio en la etiqueta fijada en `medir/arena.py` y lo compila; su binario `h1st0ry` ya es el adaptador. Dibuja con todos los núcleos: descomprime y lee a trozos los flujos Deflate enormes mientras dibuja, y reparte la página en bandas. Lo que queda muy por debajo del píxel (trazos, glifos, mosaicos) lo integra como tinta, también bajo un recorte de una sola figura. El borde que comparten dos figuras lo pinta de cada una en su parte del píxel. Compila las funciones PostScript (tipo 4) a un núcleo vectorial (NEON en ARM64, AVX2 en x86-64). Mide mientras dibuja cuántos bordes distintos caen en los mismos píxeles y, si son muchos, la repite a 4 × 4 y la reduce, salvo que el trabajo contado en el primer pase (no el reloj) diga que saldría demasiado cara; como red de seguridad, si los dos pases pasan de 40 s se queda con el primero. Los recortes encadenados no los calcula hasta que algo pinta dentro, y entonces resuelve la cadena entera sobre 8 × 8 muestras por píxel. Las 14 fuentes estándar sin incrustar las dibuja con TeX Gyre, que lleva dentro; las demás que el documento no trae, con la del sistema si está instalada.
 ```
 
 ## Comprobarlo antes

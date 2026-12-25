@@ -8,19 +8,23 @@
 //!
 //! Dabs are laid one over the other, so ink that the rasteriser would have joined in one shape
 //! (two glyphs of a word in the same pixel, two sides of a thin outline) adds up as if their
-//! overlap within the pixel were a matter of chance. Only plain paint is laid this way: a solid colour, normal
+//! overlap within the pixel were a matter of chance. Round dots and small squares, which plotters
+//! lay side by side to fill whole areas, are joined first if they are opaque (see
+//! [`crate::speck`]). Only plain paint is laid this way: a solid colour, normal
 //! blending, no soft mask, no clipping path, no group.
 
 use std::sync::{Arc, Mutex};
 
 use h1_core::geom::{IRect, Matrix, Point, Rect};
 use h1_core::path::{TOLERANCE, Verb, flatten_cubic, flatten_quad};
+use h1_core::stroke::Cap;
 use h1_core::sys::pool;
 use h1_font::Font;
 
 use super::Interp;
-use crate::canvas::Blend;
+use crate::canvas::{Blend, Clip};
 use crate::code::{NUMERIC, op};
+use crate::speck::Speck;
 use crate::tape::{Dab, Tape};
 
 /// Text is laid as ink when its em is smaller than this, in pixels.
@@ -29,6 +33,8 @@ pub(super) const TINY_EM: f64 = 1.0;
 const TINY_FILL: f64 = 1.0;
 /// Points of an outline that may be laid as ink.
 const TINY_POINTS: usize = 40;
+/// A stroke with round caps is a dot when it is no longer than this part of its width.
+const DOT_LONG: f64 = 0.25;
 /// A stroke is laid as ink along its path when it is no wider than this, in pixels.
 pub(crate) const HAIR: f64 = 1.0 / 12.0;
 /// Points from which the stroke of a path is laid by several threads, and those of each part.
@@ -174,6 +180,93 @@ fn twice_area(verbs: &[Verb], p: &[Point]) -> f64 {
         }
     }
     sum + cross(cur, start)
+}
+
+/// Room for the points of a small outline and for the points of each of its pieces, kept from one
+/// to the next: there may be millions.
+pub(super) struct Outline {
+    pts: [Point; TINY_POINTS],
+    pieces: [u8; TINY_POINTS],
+}
+
+impl Default for Outline {
+    fn default() -> Outline {
+        Outline { pts: [Point::new(0.0, 0.0); TINY_POINTS], pieces: [0; TINY_POINTS] }
+    }
+}
+
+/// Whether the closed outline through the points `p` fills what its signed area says and no more.
+/// After the first point come its pieces, of as many points as `pieces` tells: one for a line, two or
+/// three for a curve with its control points; none at all if every one is a line. It does if it goes
+/// once round the mean of its points and never back, and no curve goes half way round: then no part
+/// of it lies over another, nor is any taken away from another, as the two halves of a bow-tie are.
+/// The rest is for the rasteriser.
+#[inline]
+fn plain(pieces: &[u8], p: &[Point]) -> bool {
+    let n = p.len();
+    if pieces.is_empty() && n <= 3 {
+        // A triangle cannot do otherwise.
+        return true;
+    }
+    let (mut sx, mut sy) = (0.0, 0.0);
+    for q in p {
+        sx += q.x;
+        sy += q.y;
+    }
+    // From the mean, and as many times larger as there are points: which way a turn goes does not
+    // depend on the size.
+    let many = n as f64;
+    let at = |i: usize| Point::new(p[i].x * many - sx, p[i].y * many - sy);
+    // Which way the turn about the mean from one point to another goes: 1 one way and 2 the other,
+    // nothing if both lie the same way from it, and 4 if it cannot be told, the mean lying between
+    // them or on one of them.
+    let turn = |a: Point, b: Point| -> u32 {
+        let t = a.x * b.y - b.x * a.y;
+        let way = (t > 0.0) as u32 | ((t < 0.0) as u32) << 1;
+        if way == 0 && !(a.x * b.x + a.y * b.y > 0.0) {
+            return 4;
+        }
+        way
+    };
+    // Every way it turns, and how often it changes sides of a line across the mean: twice for every
+    // time it goes round.
+    let (mut ways, mut sides) = (0, 0);
+    let first = at(0);
+    let mut a = first;
+    let mut up = a.y >= 0.0;
+    let mut step = |a: &mut Point, b: Point| {
+        ways |= turn(*a, b);
+        sides += (up != (b.y >= 0.0)) as u32;
+        up = b.y >= 0.0;
+        *a = b;
+    };
+    if pieces.is_empty() {
+        for i in 1..n {
+            step(&mut a, at(i));
+        }
+        step(&mut a, first);
+        return sides <= 2 && ways < 3;
+    }
+    let mut more = 0;
+    let mut i = 1;
+    for &k in pieces {
+        let k = k as usize;
+        let from = a;
+        for j in i..i + k {
+            step(&mut a, at(j));
+        }
+        if k > 1 {
+            // The control points hold the curve, and it goes round as they do when they do it in less
+            // than half a turn: from the first to each of the others.
+            more |= turn(from, a);
+            if k == 3 {
+                more |= turn(from, at(i + 1));
+            }
+        }
+        i += k;
+    }
+    step(&mut a, first);
+    sides <= 2 && (ways | more) < 3
 }
 
 /// Where the length of line in a pixel goes.
@@ -386,6 +479,13 @@ pub(super) struct HairJob {
     weight: f64,
     alpha: f32,
     rgb: [f32; 3],
+    /// The clip it is under: one shape at most.
+    clip: Clip,
+}
+
+thread_local! {
+    /// The lengths a thread gathers before it adds them to those of all: see [`HairInk::gather`].
+    static OWN: std::cell::Cell<Vec<u64>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// The ink of a long thin stroke, gathered by several threads.
@@ -401,6 +501,9 @@ impl HairJob {
 
     /// Lays the subpaths `verbs`, whose points are `p`, on `tape`.
     fn lay(&self, tape: &mut Tape, verbs: &[Verb], p: &[Point]) {
+        if !tape.under(&self.clip) {
+            return;
+        }
         let mut hair = Hair { tape, lim: self.lim, weight: self.weight, alpha: self.alpha, rgb: self.rgb, cells: [(0, 0, 0.0); 8], used: 0 };
         self.trace(&mut hair, verbs, |i| self.m.apply(p[i].x, p[i].y));
     }
@@ -438,20 +541,32 @@ impl HairInk {
             loose.send();
             return;
         }
-        let mut own = Grid { x0: bx0, y0: by0, w, h, len: vec![0; area] };
+        // In room this thread keeps, which is nought everywhere from one time to the next: asking for it
+        // and clearing it every time takes as long as a good part of the lines do.
+        let mut len = OWN.take();
+        if len.len() < area {
+            len.resize(area, 0);
+        }
+        let mut own = Grid { x0: bx0, y0: by0, w, h, len };
         self.job.trace(&mut own, verbs, |i| p[i]);
         let mut all = self.grid.lock().unwrap_or_else(|e| e.into_inner());
         let wide = all.w as usize;
         let at = (by0 - all.y0) as usize * wide + (bx0 - all.x0) as usize;
-        for (r, row) in own.len.chunks_exact(w.max(1) as usize).enumerate() {
+        for (r, row) in own.len[..area].chunks_exact_mut(w.max(1) as usize).enumerate() {
             for (d, v) in all.len[at + r * wide..].iter_mut().zip(row) {
-                *d += v;
+                *d += *v;
+                *v = 0;
             }
         }
+        drop(all);
+        OWN.set(own.len);
     }
 
     /// Lays what was gathered: a dab for all the line in each pixel, row after row.
     pub fn lay(&self, tape: &mut Tape) {
+        if !tape.under(&self.job.clip) {
+            return;
+        }
         let grid = self.grid.lock().unwrap_or_else(|e| e.into_inner());
         let mut row = Vec::with_capacity(grid.w as usize);
         for (r, line) in grid.len.chunks_exact(grid.w.max(1) as usize).enumerate() {
@@ -525,12 +640,56 @@ impl HairJob {
 }
 
 impl Interp<'_> {
-    /// Whether paint in the state as it is can be laid as dabs, if the canvas takes them.
+    /// Whether paint in the state as it is can be laid as dabs, under a clip of one shape at most, if
+    /// the canvas takes them.
     #[inline]
     pub(super) fn lod_ok(&self, stroke: bool) -> bool {
         let gs = &self.t.gs;
         let p = if stroke { &gs.stroke } else { &gs.fill };
-        gs.blend == Blend::Normal && gs.smask.is_none() && gs.clip.is_rect() && p.pattern.is_none() && self.t.hidden == 0 && self.t.canvas.can_dab()
+        gs.blend == Blend::Normal && gs.smask.is_none() && !gs.clip.is_nested() && p.pattern.is_none() && self.t.hidden == 0 && self.t.canvas.can_dab()
+    }
+
+    /// Whether opaque marks in the state as it is can be laid as specks, under a clip of one shape at
+    /// most, if the canvas takes them.
+    #[inline]
+    fn specks_ok(&self, stroke: bool) -> bool {
+        let gs = &self.t.gs;
+        let (p, alpha) = if stroke { (&gs.stroke, gs.stroke_alpha) } else { (&gs.fill, gs.fill_alpha) };
+        alpha >= 1.0 && gs.blend == Blend::Normal && gs.smask.is_none() && !gs.clip.is_nested() && p.pattern.is_none() && self.t.hidden == 0 && self.t.canvas.can_dab()
+    }
+
+    /// Lays the stroke of the line from `a` to `b` as a speck, if it is no more than a dot. Says whether
+    /// it did.
+    #[inline]
+    pub(super) fn stroke_dot(&mut self, a: Point, b: Point) -> bool {
+        let gs = &self.t.gs;
+        if gs.line.cap != Cap::Round || !gs.line.dash.is_empty() || !self.specks_ok(true) {
+            return false;
+        }
+        let m = &gs.ctm;
+        let (scale, max) = (m.mean_scale(), m.max_scale());
+        let width = gs.line.width * scale;
+        let (a, b) = (m.apply(a.x, a.y), m.apply(b.x, b.y));
+        let long = (b.x - a.x).hypot(b.y - a.y);
+        if !(width > 0.0 && max <= scale * 1.02 && long <= DOT_LONG * width && width + long <= TINY_FILL && a.x.is_finite() && a.y.is_finite()) {
+            return false;
+        }
+        let Some(tape) = self.t.canvas.dabbing(&gs.clip) else { return false };
+        tape.speck(&Speck::Dot { a, b, r: width * 0.5 }, &gs.clip, gs.stroke.rgb);
+        true
+    }
+
+    /// Lays a filled rectangle, given its box and its area, as a speck. Says whether it did.
+    #[inline]
+    fn fill_box(&mut self, b: [f64; 4], ink: f64) -> bool {
+        let whole = (b[2] - b[0]) * (b[3] - b[1]);
+        if !(whole > 0.0 && ink >= whole * 0.9999 && self.specks_ok(false)) {
+            return false;
+        }
+        let Some(tape) = self.t.canvas.dabbing(&self.t.gs.clip) else { return false };
+        let s = Speck::Box { lo: Point::new(b[0], b[1]), hi: Point::new(b[2], b[3]) };
+        tape.speck(&s, &self.t.gs.clip, self.t.gs.fill.rgb);
+        true
     }
 
     /// Lays the path as ink if it is one small outline of straight sides: its area, on the pixels
@@ -540,7 +699,13 @@ impl Interp<'_> {
         let path = &self.t.path;
         let n = path.pts.len();
         let v = &path.verbs;
-        if !(3..=TINY_POINTS).contains(&n) || v[0] != Verb::Move || v[1..].contains(&Verb::Move) || !self.lod_ok(false) {
+        // One outline, and nothing after it is closed: what `fill_code` takes.
+        let last = v.len() - 1;
+        if !(3..=TINY_POINTS).contains(&n)
+            || v[0] != Verb::Move
+            || v[1..].iter().enumerate().any(|(i, v)| *v == Verb::Move || (*v == Verb::Close && i + 1 != last))
+            || !(self.lod_ok(false) || self.specks_ok(false))
+        {
             return false;
         }
         // In device space and from its first point, where the numbers are small. The control points of a
@@ -548,7 +713,8 @@ impl Interp<'_> {
         let m = &self.t.gs.ctm;
         let first = m.apply(path.pts[0].x, path.pts[0].y);
         let (mut x0, mut y0, mut x1, mut y1) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        let mut pts = [Point::new(0.0, 0.0); TINY_POINTS];
+        let Outline { pts, pieces } = &mut self.outline;
+        pts[0] = Point::new(0.0, 0.0);
         for (d, p) in pts[1..n].iter_mut().zip(&path.pts[1..]) {
             let q = m.apply(p.x, p.y);
             *d = Point::new(q.x - first.x, q.y - first.y);
@@ -564,10 +730,53 @@ impl Interp<'_> {
         if !(twice.is_finite() && first.x.is_finite() && first.y.is_finite()) {
             return false;
         }
-        let (x0, y0, x1, y1) = (x0 + first.x, y0 + first.y, x1 + first.x, y1 + first.y);
+        let (mut sides, mut kept) = (0, n);
+        if v.iter().any(|v| matches!(v, Verb::Quad | Verb::Cubic)) {
+            // As `fill_code` has them: a control point on one of the ends adds nothing to what holds
+            // the curve, and with both there it is a line.
+            let (mut from, mut to, mut curves) = (1, 1, false);
+            for verb in &v[1..] {
+                let k = match verb {
+                    Verb::Line => 1,
+                    Verb::Quad => 2,
+                    Verb::Cubic => 3,
+                    _ => continue,
+                };
+                let (cur, end) = (pts[to - 1], pts[from + k - 1]);
+                let first = to;
+                for j in from..from + k - 1 {
+                    let q = pts[j];
+                    if !((q.x == cur.x && q.y == cur.y) || (q.x == end.x && q.y == end.y)) {
+                        pts[to] = q;
+                        to += 1;
+                    }
+                }
+                pts[to] = end;
+                to += 1;
+                from += k;
+                pieces[sides] = (to - first) as u8;
+                sides += 1;
+                curves |= to - first > 1;
+            }
+            kept = to;
+            if !curves {
+                sides = 0;
+            }
+        }
+        if !plain(&pieces[..sides], &pts[..kept]) {
+            return false;
+        }
+        let ink = (twice.abs() * 0.5).min((x1 - x0) * (y1 - y0));
+        let b = [x0 + first.x, y0 + first.y, x1 + first.x, y1 + first.y];
+        if self.fill_box(b, ink) {
+            return true;
+        }
+        if !self.lod_ok(false) {
+            return false;
+        }
         let (alpha, rgb) = (self.t.gs.fill_alpha, self.t.gs.fill.rgb);
-        let Some(tape) = self.t.canvas.dabbing() else { return false };
-        deposit(tape, &lim, [x0, y0, x1, y1], (twice.abs() * 0.5).min((x1 - x0) * (y1 - y0)), alpha, rgb);
+        let Some(tape) = self.t.canvas.dabbing(&self.t.gs.clip) else { return false };
+        deposit(tape, &lim, b, ink, alpha, rgb);
         true
     }
 
@@ -601,6 +810,10 @@ impl Interp<'_> {
         let mut cur = Point::new(0.0, 0.0);
         let (mut twice, mut round) = (0.0, 0.0);
         let (mut used, mut sides) = (0, 0);
+        // The points and the pieces, for `plain`.
+        let Outline { pts, pieces } = &mut self.outline;
+        pts[0] = Point::new(0.0, 0.0);
+        let (mut n, mut parts, mut curves) = (1, 0, 0);
         for &w in ops.get(..TINY_POINTS).unwrap_or(ops) {
             let v = &vals[used..];
             match w {
@@ -612,10 +825,14 @@ impl Interp<'_> {
                     twice += cross(cur, p);
                     cur = p;
                     used += 2;
+                    *pts.get_mut(n)? = p;
+                    n += 1;
+                    pieces[parts] = 1;
+                    parts += 1;
                 }
                 CURVE | CURVE_V | CURVE_Y => {
-                    let n = if w == CURVE { 6 } else { 4 };
-                    let v = v.get(..n)?.as_chunks::<2>().0;
+                    let many = if w == CURVE { 6 } else { 4 };
+                    let v = v.get(..many)?.as_chunks::<2>().0;
                     let (a, b, c) = match w {
                         CURVE => (corner(&v[0]), corner(&v[1]), corner(&v[2])),
                         CURVE_V => (cur, corner(&v[0]), corner(&v[1])),
@@ -625,8 +842,24 @@ impl Interp<'_> {
                         return None;
                     }
                     round += 6.0 * cross(cur, a) + 3.0 * cross(cur, b) + cross(cur, c) + 3.0 * cross(a, b) + 3.0 * cross(a, c) + 6.0 * cross(b, c);
+                    // A control point on one of the ends adds nothing to what holds the curve, and with
+                    // both there it is a line.
+                    let from = n;
+                    for q in [a, b] {
+                        if !((q.x == cur.x && q.y == cur.y) || (q.x == c.x && q.y == c.y)) {
+                            *pts.get_mut(n)? = q;
+                            n += 1;
+                        }
+                    }
+                    *pts.get_mut(n)? = c;
+                    n += 1;
+                    pieces[parts] = (n - from) as u8;
+                    parts += 1;
+                    if n - from > 1 {
+                        curves = usize::MAX;
+                    }
                     cur = c;
-                    used += n;
+                    used += many;
                 }
                 CLOSE => {
                     // Only the last side may be left out.
@@ -639,7 +872,7 @@ impl Interp<'_> {
             }
             sides += 1;
         }
-        if used == 0 || ops.get(sides) != Some(&FILL) || !self.lod_ok(false) {
+        if used == 0 || ops.get(sides) != Some(&FILL) || !plain(&pieces[..parts & curves], &pts[..n]) || !(self.lod_ok(false) || self.specks_ok(false)) {
             return None;
         }
         let twice = twice + round * 0.1;
@@ -647,10 +880,16 @@ impl Interp<'_> {
         if !(twice.is_finite() && at.x.is_finite() && at.y.is_finite()) {
             return None;
         }
-        let lim = self.reach();
-        let (alpha, rgb) = (self.t.gs.fill_alpha, self.t.gs.fill.rgb);
         let ink = (twice.abs() * 0.5).min((hi[0] - lo[0]) * (hi[1] - lo[1]));
-        deposit(self.t.canvas.dabbing()?, &lim, [at.x + lo[0], at.y + lo[1], at.x + hi[0], at.y + hi[1]], ink, alpha, rgb);
+        let b = [at.x + lo[0], at.y + lo[1], at.x + hi[0], at.y + hi[1]];
+        if !self.fill_box(b, ink) {
+            if !self.lod_ok(false) {
+                return None;
+            }
+            let lim = self.reach();
+            let (alpha, rgb) = (self.t.gs.fill_alpha, self.t.gs.fill.rgb);
+            deposit(self.t.canvas.dabbing(&self.t.gs.clip)?, &lim, b, ink, alpha, rgb);
+        }
         Some((sides + 1, used))
     }
 
@@ -665,7 +904,7 @@ impl Interp<'_> {
         if !(line.width > 0.0 && width <= HAIR && scale > 0.0 && max <= scale * 1.02) || !line.dash.is_empty() || !self.lod_ok(true) {
             return None;
         }
-        Some(HairJob { m, lim, weight: width, alpha: self.t.gs.stroke_alpha, rgb: self.t.gs.stroke.rgb })
+        Some(HairJob { m, lim, weight: width, alpha: self.t.gs.stroke_alpha, rgb: self.t.gs.stroke.rgb, clip: self.t.gs.clip.clone() })
     }
 
     /// Lays the stroke of the path as ink if [`Interp::hair_job`] says it can be. Says whether it did.
@@ -673,7 +912,7 @@ impl Interp<'_> {
         let _p = h1_core::prof!("lod.hair");
         let Some(job) = self.hair_job(lim) else { return false };
         let path = &self.t.path;
-        let Some(tape) = self.t.canvas.dabbing() else { return false };
+        let Some(tape) = self.t.canvas.dabbing(&self.t.gs.clip) else { return false };
         if path.pts.len() < HAIR_SPLIT {
             job.lay(tape, &path.verbs, &path.pts);
             return true;
@@ -791,6 +1030,73 @@ mod tests {
     }
 
     #[test]
+    fn outlines_that_are_what_their_area_says() {
+        let lines = |p: &[(f64, f64)]| {
+            let pts: Vec<Point> = p.iter().map(|&(x, y)| Point::new(x, y)).collect();
+            // Told that all are lines, or one by one.
+            let plain = (plain(&[], &pts), plain(&vec![1; pts.len() - 1], &pts));
+            assert_eq!(plain.0, plain.1, "{p:?}");
+            plain.0
+        };
+        // Three points, a square, the same with its first corner again, a dart and a star.
+        assert!(lines(&[(0.0, 0.0), (0.4, 0.1), (0.2, 0.7)]));
+        assert!(lines(&[(0.0, 0.0), (0.5, 0.0), (0.5, 0.5), (0.0, 0.5)]));
+        assert!(lines(&[(0.0, 0.0), (0.0, 0.5), (0.5, 0.5), (0.5, 0.0), (0.0, 0.0)]));
+        assert!(lines(&[(0.0, 0.0), (0.5, 0.2), (0.0, 0.4), (0.15, 0.2)]));
+        let star = |points: usize, inner: f64, skip: usize| -> Vec<(f64, f64)> {
+            (0..points)
+                .map(|i| {
+                    let (r, a) = (if i % 2 == 0 { 0.45 } else { inner }, std::f64::consts::TAU * (i * skip) as f64 / points as f64);
+                    (0.5 + r * a.cos(), 0.5 + r * a.sin())
+                })
+                .collect()
+        };
+        for inner in [0.44, 0.3, 0.1] {
+            for points in [4, 8, 10, 30] {
+                let mut s = star(points, inner, 1);
+                assert!(lines(&s), "{points} {inner}");
+                s.reverse();
+                assert!(lines(&s), "{points} {inner} back");
+                s.rotate_left(3);
+                assert!(lines(&s), "{points} {inner} from another");
+            }
+        }
+        // A bow-tie, two turns, a star drawn in one stroke, and one that goes back on itself.
+        assert!(!lines(&[(0.0, 0.0), (0.5, 0.5), (0.5, 0.0), (0.0, 0.5)]));
+        assert!(!lines(&[(0.1, 0.0), (0.0, 0.1), (-0.1, 0.0), (0.2, 0.0), (0.0, 0.2), (-0.2, 0.0), (0.0, -0.3)]));
+        assert!(!lines(&star(5, 0.45, 2)));
+        assert!(!lines(&star(14, 0.45, 2)));
+        assert!(!lines(&[(0.0, 0.0), (0.5, 0.0), (0.5, 0.5), (0.3, 0.1), (0.4, 0.4), (0.0, 0.5)]));
+        // Nothing can be told of what is not a number.
+        assert!(!lines(&[(0.0, 0.0), (0.5, f64::NAN), (0.5, 0.5), (0.0, 0.5)]));
+        // A circle of four curves, and rounds of others; an eight of two, and a loop of one.
+        let k = 0.5522847498;
+        let curves = |p: &[(f64, f64)]| {
+            let pts: Vec<Point> = p.iter().map(|&(x, y)| Point::new(x * 0.4, y * 0.4)).collect();
+            plain(&vec![3; pts.len() / 3], &pts)
+        };
+        assert!(curves(&[(1.0, 0.0), (1.0, k), (k, 1.0), (0.0, 1.0), (-k, 1.0), (-1.0, k), (-1.0, 0.0), (-1.0, -k), (-k, -1.0), (0.0, -1.0), (k, -1.0), (1.0, -k), (1.0, 0.0)]));
+        for arcs in [3, 5, 12] {
+            // A round of so many arcs, from any of them and either way.
+            let (step, mut round) = (std::f64::consts::TAU / arcs as f64, vec![(1.0, 0.0)]);
+            let k = 4.0 / 3.0 * (step / 4.0).tan();
+            for i in 0..arcs {
+                let (a, b) = (step * i as f64, step * (i + 1) as f64);
+                round.push((a.cos() - k * a.sin(), a.sin() + k * a.cos()));
+                round.push((b.cos() + k * b.sin(), b.sin() - k * b.cos()));
+                round.push((b.cos(), b.sin()));
+            }
+            assert!(curves(&round), "{arcs}");
+            round.reverse();
+            assert!(curves(&round), "{arcs} back");
+        }
+        assert!(!curves(&[(0.0, 0.0), (1.0, 1.0), (1.0, -1.0), (0.0, 0.0), (-1.0, 1.0), (-1.0, -1.0), (0.0, 0.0)]));
+        assert!(!curves(&[(0.0, 0.0), (1.0, 1.0), (-1.0, 1.0), (0.2, 0.0)]));
+        // A curve that goes more than half way round is not known to be one.
+        assert!(!curves(&[(1.0, 0.0), (1.0, 2.0), (-1.0, 2.0), (-1.0, 0.0), (-1.0, -2.0), (1.0, -2.0), (1.0, 0.0)]));
+    }
+
+    #[test]
     fn hair_length() {
         // The length laid is the length of the line inside the limits, whatever pixels it crosses.
         let edge = [0.0, 0.0, 40.0, 30.0];
@@ -863,7 +1169,7 @@ mod tests {
         let ink = |cuts: &[(usize, usize)]| {
             let lim = IRect { x0: 3, y0: 0, x1: 100, y1: 90 };
             let m = Matrix::new(0.9, 0.1, -0.1, 0.9, 2.0, 1.0);
-            let ink = HairInk::new(HairJob { m, lim, weight: 0.05, alpha: 1.0, rgb: [0.0; 3] });
+            let ink = HairInk::new(HairJob { m, lim, weight: 0.05, alpha: 1.0, rgb: [0.0; 3], clip: Clip::rect(lim) });
             for w in cuts.windows(2) {
                 ink.gather(&path.verbs[w[0].0..w[1].0], &mut path.pts[w[0].1..w[1].1].to_vec());
             }

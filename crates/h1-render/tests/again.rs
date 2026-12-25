@@ -1,10 +1,19 @@
 //! What is painted over and over, and what is kept of it from one time to the next.
 
+use std::time::{Duration, Instant};
+
 use h1_core::doc::Document;
+use h1_core::geom::IRect;
 use h1_render::{Fine, Rendered, Renderer};
 
 /// A page of 100 by 100 points with this content, these resources and these other objects, from number 10 on.
 fn page(content: &str, resources: &str, objects: &str, side: u32) -> Rendered {
+    let mut renderer = Renderer::new(document(content, resources, objects));
+    renderer.fine = Fine::Never;
+    renderer.render(0, side, None).unwrap()
+}
+
+fn document(content: &str, resources: &str, objects: &str) -> Document {
     let pdf = format!(
         "%PDF-1.7
 1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
@@ -18,9 +27,7 @@ trailer<</Root 1 0 R>>
 %%EOF",
         content.len(),
     );
-    let mut renderer = Renderer::new(Document::from_bytes(pdf.into_bytes()).unwrap());
-    renderer.fine = Fine::Never;
-    renderer.render(0, side, None).unwrap()
+    Document::from_bytes(pdf.into_bytes()).unwrap()
 }
 
 /// Four pieces of content, `/R0` to `/R3` in each being its resource: one object for each, from
@@ -129,5 +136,98 @@ endstream endobj",
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         let peak = status.lines().find_map(|l| l.strip_prefix("VmHWM:")).and_then(|v| v.trim().strip_suffix(" kB")?.parse::<u64>().ok());
         assert!(peak.is_none_or(|kb| kb < 1_200_000), "{peak:?} kB");
+    }
+}
+
+/// A document whose pages, of 100 by 100 points, have these contents and share these forms, each an
+/// isolated group the size of the page, by the names `/G0`, `/G1`…
+fn groups(pages: &[&str], forms: &[String]) -> Renderer {
+    let names: String = (0..forms.len()).map(|i| format!("/G{i} {} 0 R", 100 + i)).collect();
+    let kids: String = (0..pages.len()).map(|i| format!("{} 0 R ", 10 + 2 * i)).collect();
+    let mut pdf = format!(
+        "%PDF-1.7
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[{kids}]/Count {}/MediaBox[0 0 100 100]/Resources 3 0 R>>endobj
+3 0 obj<</XObject<<{names}>>>>endobj
+",
+        pages.len(),
+    );
+    for (i, content) in pages.iter().enumerate() {
+        let n = 10 + 2 * i;
+        pdf += &format!(
+            "{n} 0 obj<</Type/Page/Parent 2 0 R/Contents {} 0 R>>endobj
+{} 0 obj<</Length {}>>stream\n{content}\nendstream endobj\n",
+            n + 1,
+            n + 1,
+            content.len(),
+        );
+    }
+    for (i, content) in forms.iter().enumerate() {
+        pdf += &format!(
+            "{} 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/I true>>/Resources 3 0 R\
+             /Length {}>>stream\n{content}\nendstream endobj\n",
+            100 + i,
+            content.len(),
+        );
+    }
+    pdf += "trailer<</Root 1 0 R>>\n%%EOF";
+    let mut renderer = Renderer::new(Document::from_bytes(pdf.into_bytes()).unwrap());
+    renderer.fine = Fine::Never;
+    renderer
+}
+
+#[test]
+fn a_large_group_is_as_sharp_on_every_page() {
+    // Lines one pixel wide that fill theirs, ten pixels apart, on a page of 1000 pixels: too large
+    // for a texture that would keep them apart from the pixels beside them.
+    let lines: String = (0..100).map(|i| format!("{} 0 0.1 100 re f ", i as f32 + 0.3)).collect();
+    let mut renderer = groups(&["/G0 Do"; 3], &[lines]);
+    for page in 0..3 {
+        let image = renderer.render(page, 1000, None).unwrap();
+        for x in 0..1000 {
+            let want = if x % 10 == 3 { 0 } else { 255 };
+            assert_eq!(image.rgb[(500 * 1000 + x) * 3], want, "page {page}, pixel {x}");
+        }
+    }
+}
+
+#[test]
+fn painting_ends_when_time_runs_out() {
+    // Read in no time, and most of a minute to paint: each of them lets the ones below show.
+    let mut content = String::from("/G gs ");
+    for i in 0..30000 {
+        content += &format!(".{} g 0 {} 100 100 re f\n", i % 10, i % 7);
+    }
+    let mut renderer = Renderer::new(document(&content, "/ExtGState<</G<</ca .5>>>>", ""));
+    renderer.fine = Fine::Never;
+    let begun = Instant::now();
+    let soon = || Some(Instant::now() + Duration::from_millis(500));
+    assert!(renderer.render(0, 1500, soon()).unwrap().partial);
+    let part = IRect { x0: 0, y0: 0, x1: 1500, y1: 1500 };
+    assert!(renderer.render_region(0, 1500, part, soon()).unwrap().partial);
+    assert!(begun.elapsed() < Duration::from_secs(20), "{:?}", begun.elapsed());
+}
+
+#[test]
+fn slow_operators_look_at_the_clock() {
+    // Fewer operators than are run between two looks, each of them slow: a dash pattern with next to no
+    // length, and a shading that is never where it was.
+    let dashes = format!("3 w [{} .1] 0 d {}", "0 ".repeat(50000), "0 0 m 100 90 l S 0 90 m 100 0 l S ".repeat(150));
+    let shades: String = (0..900).map(|i| format!("1 0 0 1 0 .0{i:03} cm /S sh ")).collect();
+    let mesh = "0000ffff".repeat(1 << 10) + &"ffff0000".repeat(1 << 10);
+    let resources = "/Shading<</S 10 0 R>>";
+    let objects = format!(
+        "10 0 obj<</ShadingType 5/ColorSpace/DeviceGray/BitsPerCoordinate 8/BitsPerComponent 16/VerticesPerRow 2/Decode[0 100 0 100 0 1]/Filter/ASCIIHexDecode/Length {}>>stream
+{mesh}
+endstream endobj",
+        mesh.len(),
+    );
+    for content in [dashes, shades] {
+        let mut renderer = Renderer::new(document(&content, resources, &objects));
+        renderer.fine = Fine::Never;
+        let begun = Instant::now();
+        assert!(renderer.render(0, 1500, Some(begun + Duration::from_millis(300))).unwrap().partial);
+        // A couple of seconds here, minutes without looking; emulated and with others at work it takes over ten.
+        assert!(begun.elapsed() < Duration::from_secs(60), "{:?}", begun.elapsed());
     }
 }

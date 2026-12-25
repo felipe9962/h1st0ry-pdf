@@ -17,7 +17,7 @@ use h1_core::object::{Dict, Name, ObjRef, Object};
 use h1_core::path::Path;
 use h1_core::pflate::Side;
 use h1_core::raster::FillRule;
-use h1_core::sys::pool;
+use h1_core::sys::{abreast, pool};
 use h1_font::Font;
 
 use super::lod::{HAIR_PART, HAIR_SPLIT, HairInk};
@@ -33,11 +33,16 @@ use crate::tape::Tape;
 const MAX_CARRY: usize = 1 << 20;
 /// Operators from which a stretch of code is worth a unit of its own.
 const UNIT_OPS: u32 = 2048;
+/// Bytes of text shown from which it is, however few the operators: a glyph that is laid out takes
+/// as long as many operators of the other kinds.
+const UNIT_TEXT: usize = 512;
 /// Saved states and resources a unit may be given.
 const UNIT_SAVED: usize = 64;
 /// Parts of a run that builds a path that are worth several threads.
 const PARTS: usize = 4;
 const UNIT_RESOURCES: usize = 4096;
+/// What follows where a line begins, if it is all there is to stroke.
+const DOT: [u32; 2] = [op::LINE as u32 | 2 << 8 | NUMERIC, op::STROKE as u32 | NUMERIC];
 
 /// The content of a page on its way in.
 #[derive(Default)]
@@ -315,6 +320,14 @@ impl<'d> Fleet<'d> {
                 }
             }
         }
+    }
+}
+
+impl Drop for Fleet<'_> {
+    fn drop(&mut self) {
+        // The room it kept is much to give back, and whoever drops it has better things to do.
+        let room = (std::mem::take(&mut *lock(&self.bytes)), std::mem::take(&mut *lock(&self.codes)));
+        h1_core::sys::drop_aside(room);
     }
 }
 
@@ -600,11 +613,14 @@ impl Interp<'_> {
     fn tick(&mut self) {
         self.ops += 1;
         if self.ops & 0x3ff == 0 {
-            if let Some(d) = self.deadline {
-                if Instant::now() >= d {
-                    self.stopped = true;
-                }
-            }
+            self.clock();
+        }
+    }
+
+    /// Stops when time ran out. Asked every so many operators, and by each one that may take long alone.
+    pub(super) fn clock(&mut self) {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            self.stopped = true;
         }
     }
 
@@ -730,8 +746,7 @@ impl Interp<'_> {
         self.release(feed);
         if let Some(fleet) = feed.fleet {
             let _p = h1_core::prof!("feed.settle");
-            let n = pool().threads();
-            pool().run(n, |_| while fleet.help() {});
+            pool().run(abreast(), |_| while fleet.help() {});
         }
         self.settle(feed, true);
     }
@@ -838,8 +853,8 @@ impl Interp<'_> {
                     at = self.run_ops(code, &mut cx, at, code.plan.0 as usize);
                 }
                 if let Some((e, l)) = s.ends(self.t.path.is_empty() && self.lazy.is_empty(), !self.text.inside)
-                    && l.0 >= e.0.saturating_add(UNIT_OPS)
                     && e.0 >= at.0
+                    && (l.0 >= e.0.saturating_add(UNIT_OPS) || code.holds_text(e.1 as usize, l.1 as usize, UNIT_TEXT))
                 {
                     {
                         let _p = h1_core::prof!("plan.head");
@@ -945,7 +960,7 @@ impl Interp<'_> {
         lock(&fleet.queue).push_back(Job::Unit(slot, Box::new(unit)));
         feed.pending.push_back(Pending::Unit(slot));
         // No more waiting than there are hands for.
-        let most = 2 * pool().threads() + 2;
+        let most = 2 * abreast() + 2;
         loop {
             self.settle(feed, false);
             if feed.pending.len() <= 2 * most || !fleet.help() {
@@ -1055,7 +1070,8 @@ impl Interp<'_> {
             if w & NUMERIC != 0 {
                 match o {
                     op::MOVE if n >= 2 => {
-                        // Some outlines are nothing but ink, and there may be millions.
+                        // Some outlines are nothing but ink, and there may be millions; but not the last
+                        // one of a path whose beginning has only been noted.
                         if n == 2
                             && self.t.path.is_empty()
                             && self.lazy.is_empty()
@@ -1064,6 +1080,18 @@ impl Interp<'_> {
                         {
                             oi += o;
                             vi += v;
+                            continue;
+                        }
+                        if n == 2
+                            && ops[oi..].starts_with(&DOT)
+                            && self.t.path.is_empty()
+                            && self.t.pending_clip.is_none()
+                            && self.lazy.is_empty()
+                            && let Some(v) = vals.get(vi..vi + 2)
+                            && self.stroke_dot(Point::new(f(a[0]), f(a[1])), Point::new(f(v[0]), f(v[1])))
+                        {
+                            oi += DOT.len();
+                            vi += 2;
                             continue;
                         }
                         self.t.path.move_to(f(a[n - 2]), f(a[n - 1]));

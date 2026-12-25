@@ -2,6 +2,7 @@
 //! forms, transparency groups, soft masks and patterns.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -11,7 +12,7 @@ use h1_core::geom::{IRect, Matrix, Rect};
 use h1_core::object::{Dict, Name, ObjRef, Object, Stream};
 use h1_core::path::{Path, Verb};
 use h1_core::raster::{FillRule, Raster};
-use h1_core::stroke::{Cap, Join, StrokeStyle, dashes_many, stroke_into, stroke_parts};
+use h1_core::stroke::{Cap, FINEST_DASHES, Join, StrokeStyle, dash_rows, dashes_many, stroke_into, stroke_parts};
 
 use crate::canvas::{Blend, Canvas, Clip, Mask, Paint, Shader, SoftMask, Source};
 use crate::color::ColorSpace;
@@ -100,8 +101,14 @@ pub struct MaskState {
     spec: Arc<MaskSpec>,
     ctm: Matrix,
     rect: IRect,
+    /// Whether `rect` is all that paint can reach while the mask is set: its form cuts nothing off.
+    whole: bool,
     done: OnceLock<Option<Arc<SoftMask>>>,
 }
+
+/// A soft mask that lets this much through everywhere is no mask: what it holds back is less
+/// than a tenth of a level.
+const CLEAR: f32 = 1.0 - 1.0 / 4096.0;
 
 #[derive(Default)]
 pub struct ExtG {
@@ -433,7 +440,24 @@ pub struct Interp<'a> {
     /// Whether a form with much in it is read in pieces by every core, as the content of a page is
     /// (see `exec`): only where the page is drawn, not in what others run of it.
     beside: bool,
+    /// Whether this runs a stretch of the page while others run what comes before it.
+    pub(crate) unit: bool,
+    /// What the dashes of the page have taken so far, whoever drew them (see [`Interp::dash_finest`]).
+    pub(crate) dashes: Arc<AtomicU64>,
 }
+
+/// How many rows of pixels the dashes of a page may cross between them all, for every pixel it has,
+/// and all be drawn dash by dash. A page is not the time its dashes take: beyond this, the finest of
+/// them are drawn as the tone they average to, which is what a dash too small for a pixel comes to.
+const DASH_ROWS: f64 = 8.0;
+/// How many more of those rows make the finest dashes that are drawn twice as coarse.
+const DASH_ROWS_TWICE: f64 = 1.0;
+/// The fewest pixels a target is taken to have for that.
+const DASH_ROOM: f64 = 65536.0;
+/// What one of those rows for every pixel counts as in [`Interp::dashes`].
+const DASH_UNIT: f64 = (1u64 << 32) as f64;
+/// What a row of pixels crossed by a dash counts as in the work of a page (see `Tape::effort`).
+const DASH_WORK: f64 = 128.0;
 
 fn num(o: &Object) -> f64 {
     match o {
@@ -514,6 +538,8 @@ impl<'a> Interp<'a> {
             strokes: Vec::new(),
             fleeted: false,
             beside: false,
+            unit: false,
+            dashes: Arc::default(),
         }
     }
 
@@ -550,6 +576,47 @@ impl<'a> Interp<'a> {
         let mut l = line.clone();
         l.width = px / scale;
         std::borrow::Cow::Owned(l)
+    }
+
+    /// The shortest period, in pixels of the target, of the dashes that the stroke of `path`
+    /// through `m` within `lim` is drawn with one by one (see [`StrokeStyle::finest`]). The dashes
+    /// of a page are counted by the rows of pixels they cross, which is what they take to draw:
+    /// while they are few for the pixels it has, every one is drawn. Past that, each stroke is
+    /// coarser than the one before by as much as they have gone past it, so that no page takes
+    /// more than a little longer for its dashes however many it asks for, and it always looks the
+    /// same. A stroke that is not drawn dash by dash counts for nothing.
+    pub(crate) fn dash_finest(&mut self, path: &Path, m: &Matrix, lim: IRect) -> f64 {
+        if self.t.gs.line.dash.is_empty() {
+            return FINEST_DASHES;
+        }
+        let px = self.os * self.dev;
+        let line = Self::line_for(&self.t.gs.line, m, px);
+        let rows = dash_rows(path, &line, m, lim) / px;
+        let period = line.dash_period() * m.mean_scale();
+        if !(rows > 0.0) {
+            return FINEST_DASHES;
+        }
+        let r = self.t.canvas.rect();
+        let room = (r.width() as f64 * r.height() as f64 / (px * px)).max(DASH_ROOM);
+        let add = (rows / room * DASH_UNIT).ceil() as u64;
+        let before = self.dashes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(add))).unwrap_or(0);
+        let over = before.saturating_add(add) as f64 / DASH_UNIT - DASH_ROWS;
+        let finest = if over <= 0.0 {
+            FINEST_DASHES
+        } else if self.beside || self.fleeted || self.unit {
+            // Out of order nobody knows how many came before: the page is run again, in order, and
+            // nothing of this stroke is kept.
+            self.lose();
+            f64::INFINITY
+        } else {
+            FINEST_DASHES * px * (over / DASH_ROWS_TWICE).min(64.0).exp2()
+        };
+        if period < finest {
+            let _ = self.dashes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(add)));
+        } else if let Some(t) = self.t.canvas.tape() {
+            t.toil((rows * DASH_WORK) as u64);
+        }
+        finest
     }
 
     pub fn set_resources(&mut self, res: Option<Arc<Dict>>) {
@@ -985,7 +1052,8 @@ impl<'a> Interp<'a> {
                 None => None,
                 Some(spec) => {
                     // The mask covers what the clip lets through now, within the mask form itself.
-                    let mut rect = gs.clip.rect.intersect(&self.t.canvas.rect());
+                    let reach = gs.clip.rect.intersect(&self.t.canvas.rect());
+                    let mut rect = reach;
                     let fm = spec.form.matrix.then(&gs.ctm);
                     if spec.form.bbox.x0.is_finite() && fm.is_finite() {
                         rect = rect.intersect(&IRect::covering(&fm.transform_rect(&spec.form.bbox)));
@@ -993,10 +1061,12 @@ impl<'a> Interp<'a> {
                     if rect.is_empty() {
                         rect = IRect::EMPTY;
                     }
-                    let same = |m: &&Arc<MaskState>| Arc::ptr_eq(&m.spec, spec) && m.ctm == gs.ctm && m.rect.intersect(&rect) == rect;
+                    let whole = rect == reach;
+                    // One that was all there was to reach may have been found to be no mask at all.
+                    let same = |m: &&Arc<MaskState>| Arc::ptr_eq(&m.spec, spec) && m.ctm == gs.ctm && m.rect.intersect(&rect) == rect && (whole || !m.whole);
                     // Within its own form a mask counts for nothing (see `render_mask`).
                     let known = if self.active.contains(&spec.form.key) { None } else { self.masks.iter().find(same) };
-                    Some(known.cloned().unwrap_or_else(|| Arc::new(MaskState { spec: spec.clone(), ctm: gs.ctm, rect, done: OnceLock::new() })))
+                    Some(known.cloned().unwrap_or_else(|| Arc::new(MaskState { spec: spec.clone(), ctm: gs.ctm, rect, whole, done: OnceLock::new() })))
                 }
             };
         }
@@ -1097,36 +1167,11 @@ impl<'a> Interp<'a> {
             let lim = if both.is_some() { self.reach() } else { lim };
             let mut under = None;
             if let Some(rule) = fill.filter(|_| stroke || !self.fill_tiny(lim)) {
-                // A rectangle over the whole of a nest of clips paints the nest itself: no samples
-                // of the rectangle to meet with those of the clips.
-                let full_rect = !stroke
-                    && self.t.gs.clip.is_nested()
-                    && self.t.gs.ctm.is_rectilinear()
-                    && self.t.path.as_rect().is_some_and(|r| {
-                        let d = self.t.gs.ctm.transform_rect(&r);
-                        d.x0.is_finite()
-                            && d.y0.is_finite()
-                            && d.x1.is_finite()
-                            && d.y1.is_finite()
-                            && d.x0 <= lim.x0 as f64 + 1e-7
-                            && d.y0 <= lim.y0 as f64 + 1e-7
-                            && d.x1 >= lim.x1 as f64 - 1e-7
-                            && d.y1 >= lim.y1 as f64 - 1e-7
-                    });
-                if full_rect {
-                    let _p = h1_core::prof!("fill.paint");
-                    self.paint_clip(lim);
-                } else {
-                    let cov = {
-                        let _p = h1_core::prof!("fill.raster");
-                        self.raster.begin(lim);
-                        {
-                            let _p = h1_core::prof!("fill.flatten");
-                            self.t.path.fill_into(&self.t.gs.ctm, &mut self.raster);
-                            self.raster.close();
-                        }
-                        self.mask(rule)
-                    };
+                // A stroke painted after it, apart, takes nothing from a fill that covers the clip.
+                let path = std::mem::take(&mut self.t.path);
+                let cov = self.fill_cover(&path, rule, lim, !stroke || how == Together::Apart);
+                self.t.path = path;
+                if let Some(cov) = cov {
                     let _p = h1_core::prof!("fill.paint");
                     if how == Together::Under {
                         under = Some(cov);
@@ -1135,14 +1180,21 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
-            if stroke && !(fill.is_none() && self.path_dot()) && !self.stroke_hair(lim) {
+            if stroke && !(fill.is_none() && self.path_dot()) && !self.stroke_misses(lim) && !self.stroke_hair(lim) {
+                let mut finest = FINEST_DASHES;
                 if !self.t.gs.line.dash.is_empty() {
                     self.clock();
+                    let (path, ctm) = (std::mem::take(&mut self.t.path), self.t.gs.ctm);
+                    finest = self.dash_finest(&path, &ctm, lim);
+                    self.t.path = path;
                 }
                 let (cov, tint) = {
                     let _p = h1_core::prof!("stroke.raster");
                     self.raster.begin(lim);
-                    let line = Self::line_for(&self.t.gs.line, &self.t.gs.ctm, self.os * self.dev);
+                    let mut line = Self::line_for(&self.t.gs.line, &self.t.gs.ctm, self.os * self.dev);
+                    if finest > line.finest {
+                        line.to_mut().finest = finest;
+                    }
                     if dashes_many(&self.t.path, &line, &self.t.gs.ctm, lim) {
                         (Mask::Cov(stroke_parts(&self.t.path, &line, &self.t.gs.ctm, &mut self.raster, lim)), 1.0)
                     } else {
@@ -1180,6 +1232,50 @@ impl<'a> Interp<'a> {
             }
         }
         self.t.path.clear();
+    }
+
+    /// What `path` covers within `lim` when filled, to paint with the fill of the state; nothing if
+    /// it has been painted here already. `alone`: no stroke goes with it as one object.
+    ///
+    /// What covers all that a clip lets through, whatever its outline, paints the clip itself: under
+    /// a nest of clips there are no samples of its own to meet with theirs, and under one clip it is
+    /// the rectangle of the clip.
+    pub(crate) fn fill_cover(&mut self, path: &Path, rule: FillRule, lim: IRect, alone: bool) -> Option<Mask> {
+        let ctm = self.t.gs.ctm;
+        let full = alone && !self.t.gs.clip.is_rect() && {
+            let within = Rect::new(lim.x0 as f64 + 2e-7, lim.y0 as f64 + 2e-7, lim.x1 as f64 - 2e-7, lim.y1 as f64 - 2e-7);
+            path.covers(&ctm, rule, &within)
+        };
+        if full && self.t.gs.clip.is_nested() {
+            let _p = h1_core::prof!("fill.paint");
+            self.paint_clip(lim);
+            return None;
+        }
+        let _p = h1_core::prof!("fill.raster");
+        self.raster.begin(lim);
+        if full && path.as_rect().is_none_or(|_| !ctm.is_rectilinear()) {
+            let (x0, y0, x1, y1) = (lim.x0 as f64, lim.y0 as f64, lim.x1 as f64, lim.y1 as f64);
+            self.raster.polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
+        } else {
+            let _p = h1_core::prof!("fill.flatten");
+            path.fill_into(&ctm, &mut self.raster);
+            self.raster.close();
+        }
+        Some(self.mask(rule))
+    }
+
+    /// Whether the stroke of the path is sure to leave no ink within `lim`, under a clip that is not
+    /// a rectangle: paint there costs what the clip does, even paint that falls all outside it, as
+    /// the line around something that covers it does.
+    fn stroke_misses(&self, lim: IRect) -> bool {
+        if self.t.gs.clip.is_rect() {
+            return false;
+        }
+        let (line, m) = (&self.t.gs.line, &self.t.gs.ctm);
+        // As far as joins and caps can go from the outline, and the pixels that touch them.
+        let half = if line.width > 0.0 { line.width * 0.5 * m.max_scale() } else { 0.5 };
+        let reach = half * line.miter_limit.max(1.5) + 2.0;
+        self.t.path.misses(m, &lim.to_rect(), reach)
     }
 
     /// Lays the stroke of the path as a speck if it is one line, no more than a dot.
@@ -1477,11 +1573,22 @@ impl<'a> Interp<'a> {
     fn current_mask(&mut self) -> Option<Arc<SoftMask>> {
         let ms = self.t.gs.smask.clone()?;
         if let Some(m) = ms.done.get() {
+            if m.is_none() {
+                // Known to be none: nothing has to ask again.
+                self.t.gs.smask = None;
+            }
             return m.clone();
         }
         let m = self.render_mask(&ms);
+        let drawn = m.is_some();
+        // One that lets everything through, wherever paint can get to, is no mask: paint under it
+        // is what it is with none, and goes as fast.
+        let m = m.filter(|m| !((ms.whole || m.outside >= CLEAR) && m.data.iter().all(|&v| v >= CLEAR)));
         let _ = ms.done.set(m.clone());
-        if m.is_some() {
+        if m.is_none() {
+            self.t.gs.smask = None;
+        }
+        if drawn {
             self.masks.push_back(ms);
             keep_few(&mut self.masks, |m| m.done.get().and_then(Option::as_ref).map_or(0, |m| std::mem::size_of_val(&m.data[..])));
         }

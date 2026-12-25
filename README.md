@@ -111,16 +111,38 @@ Algunas ideas del motor:
 - **Todo en paralelo y por bandas.** El contenido se convierte en una cinta de órdenes por bandas
   horizontales que se rasterizan y componen en todos los núcleos; el contenido grande se lee a trozos
   mientras se dibuja, venga como venga: en un flujo Deflate enorme (que además se descomprime a
-  trozos), en miles de flujos pequeños, sin comprimir, con más filtros encima o dentro de un
-  formulario. Dónde se corta cada trozo no depende de qué hilo llegue antes: la misma página da los
-  mismos píxeles cada vez.
+  trozos), en miles de flujos pequeños, sin comprimir, con más filtros encima, dentro de un
+  formulario o de un grupo de transparencia. Dónde se corta cada trozo no depende de qué hilo llegue
+  antes: la misma página da los mismos píxeles cada vez.
+- **El contenido se lee a bloques, no carácter a carácter.** Un primer paso vectorial (AVX2 en
+  x86-64, NEON en ARM64) marca dónde empieza cada palabra de un bloque entero; el segundo lee cada
+  número de una vez y busca cada operador en una tabla. Lo que no es corriente (cadenas con escapes,
+  diccionarios, números escritos de formas raras) va por el lector general, que dice lo mismo.
 - **Cobertura exacta por área**, no por muestreo: el borde de cada figura aporta a cada píxel la
   fracción exacta que cubre.
 - **Recortes que no se calculan hasta que alguien pinta.** Un recorte solo (o cortado por un rectángulo)
   se aplica con su área exacta; cuando se encadenan varios, la cadena entera se resuelve sobre 8 × 8
   muestras por píxel, así que las figuras que comparten un borde no lo van comiendo una tras otra. Lo
   que se pinta debajo conserva sus propios bordes, con su área exacta: un nido que no corta nada no los
-  cambia.
+  cambia. Y cuando lo que se pinta dentro de cada recorte deja ver lo de debajo o se mezcla con ello,
+  cada muestra lleva la cuenta de las capas que tiene encima, que son las de los recortes en los que
+  está: con cualquier opacidad y cualquier modo de mezcla, en la página, dentro de un grupo de
+  transparencia (también *knockout*) o bajo una máscara suave.
+- **Lo que tapa cuenta por lo que tapa, no por cómo está escrito.** Cuando cada recorte de una cadena
+  larga trae debajo algo que no deja ver lo anterior, de cada muestra solo importa la última capa. Vale
+  para el relleno de cualquier contorno que cubra el recorte (un rectángulo girado, un path cualquiera,
+  un relleno con su trazo), para un sombreado, un patrón, un mosaico o una imagen opacos, y también
+  cuando la capa llega en piezas que cubren solo una parte: cada pieza se queda con sus muestras y la
+  cadena se recorre una vez. Una imagen de una sola muestra es el relleno de su cuadrado, y un trazo
+  que no llega a tocar el recorte no se dibuja.
+- **La página es un grupo y el papel va al final.** Lo que se pinta se mezcla con lo que ya había
+  pintado debajo, y donde no había nada no hay con qué mezclarse: un modo de mezcla sobre papel sin
+  pintar deja el color tal cual, diga o no la página cuál es su grupo, y en un píxel pintado a medias
+  se mezcla la parte pintada. El blanco del papel se pone una vez, debajo de todo, al entregar la
+  imagen.
+- **Lo que no cambia nada no cuesta nada.** Una máscara suave que lo deja pasar todo se nota al
+  dibujarla y se quita, y lo de dentro de un grupo de transparencia se dibuja por los mismos caminos
+  que fuera de él.
 - **Un segundo pase más fino cuando hace falta.** La cobertura por píxel no basta cuando muchos bordes
   distintos caen en los mismos píxeles (tramas de guiones, figuras encajadas). El motor lo mide
   mientras dibuja y, si pasa, repite la página a 4 × 4 y la reduce, salvo que el trabajo que cuenta (no
@@ -129,33 +151,46 @@ Algunas ideas del motor:
 - **Niveles de detalle**: lo que queda muy por debajo del píxel (trazos finísimos, glifos diminutos,
   mosaicos microscópicos) se integra como tinta en vez de dibujarse pieza a pieza, con el mismo
   resultado medio; también bajo un recorte, de una figura o de varias encadenadas, que deja pasar de
-  cada píxel la parte que no tapa. Un trazo es una sola figura por muchas veces que su path pase por la misma línea, así
+  cada píxel la parte que no tapa, dentro de un grupo de transparencia, bajo una máscara suave y con
+  un modo de mezcla. Un trazo es una sola figura por muchas veces que su path pase por la misma línea, así
   que cada línea de un trazo fino se deposita una vez, se escriba desde el extremo que se escriba
   (dos que solo se pisan en parte, o que casi coinciden, siguen sumándose). Las marcas opacas de un mismo color que no pasan de un píxel y van seguidas (el millón
   de puntos de un plóter) se reúnen sobre una rejilla de muestras: cien puntos en la misma mitad de un
   píxel cubren esa mitad, no casi todo.
+- **Los guiones, uno a uno mientras quepan.** Una trama de guiones más fina que el píxel es su tono
+  medio; los que se ven se dibujan uno a uno, con su sitio exacto. Lo que cuesta dibujarlos se sabe
+  por las longitudes de las líneas, sin hacer ni un guion, y se lleva la cuenta de toda la página: si
+  una página trae más guiones de los que caben en sus píxeles muchas veces, los más finos de los que
+  van llegando pasan a ser su tono, de más fino a menos, y la página acaba. La cuenta va en el orden
+  del contenido, lo lea quien lo lea: los mismos píxeles cada vez. Y una línea repetida dentro de un
+  mismo trazo se traza una vez, con guiones o sin ellos.
 - **Figuras que comparten un borde.** Dos bordes en el mismo píxel que son uno visto desde sus dos
   lados se pintan cada uno en su parte del píxel: entre baldosas que se tocan no queda la línea pálida
   que deja componer coberturas como si fueran independientes.
-- **Nunca abortar**: límites de memoria y de tiempo, y cada página se dibuja a salvo de los pánicos de
-  las demás.
+- **Nunca abortar, y acabar siempre**: límites de memoria y de tiempo, y cada página se dibuja a salvo
+  de los pánicos de las demás. Una página que no se acaba de leer en su plazo se entrega con lo que
+  dio tiempo a leer, pintado, y lo dice (`"parcial":true` en su línea), igual que en el visor: mejor
+  media página que ninguna.
 
-Variables de entorno del adaptador: `H1ST0RY_FINO=nunca|siempre` quita o fuerza el segundo pase y
-`H1ST0RY_TRAZA=1` cuenta en la salida de errores si lo hubo.
+Variables de entorno del adaptador: `H1ST0RY_FINO=nunca|siempre` quita o fuerza el segundo pase,
+`H1ST0RY_TRAZA=1` cuenta en la salida de errores si lo hubo y `H1ST0RY_PLAZO=segundos` cambia el
+plazo para leer cada página (`0`: el que haga falta).
 
 ## Medidas
 
 En la máquina de desarrollo (Intel i5-7500T de 4 núcleos, Linux), con los PDFs de la arena generados
-con la semilla de pruebas de su última ronda y el corpus de pdf.js:
+con la semilla de pruebas de su última ronda, el corpus de pdf.js y los mil PDFs de internet de su
+sorteo:
 
 | Eje | Resultado |
 |---|---|
 | Monstruos | las 16 sesiones dentro del límite, con sus testigos y sus figuras sueltas |
-| Conformidad | 98 de 98 |
-| Estabilidad | los 120 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
+| Conformidad | 99 de 99 |
+| Estabilidad | los 127 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
 | Páginas corrientes | 320 de 320 |
-| PDFs reales (pdf.js, 813 páginas con consenso) | 810 como los lectores maduros |
-| ARM64 (binario estático bajo QEMU) | los mismos píxeles que en x86-64 en 21 páginas de los monstruos, la gigante entre ellas, sin el segundo pase |
+| PDFs reales (pdf.js, 813 páginas con consenso) | 810 como MuPDF y Poppler, los dos jueces que hay en esta máquina (la arena, con sus cuatro, da por buenas las 813) |
+| PDFs de internet (2432 páginas con consenso) | las 2432 salen como en la versión anterior, a la que la arena dio todas por buenas |
+| ARM64 (binario estático bajo QEMU) | los mismos píxeles que en x86-64 en 19 páginas de los monstruos, la gigante entre ellas, sin el segundo pase |
 
 Las notas de verdad son las que mida la arena en su máquina y con su semilla.
 

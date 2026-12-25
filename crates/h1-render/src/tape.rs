@@ -18,8 +18,11 @@ use h1_core::geom::IRect;
 use h1_core::raster::{Raster, Scratch, Shape};
 use h1_core::sys::{SharedMut, pool};
 
-use crate::canvas::{Blend, Canvas, Clip, Paint, Shader, SoftMask, Source, dabs, rgb8};
-use crate::clip::{ClipNode, ClipWork, collect_step_nodes, commit_span, intersect_chain_leaf_to_root, intersect_clip_shape, intersect_raster_shape, is_descendant};
+use crate::canvas::{Blend, Canvas, Chain, Clip, Coat, Paint, Shader, SoftMask, Source, dabs, dabs_in, rgb8};
+use crate::clip::{
+    ClipNode, ClipWork, MARK_DEPTH, SampleScan, SpanGrid, clip_samples, collect_step_nodes, commit_span, commit_veil, each_px, intersect_chain_leaf_to_root, intersect_clip_shape,
+    intersect_raster_shape, is_descendant,
+};
 use crate::seam::Seams;
 use crate::speck::{Speck, Specks};
 
@@ -42,6 +45,9 @@ const DABS: u32 = 1 << 31;
 /// With `DABS`, and nothing more to it: the runs that follow are of the store of dabs whose number is
 /// in the other bits, nought being that of the band.
 const STORE: u32 = 1 << 30;
+/// With `DABS` and `STORE`: the runs that follow are painted with the blend mode whose number is in
+/// the other bits (see [`Blend::ALL`]) instead.
+const MODE: u32 = 1 << 29;
 /// Dabs of a band from which another tape's are taken over in their own store instead of copied.
 const MOVED: usize = 1 << 8;
 /// No run of dabs is open in a band.
@@ -153,6 +159,8 @@ pub struct Tape {
     open: Vec<u32>,
     /// The store that the list of each band is left on (see `STORE`): nought is its own.
     using: Vec<u32>,
+    /// The blend mode that the list of each band is left on (see `MODE`).
+    mode_on: Vec<Blend>,
     /// For the pixels of each band with many dabs, the last one on each, counted from one. One from
     /// before the open run began says nothing.
     last: Vec<Vec<u32>>,
@@ -176,8 +184,11 @@ pub struct Tape {
     clips: HashSet<usize>,
     /// Some operation recorded is under a nest of clips (see `clip_run`).
     nested: bool,
-    /// The clip of one shape that the dabs laid from now on are under (see [`Tape::under`]).
+    /// The clip that the dabs laid from now on are under (see [`Tape::under`])…
     under: Option<Arc<ClipNode>>,
+    /// … the soft mask they are under, and the blend mode they are painted with.
+    masked: Option<Arc<SoftMask>>,
+    mode: Blend,
     /// The buffers behind the paint of the operations recorded, and how many bytes they are.
     buffers: HashSet<usize>,
     holding: usize,
@@ -190,6 +201,89 @@ pub struct Tape {
     /// When to give up painting, and whether that has happened.
     until: Option<Instant>,
     late: AtomicBool,
+}
+
+/// What the samples of a run of paint under clips are painted with (see [`Tape::replay_clipped`]).
+#[derive(Clone, Copy)]
+enum Tint<'a> {
+    /// Nothing: what is under the run is seen there.
+    None,
+    Flat([f32; 3]),
+    /// A colour for each pixel, that hides what is under it.
+    Shade(&'a dyn Shader),
+}
+
+impl Tint<'_> {
+    fn of(ink: &Ink) -> Tint<'_> {
+        match ink {
+            Ink::Solid(c) => Tint::Flat(*c),
+            Ink::Shader(s) => Tint::Shade(&**s),
+        }
+    }
+}
+
+/// An operation of a run of paint under clips: its clip, its shape if it is less than all the clip
+/// lets through, and what it paints with.
+struct RunOp<'a> {
+    clip: &'a Clip,
+    part: Option<&'a Shape>,
+    tint: Tint<'a>,
+}
+
+/// Adds to `acc`, the pixels of `rect`, `w` to a row, the 1/8-pixel span `[x0, x1)` of the samples
+/// of its row `r` as painted with `tint`. `buf` is room for the colours of a row.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn lay(acc: &mut [[f32; 4]], w: usize, rect: IRect, tint: Tint<'_>, buf: &mut Vec<f32>, r: usize, x0: i32, x1: i32) {
+    match tint {
+        Tint::None => {}
+        Tint::Flat(c) => commit_span(acc, r * w, x0, x1, c[0], c[1], c[2]),
+        Tint::Shade(s) => {
+            let p0 = (x0 >> 3) as usize;
+            let p1 = ((x1 - 1) >> 3) as usize;
+            buf.clear();
+            buf.resize((p1 + 1 - p0) * 4, 0.0);
+            s.row(rect.y0 + r as i32, rect.x0 + p0 as i32, buf);
+            let row = &mut acc[r * w..(r + 1) * w];
+            each_px(x0, x1, |p, k| {
+                let c = &buf[(p - p0) * 4..][..3];
+                let a = &mut row[p];
+                a[0] += c[0] * k;
+                a[1] += c[1] * k;
+                a[2] += c[2] * k;
+                a[3] += k;
+            });
+        }
+    }
+}
+
+/// Leaves in `grid` what of it is inside `cut`, if given, and inside the clips `steps`, telling
+/// `on_dead` of the spans that go.
+fn narrow<F: FnMut(usize, i32, i32)>(grid: &mut SpanGrid, cut: Option<IRect>, steps: &[&ClipNode], scan: &mut SampleScan, mut on_dead: F) {
+    if grid.is_empty() {
+        return;
+    }
+    if let Some(r) = cut {
+        grid.kill_outside_rect(r, &mut on_dead);
+    }
+    for &node in steps {
+        if grid.is_empty() {
+            break;
+        }
+        intersect_clip_shape(grid, &node.shape, scan, &mut on_dead);
+    }
+}
+
+/// Takes away from `parts` those with no samples left, for `spare`.
+fn shed(parts: &mut Vec<(SpanGrid, Tint<'_>)>, spare: &mut Vec<SpanGrid>) {
+    let mut k = 0;
+    while k < parts.len() {
+        if parts[k].0.is_empty() {
+            spare.push(parts.remove(k).0);
+        } else {
+            k += 1;
+        }
+    }
 }
 
 /// What comes of a tape painted to its end.
@@ -239,6 +333,7 @@ impl Tape {
             stores: Vec::new(),
             open: vec![SHUT; n],
             using: vec![0; n],
+            mode_on: vec![Blend::Normal; n],
             last: vec![Vec::new(); n],
             specks: Specks::default(),
             ahead_of_all: None,
@@ -250,6 +345,8 @@ impl Tape {
             clip_seen: 0,
             nested: false,
             under: None,
+            masked: None,
+            mode: Blend::Normal,
             clips: HashSet::new(),
             buffers: HashSet::new(),
             holding: 0,
@@ -282,11 +379,13 @@ impl Tape {
         self.watch = true;
     }
 
-    /// A tape of the same page that keeps all it is given, to be appended to this one later.
+    /// A tape of the same page that keeps all it is given, to be appended to this one later: what
+    /// is recorded on it is inside the groups that are open here now.
     pub fn side(&self) -> Tape {
         let mut t = Tape::new(self.w, self.h);
         t.held = true;
         t.watch = self.watch;
+        t.groups.clone_from(&self.groups);
         t
     }
 
@@ -296,9 +395,9 @@ impl Tape {
     }
 
     /// Adds what `other`, a tape made by [`Tape::side`], recorded: as if it had been recorded here.
-    /// Both have to be outside any group.
+    /// It began inside the groups that are open here, and the ones it left open are open here after.
     pub fn append(&mut self, mut other: Tape) {
-        if !(self.plain() && other.plain() && other.kept.is_empty() && other.bins.len() == self.bins.len() && other.w == self.w) {
+        if !(other.kept.is_empty() && other.bins.len() == self.bins.len() && other.w == self.w) {
             debug_assert!(false, "tapes that cannot be joined");
             return;
         }
@@ -306,7 +405,13 @@ impl Tape {
             self.join(*first);
         }
         if other.blank() {
-            self.join(other.specks);
+            // Its marks are of the group it ends in: the same as here, but for groups that hold
+            // nothing.
+            if self.groups != other.groups {
+                self.settle();
+                self.groups = std::mem::take(&mut other.groups);
+            }
+            self.join(std::mem::take(&mut other.specks));
             return;
         }
         self.settle();
@@ -337,11 +442,14 @@ impl Tape {
             // (see `coats`), and what is painted would depend on where a tape ends.
             let (mut at, mut shift) = (0, off);
             let (mut on, mut theirs) = (self.using[b], mine);
+            let (mut mode_on, mut mode) = (self.mode_on[b] as u32, Blend::Normal as u32);
             while at < src.len() {
                 let k = src[at];
                 at += 1;
                 if k & DABS == 0 {
                     bin.push(k + base);
+                } else if k & STORE != 0 && k & MODE != 0 {
+                    mode = k & !(DABS | STORE | MODE);
                 } else if k & STORE != 0 {
                     let s = k & !(DABS | STORE);
                     theirs = if s == 0 { mine } else { s - 1 + first };
@@ -351,12 +459,17 @@ impl Tape {
                         bin.push(DABS | STORE | theirs);
                         on = theirs;
                     }
+                    if mode_on != mode {
+                        bin.push(DABS | STORE | MODE | mode);
+                        mode_on = mode;
+                    }
                     bin.push(DABS | ((k & !DABS) + shift));
                     bin.push(src[at] + shift);
                     at += 1;
                 }
             }
             self.using[b] = on;
+            self.mode_on[b] = Blend::of(mode_on);
             self.open[b] = SHUT;
         }
         self.bytes += other.bytes;
@@ -365,6 +478,7 @@ impl Tape {
         self.clips.extend(&other.clips);
         self.nested |= other.nested;
         self.buffers.extend(&other.buffers);
+        self.groups = other.groups;
         self.ahead();
     }
 
@@ -373,7 +487,7 @@ impl Tape {
         self.cmds.is_empty() && self.bins.iter().all(|b| b.is_empty())
     }
 
-    /// Paints an opaque mark no larger than a pixel. Only while [`Tape::plain`].
+    /// Paints an opaque mark no larger than a pixel. Only while [`Tape::dabs_ok`].
     #[inline]
     pub fn speck(&mut self, s: &Speck, clip: &Clip, rgb: [f32; 3]) {
         if self.specks.is_empty() || !self.specks.takes(rgb, clip) {
@@ -409,10 +523,12 @@ impl Tape {
             self.ahead_of_all = Some(Box::new(specks));
             return;
         }
-        // They come with what their own clips let through.
+        // They come with what their own clips let through, and are plain paint.
         let under = self.under.take();
+        let masked = self.masked.take();
+        let mode = std::mem::take(&mut self.mode);
         specks.lay(|d| self.dab(d));
-        self.under = under;
+        (self.under, self.masked, self.mode) = (under, masked, mode);
         self.specks = specks;
     }
 
@@ -440,23 +556,23 @@ impl Tape {
         true
     }
 
-    /// True outside any group: there dabs can stand for paint.
+    /// Has the dabs laid from now on be under `clip`, one shape or a nest of them, and under the soft
+    /// mask `smask` if there is one: each of them is left with the part of it that they let through
+    /// on its pixel, as the coverage of any other paint is. And has them painted with the blend mode
+    /// `blend`.
     #[inline]
-    pub fn plain(&self) -> bool {
-        self.groups.len() == 1
-    }
-
-    /// Has the dabs laid from now on be under `clip`, one shape or a nest of them: each of them is
-    /// left with the part of it that the clip lets through on its pixel, as the coverage of any
-    /// other paint is. Says whether it can be done, which is always.
-    #[inline]
-    pub fn under(&mut self, clip: &Clip) -> bool {
+    pub fn under(&mut self, clip: &Clip, blend: Blend, smask: Option<&Arc<SoftMask>>) {
         match (&self.under, &clip.mask) {
             (None, None) => {}
             (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
             (_, mask) => self.under = mask.clone(),
         }
-        true
+        match (&self.masked, smask) {
+            (None, None) => {}
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+            (_, mask) => self.masked = mask.cloned(),
+        }
+        self.mode = blend;
     }
 
     /// The canvas the dabs are laid on.
@@ -465,10 +581,11 @@ impl Tape {
         IRect { x0: 0, y0: 0, x1: self.w, y1: self.h }
     }
 
-    /// Lays a dab on a pixel of the page. Only while [`Tape::plain`].
+    /// Lays a dab on a pixel of the page, or of the group that is open. Only while [`Tape::dabs_ok`].
     #[inline]
     pub fn dab(&mut self, mut d: Dab) {
-        if d.x < 0 || d.x >= self.w || d.y < 0 || d.y >= self.h {
+        let r = self.groups.last().unwrap().0;
+        if d.x < r.x0 || d.x >= r.x1 || d.y < r.y0 || d.y >= r.y1 {
             return;
         }
         if let Some(clip) = &self.under {
@@ -480,33 +597,51 @@ impl Tape {
                 d.scale(part as f32 * (1.0 / 255.0));
             }
         }
+        if let Some(mask) = &self.masked {
+            let part = mask.at(d.x, d.y);
+            if part < 1.0 {
+                if !(part > 0.0) {
+                    return;
+                }
+                d.scale(part);
+            }
+        }
         self.settle();
         let b = self.band_of[d.y as usize] as usize;
         let (bin, store, last) = (&mut self.bins[b], &mut self.dabs[b], &mut self.last[b]);
         let at = store.len() as u32 & !DABS;
         let pixel = (d.y - b as i32 * self.rows) as usize * self.w as usize + d.x as usize;
         let open = self.open[b] as usize;
-        if open + 1 == bin.len() {
+        // Two on a pixel are one that does what both do only when they are laid over what is there:
+        // blended with it, each is by itself.
+        let plain = self.mode == Blend::Normal;
+        if open + 1 == bin.len() && self.mode_on[b] == self.mode {
             let from = bin[open - 1] & !DABS;
-            if let Some(l) = last.get_mut(pixel) {
-                // What lies between the two is on other pixels.
-                if *l > from {
-                    store[*l as usize - 1].over(&d);
-                    return;
+            if plain {
+                if let Some(l) = last.get_mut(pixel) {
+                    // What lies between the two is on other pixels.
+                    if *l > from {
+                        store[*l as usize - 1].over(&d);
+                        return;
+                    }
+                    *l = at + 1;
+                } else if (at - from) as usize >= CROWD {
+                    last.resize(self.rows as usize * self.w as usize, 0);
+                    last[pixel] = at + 1;
                 }
-                *l = at + 1;
-            } else if (at - from) as usize >= CROWD {
-                last.resize(self.rows as usize * self.w as usize, 0);
-                last[pixel] = at + 1;
             }
             bin[open] += 1;
         } else {
-            if let Some(l) = last.get_mut(pixel) {
+            if plain && let Some(l) = last.get_mut(pixel) {
                 *l = at + 1;
             }
             if self.using[b] != 0 {
                 bin.push(DABS | STORE);
                 self.using[b] = 0;
+            }
+            if self.mode_on[b] != self.mode {
+                bin.push(DABS | STORE | MODE | self.mode as u32);
+                self.mode_on[b] = self.mode;
             }
             bin.push(DABS | at);
             bin.push(at + 1);
@@ -522,6 +657,12 @@ impl Tape {
     /// Lays `dabs` one after the other, as [`Tape::dab`] would each of them: those that follow each
     /// other in a band, at once.
     pub fn dabs(&mut self, dabs: &[Dab]) {
+        if self.masked.is_some() {
+            for &d in dabs {
+                self.dab(d);
+            }
+            return;
+        }
         let Some(clip) = self.under.take() else { return self.whole_dabs(dabs) };
         let whole = self.whole();
         // Those that follow each other where the clip lets everything through go as they are.
@@ -554,8 +695,8 @@ impl Tape {
     /// [`Tape::dabs`], for dabs that no clip takes anything from.
     fn whole_dabs(&mut self, dabs: &[Dab]) {
         self.settle();
-        let (w, h) = (self.w, self.h);
-        let inside = move |d: &Dab| d.x >= 0 && d.x < w && d.y >= 0 && d.y < h;
+        let r = self.rect();
+        let inside = move |d: &Dab| d.x >= r.x0 && d.x < r.x1 && d.y >= r.y0 && d.y < r.y1;
         let mut at = 0;
         while at < dabs.len() {
             let d = &dabs[at];
@@ -579,12 +720,16 @@ impl Tape {
                 }
                 continue;
             }
-            if self.open[b] as usize + 1 == bin.len() {
+            if self.open[b] as usize + 1 == bin.len() && self.mode_on[b] == self.mode {
                 *bin.last_mut().unwrap() += run.len() as u32;
             } else {
                 if self.using[b] != 0 {
                     bin.push(DABS | STORE);
                     self.using[b] = 0;
+                }
+                if self.mode_on[b] != self.mode {
+                    bin.push(DABS | STORE | MODE | self.mode as u32);
+                    self.mode_on[b] = self.mode;
                 }
                 let from = store.len() as u32;
                 bin.push(DABS | from);
@@ -608,6 +753,11 @@ impl Tape {
         let area = if b.is_empty() { 0 } else { b.width() as u64 * b.height() as u64 };
         let plain = p.is_some_and(|p| matches!(p.src, Source::Solid(_)) && p.blend == Blend::Normal && p.smask.is_none());
         self.work += 256 + area * if plain { 1 } else { 8 } + bytes as u64;
+    }
+
+    /// Counts `work` that is no operation's pixels, outlines or coverage.
+    pub(crate) fn toil(&mut self, work: u64) {
+        self.work = self.work.saturating_add(work);
     }
 
     fn skip(&self, p: &Paint<'_>) -> bool {
@@ -728,6 +878,8 @@ impl Tape {
     }
 
     pub fn push(&mut self, rect: IRect, isolated: bool, knockout: bool, track_alpha: bool) {
+        // The marks gathered so far are of the group that was open.
+        self.settle();
         let parent = self.rect();
         let r = rect.intersect(&parent);
         let r = if r.is_empty() { IRect { x0: parent.x0, y0: parent.y0, x1: parent.x0, y1: parent.y0 } } else { r };
@@ -740,6 +892,7 @@ impl Tape {
         if self.groups.len() < 2 {
             return;
         }
+        self.settle();
         let (r, _) = self.groups.pop().unwrap();
         if self.file(r.y0, r.y1, Cmd::Pop { clip: clip.clone(), alpha, blend, smask: smask.cloned() }) {
             self.hold(clip);
@@ -755,8 +908,10 @@ impl Tape {
 
     /// How many of the entries of band `i` from `at` on are one run of plain paint that covers
     /// the band many times over (see `canvas::Behind`): nought if it is not worth laying from the
-    /// front. `seen` is how far the entries have been looked at, to look at none twice.
-    fn coats(&self, i: usize, at: usize, seen: &mut usize) -> usize {
+    /// front. `seen` is how far the entries have been looked at, to look at none twice, and
+    /// `odd_seen` how far [`Tape::clip_run`] has found shapes not to be among clips that go deeper:
+    /// one deep in a nest of clips beyond that may be for it.
+    fn coats(&self, i: usize, at: usize, seen: &mut usize, odd_seen: usize) -> usize {
         if at < *seen {
             return 0;
         }
@@ -772,6 +927,7 @@ impl Tape {
                 Cmd::Fill { cov, clip, pen } => (pen, cov.bounds().intersect(&clip.rect)),
                 // All that a nest of clips lets through is for `clip_run`, which goes by samples.
                 Cmd::Shape { shape, clip, .. } if clip.is_nested() && shape.as_rect().is_some_and(|r| fills(&r, clip.rect.intersect(&band))) => break,
+                Cmd::Shape { clip, pen, .. } if at + n >= odd_seen && pen.alpha >= 1.0 && clip.mask.as_ref().is_some_and(|m| m.depth >= MARK_DEPTH) => break,
                 Cmd::Shape { shape, clip, pen } => (pen, shape.bounds().intersect(&clip.rect)),
                 Cmd::Area { clip, .. } if clip.is_nested() => break,
                 Cmd::Area { clip, pen } => (pen, clip.rect),
@@ -791,18 +947,27 @@ impl Tape {
         if n >= COATS && area >= COATS_OVER * whole { n } else { 0 }
     }
 
-    /// How far [`Tape::clip_run`] looks for a nested clip.
+    /// How far [`Tape::clip_run`] looks for a nested clip, and how many operations that are not plain
+    /// paint of all a clip lets through it takes between one clip and the next inside it.
     const CLIP_AHEAD: usize = 64;
+
+    /// How many shapes that are less than all their clip lets through are followed at a time along a
+    /// chain of clips (see [`Tape::replay_clipped`]).
+    const MAX_PARTS: usize = 16;
 
     /// Whether a run starting at `at` in band `i` is plain opaque solid-colour normal-blended paint
     /// of all that clips let through, involving at least one nested clip (`depth >= 2` or baked 8×8
     /// mask), to be resolved at exact 8×8 subpixel samples instead of scalar coverage: there the
     /// edges that show are those of the clips, which often lie on each other. A shape that is less
     /// than all its clip lets through is not of the run: its own edges show, and they are as smooth
-    /// under a nest of clips as under none. `seen` avoids re-scanning rejected runs. Until a nested
-    /// clip turns up it looks only [`CLIP_AHEAD`] entries ahead: a run of millions under one clip
-    /// is not read twice.
-    fn clip_run(&self, i: usize, at: usize, seen: &mut usize) -> usize {
+    /// under a nest of clips as under none. Not so where clips go on and on getting deeper with
+    /// paint between them: there what is seen of each coat is what the next clip leaves out, the
+    /// edges that show are again those of the clips, and paint that hides what is under it is of
+    /// the run whatever its shape and its ink, laid from the front instead of all over, coat after
+    /// coat. `seen` avoids re-scanning rejected runs, and `odd_seen` is how far such other paint has
+    /// been found not to be among clips that go deeper. Until a nested clip turns up it looks only
+    /// [`CLIP_AHEAD`] entries ahead: a run of millions under one clip is not read twice.
+    fn clip_run(&self, i: usize, at: usize, seen: &mut usize, odd_seen: &mut usize) -> usize {
         if at < *seen {
             return 0;
         }
@@ -810,27 +975,89 @@ impl Tape {
         let band = self.band_rect(i);
         let mut n = 0;
         let mut has_nested = false;
-        for &k in &bin[at..] {
+        // The same two when the first that is not plain paint of all its clip lets through came.
+        let mut plain = None;
+        // How many times in a row the clip got deeper and never less deep, whether those were ever
+        // enough for a nest that goes on and on, how many of those others came since the last
+        // time, and its depth.
+        let (mut steps, mut deepens, mut since, mut depth) = (0u32, false, 0usize, None::<u32>);
+        for (j, &k) in bin[at..].iter().enumerate() {
             if k & DABS != 0 || !has_nested && n >= Self::CLIP_AHEAD {
                 break;
             }
-            let (clip, pen) = match &self.cmds[k as usize] {
-                Cmd::Area { clip, pen } => (clip, pen),
-                Cmd::Shape { shape, clip, pen } if !clip.is_rect() && shape.as_rect().is_some_and(|r| fills(&r, clip.rect.intersect(&band))) => (clip, pen),
+            let (clip, pen, part) = match &self.cmds[k as usize] {
+                Cmd::Area { clip, pen } => (clip, pen, None),
+                Cmd::Shape { shape, clip, pen } if !clip.is_rect() => {
+                    let all = shape.as_rect().is_some_and(|r| fills(&r, clip.rect.intersect(&band)));
+                    (clip, pen, if all { None } else { Some(shape) })
+                }
                 _ => break,
             };
-            if !(matches!(pen.ink, Ink::Solid(_)) && pen.blend == Blend::Normal && pen.smask.is_none() && pen.alpha >= 1.0) {
+            if !(pen.blend == Blend::Normal && pen.smask.is_none() && pen.alpha >= 1.0) {
                 break;
             }
+            let d = clip.mask.as_ref().map_or(0, |m| m.depth);
+            match depth {
+                Some(was) if d > was => {
+                    steps += 1;
+                    since = 0;
+                    deepens |= steps >= MARK_DEPTH;
+                }
+                Some(was) if d < was => steps = 0,
+                _ => {}
+            }
+            let shader = match &pen.ink {
+                Ink::Solid(_) => None,
+                Ink::Shader(s) => Some(s),
+            };
+            if part.is_some() || shader.is_some() {
+                if at + j < *odd_seen || since >= Self::CLIP_AHEAD {
+                    break;
+                }
+                if let Some(s) = shader {
+                    let mut r = clip.rect.intersect(&band);
+                    if let Some(p) = part {
+                        r = r.intersect(&p.bounds());
+                    }
+                    if !r.is_empty() && !s.hides(r) {
+                        break;
+                    }
+                }
+                since += 1;
+                plain.get_or_insert((n, has_nested));
+            }
+            depth = Some(d);
             has_nested |= clip.is_nested();
             n += 1;
+        }
+        if let Some(before) = plain
+            && !deepens
+        {
+            // Not among clips that go deeper: nor are those that follow under a clip as deep.
+            let mut far = at + n;
+            if since >= Self::CLIP_AHEAD {
+                for &k in &bin[far..] {
+                    if k & DABS != 0 {
+                        break;
+                    }
+                    let (Cmd::Area { clip, .. } | Cmd::Shape { clip, .. }) = &self.cmds[k as usize] else { break };
+                    if Some(clip.mask.as_ref().map_or(0, |m| m.depth)) != depth {
+                        break;
+                    }
+                    far += 1;
+                }
+            }
+            *odd_seen = (*odd_seen).max(far);
+            (n, has_nested) = before;
         }
         *seen = at + n.max(1);
         if has_nested { n } else { 0 }
     }
 
-    /// Resolves a run of opaque solid-colour clipped operations on the top layer at exact 8×8 samples,
-    /// walking front-to-back across chunks and forward along monotonic nested clip chains.
+    /// Resolves a run of opaque clipped operations on the top layer at exact 8×8 samples, walking
+    /// front-to-back across chunks and forward along monotonic nested clip chains. Along a chain,
+    /// the samples a shape takes from what its clip lets through go on apart from the rest, with
+    /// its ink, until something paints over them or a clip leaves them out.
     fn replay_clipped(&self, ops: &[u32], canvas: &mut Canvas, cw: &mut ClipWork, asked: &mut u32) {
         let _p = h1_core::prof!("band.clipped");
         let rect = canvas.top().rect;
@@ -843,162 +1070,442 @@ impl Tape {
         cw.acc.resize(npx, [0.0; 4]);
         cw.acc[..npx].fill([0.0; 4]);
 
-        let full_clip_op = |k: u32| -> Option<(&Clip, [f32; 3])> {
+        let run_op = |k: u32| -> Option<RunOp<'_>> {
             match &self.cmds[k as usize] {
-                Cmd::Area { clip, pen } => {
-                    let Ink::Solid(rgb) = pen.ink else { return None };
-                    Some((clip, rgb))
-                }
+                Cmd::Area { clip, pen } => Some(RunOp { clip, part: None, tint: Tint::of(&pen.ink) }),
                 Cmd::Shape { shape, clip, pen } => {
-                    let Ink::Solid(rgb) = pen.ink else { return None };
-                    let r = shape.as_rect()?;
-                    fills(&r, clip.rect.intersect(&rect)).then_some((clip, rgb))
+                    let all = shape.as_rect().is_some_and(|r| fills(&r, clip.rect.intersect(&rect)));
+                    Some(RunOp { clip, part: if all { None } else { Some(shape) }, tint: Tint::of(&pen.ink) })
                 }
                 _ => None,
             }
         };
 
-        let mut chunks: Vec<(usize, usize, bool)> = Vec::new();
+        let mut chunks: Vec<(usize, usize)> = Vec::new();
         let mut idx = 0;
         while idx < ops.len() {
-            if let Some((mut prev_clip, _)) = full_clip_op(ops[idx]) {
-                let mut end = idx + 1;
+            let mut end = idx + 1;
+            if let Some(first) = run_op(ops[idx]) {
+                let mut prev_clip = first.clip;
                 let mut prev_lim = prev_clip.rect.intersect(&rect);
+                let mut parts = first.part.is_some() as usize;
                 while end < ops.len() {
-                    let Some((next_clip, _)) = full_clip_op(ops[end]) else { break };
-                    let next_lim = next_clip.rect.intersect(&rect);
+                    let Some(next) = run_op(ops[end]) else { break };
+                    let next_lim = next.clip.rect.intersect(&rect);
                     let rect_ok = next_lim.is_empty()
                         || (next_lim.x0 >= prev_lim.x0
                             && next_lim.y0 >= prev_lim.y0
                             && next_lim.x1 <= prev_lim.x1
                             && next_lim.y1 <= prev_lim.y1);
-                    if !rect_ok || !is_descendant(prev_clip.mask.as_ref(), next_clip.mask.as_ref()) {
+                    if !rect_ok || !is_descendant(prev_clip.mask.as_ref(), next.clip.mask.as_ref()) {
                         break;
                     }
-                    prev_clip = next_clip;
+                    // No more shapes at a time than are followed: the rest begin again.
+                    parts = if next.part.is_some() { parts + 1 } else { 0 };
+                    if parts > Self::MAX_PARTS {
+                        break;
+                    }
+                    prev_clip = next.clip;
                     prev_lim = next_lim;
                     end += 1;
                 }
-                chunks.push((idx, end, end - idx >= 2));
-                idx = end;
-            } else {
-                chunks.push((idx, idx + 1, false));
-                idx += 1;
             }
+            chunks.push((idx, end));
+            idx = end;
         }
 
         let mut step_nodes: Vec<&ClipNode> = Vec::new();
-        let acc = &mut cw.acc[..npx];
-        let rem = &mut cw.rem;
-        let alive = &mut cw.alive;
-        let scan = &mut cw.scan;
+        let ClipWork { acc, rem, alive, whole, spare, row, scan, marks, .. } = cw;
+        let acc = &mut acc[..npx];
+        // The samples that shapes took, and their inks: no two share a sample, nor with `alive`.
+        let mut parts: Vec<(SpanGrid, Tint<'_>)> = Vec::new();
         rem.fill_rect(rect);
 
-        for &(c0, c1, is_chain) in chunks.iter().rev() {
+        for &(c0, c1) in chunks.iter().rev() {
             if rem.is_empty() || self.over(asked) {
                 break;
             }
-            if !is_chain {
-                let cmd = &self.cmds[ops[c0] as usize];
-                let (clip, shape_opt, rgb) = match cmd {
-                    Cmd::Area { clip, pen } => {
-                        let Ink::Solid(rgb) = pen.ink else { continue };
-                        (clip, None, rgb)
-                    }
-                    Cmd::Shape { shape, clip, pen } => {
-                        let Ink::Solid(rgb) = pen.ink else { continue };
-                        (clip, Some(shape), rgb)
-                    }
-                    _ => continue,
-                };
+            if c1 - c0 < 2 {
+                let Some(op) = run_op(ops[c0]) else { continue };
+                let clip = op.clip;
                 let mut lim = clip.rect;
-                if let Some(s) = shape_opt {
+                if let Some(s) = op.part {
                     lim = lim.intersect(&s.bounds());
                 }
-                alive.copy_from_masked(rem, lim, &mut scan.tmp_spans);
+                // What a long chain lets through is known from the levels above it: not gone
+                // through again for paint that comes alone at each of them.
+                let deep = clip.mask.as_ref().is_some_and(|n| n.depth >= MARK_DEPTH);
+                if deep {
+                    clip_samples(clip, lim, Some(rem), rect, alive, marks, scan);
+                } else {
+                    alive.copy_from_masked(rem, lim, &mut scan.tmp_spans);
+                }
                 if alive.is_empty() {
                     continue;
                 }
-                if let Some(s) = shape_opt {
+                if let Some(s) = op.part {
                     intersect_raster_shape(alive, s, scan, |_, _, _| {});
                     if alive.is_empty() {
                         continue;
                     }
                 }
-                if let Some(node) = clip.mask.as_deref() {
+                if !deep && let Some(node) = clip.mask.as_deref() {
                     intersect_chain_leaf_to_root(alive, node, scan, |_, _, _| {});
                     if alive.is_empty() {
                         continue;
                     }
                 }
                 rem.subtract(alive, &mut scan.tmp_spans);
-                let (r0, g0, b0) = (rgb[0], rgb[1], rgb[2]);
-                alive.kill_all(|r, x0, x1| commit_span(acc, r * w, x0, x1, r0, g0, b0));
+                alive.kill_all(|r, x0, x1| lay(acc, w, rect, op.tint, row, r, x0, x1));
                 continue;
             }
 
-            let Some((root_clip, mut cur_rgb)) = full_clip_op(ops[c0]) else { continue };
-            alive.copy_from_masked(rem, root_clip.rect, &mut scan.tmp_spans);
+            let Some(first) = run_op(ops[c0]) else { continue };
+            clip_samples(first.clip, first.clip.rect, Some(rem), rect, alive, marks, scan);
             if alive.is_empty() {
                 continue;
             }
-            if let Some(node) = root_clip.mask.as_deref() {
-                intersect_chain_leaf_to_root(alive, node, scan, |_, _, _| {});
-                if alive.is_empty() {
-                    continue;
-                }
-            }
-            rem.subtract(alive, &mut scan.tmp_spans);
-
-            let mut prev_clip = root_clip;
-            for &k in &ops[c0 + 1..c1] {
-                if alive.is_empty() || self.over(asked) {
+            let mut prev_clip = first.clip;
+            // What `alive` is painted with; nothing in the chain has painted all its clip lets
+            // through yet, and what is left of `alive` is still to be seen through; and `whole`
+            // holds `alive` and `parts` together.
+            let (mut tint, mut bare, mut both) = (Tint::None, true, false);
+            for &k in &ops[c0..c1] {
+                if self.over(asked) {
                     break;
                 }
-                let Some((next_clip, next_rgb)) = full_clip_op(k) else { break };
-                let (cr, cg, cb) = (cur_rgb[0], cur_rgb[1], cur_rgb[2]);
-                let mut commit = |r: usize, x0: i32, x1: i32| commit_span(acc, r * w, x0, x1, cr, cg, cb);
-                if next_clip.rect != prev_clip.rect {
-                    alive.kill_outside_rect(next_clip.rect, &mut commit);
-                    if alive.is_empty() {
-                        break;
-                    }
-                }
-                let same_mask = match (&prev_clip.mask, &next_clip.mask) {
+                let Some(op) = run_op(k) else { break };
+                let same_mask = match (&prev_clip.mask, &op.clip.mask) {
                     (None, None) => true,
                     (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                     _ => false,
                 };
-                if !same_mask
-                    && let Some(next_node) = next_clip.mask.as_deref()
-                {
-                    let direct_child = match (&prev_clip.mask, &next_node.parent) {
-                        (None, None) => true,
-                        (Some(p), Some(np)) => Arc::ptr_eq(p, np),
-                        _ => false,
-                    };
-                    if direct_child {
-                        intersect_clip_shape(alive, &next_node.shape, scan, &mut commit);
+                let cut = (op.clip.rect != prev_clip.rect).then_some(op.clip.rect);
+                if !same_mask || cut.is_some() {
+                    step_nodes.clear();
+                    if !same_mask && op.clip.mask.is_some() {
+                        collect_step_nodes(prev_clip.mask.as_ref(), op.clip.mask.as_ref(), &mut step_nodes);
+                    }
+                    if parts.is_empty() {
+                        narrow(alive, cut, &step_nodes, scan, |r, x0, x1| lay(acc, w, rect, tint, row, r, x0, x1));
                     } else {
-                        collect_step_nodes(prev_clip.mask.as_ref(), next_clip.mask.as_ref(), &mut step_nodes);
-                        for &node in &step_nodes {
-                            intersect_clip_shape(alive, &node.shape, scan, &mut commit);
-                            if alive.is_empty() {
-                                break;
+                        // One look at the clips for all of them: the edge of a curve is not found
+                        // quite at the same samples for grids that reach over different rows, and
+                        // one sample could be left in two of them, or in none.
+                        let mut less = false;
+                        narrow(whole, cut, &step_nodes, scan, |_, _, _| less = true);
+                        if less {
+                            alive.keep_common(whole, &mut scan.tmp_spans, |r, x0, x1| lay(acc, w, rect, tint, row, r, x0, x1));
+                            for (g, t) in parts.iter_mut() {
+                                g.keep_common(whole, &mut scan.tmp_spans, |r, x0, x1| lay(acc, w, rect, *t, row, r, x0, x1));
                             }
+                            shed(&mut parts, spare);
+                            both = !parts.is_empty();
                         }
                     }
+                    prev_clip = op.clip;
+                    if alive.is_empty() && parts.is_empty() {
+                        break;
+                    }
                 }
-                cur_rgb = next_rgb;
-                prev_clip = next_clip;
+                let mut part = None;
+                if let Some(shape) = op.part {
+                    if !both {
+                        whole.copy_from_masked(alive, rect, &mut scan.tmp_spans);
+                    }
+                    let mut g = spare.pop().unwrap_or_default();
+                    g.copy_from_masked(whole, rect, &mut scan.tmp_spans);
+                    let mut less = false;
+                    intersect_raster_shape(&mut g, shape, scan, |_, _, _| less = true);
+                    if g.is_empty() {
+                        spare.push(g);
+                        continue;
+                    }
+                    // One that takes all there is paints all the clip lets through.
+                    if less {
+                        part = Some(g);
+                    } else {
+                        spare.push(g);
+                    }
+                }
+                match part {
+                    None => {
+                        if !parts.is_empty() {
+                            std::mem::swap(alive, whole);
+                            spare.extend(parts.drain(..).map(|(g, _)| g));
+                        }
+                        both = false;
+                        if bare {
+                            rem.subtract(alive, &mut scan.tmp_spans);
+                            bare = false;
+                        }
+                        tint = op.tint;
+                    }
+                    Some(g) => {
+                        if bare {
+                            rem.subtract(&g, &mut scan.tmp_spans);
+                        }
+                        alive.subtract(&g, &mut scan.tmp_spans);
+                        for (other, _) in parts.iter_mut() {
+                            other.subtract(&g, &mut scan.tmp_spans);
+                        }
+                        shed(&mut parts, spare);
+                        parts.push((g, op.tint));
+                        both = true;
+                    }
+                }
             }
-            if !alive.is_empty() {
-                let (cr, cg, cb) = (cur_rgb[0], cur_rgb[1], cur_rgb[2]);
-                alive.kill_all(|r, x0, x1| commit_span(acc, r * w, x0, x1, cr, cg, cb));
+            alive.kill_all(|r, x0, x1| lay(acc, w, rect, tint, row, r, x0, x1));
+            for (mut g, t) in parts.drain(..) {
+                g.kill_all(|r, x0, x1| lay(acc, w, rect, t, row, r, x0, x1));
+                spare.push(g);
             }
         }
 
-        canvas.composite_acc(rect, &cw.acc[..npx]);
+        // No sample was painted twice.
+        debug_assert!(acc.iter().all(|a| a[3] <= 1.0 + 1e-3));
+        canvas.composite_acc(rect, acc);
+    }
+
+    /// How many of the entries of band `i` from `at` on are one chain of clips, each inside the one
+    /// before, with all that each lets through painted in a solid colour that lets see what is under
+    /// it, or blended with it: in one of the ways a [`Veil`] can hold, or with `any` in whatever
+    /// way. Nought if they are not two at least, with a nest of clips among them. Each coat painted
+    /// in full is the whole band again; by samples, only what each clip takes away is looked at.
+    /// `seen` is how far the entries have been looked at.
+    fn veil_run(&self, i: usize, at: usize, seen: &mut usize, any: bool) -> usize {
+        if at < *seen {
+            return 0;
+        }
+        let bin = &self.bins[i];
+        let band = self.band_rect(i);
+        let mut n = 0;
+        let (mut nested, mut veiled) = (false, false);
+        let mut masked = None;
+        let mut prev: Option<(&Clip, IRect)> = None;
+        for &k in &bin[at..] {
+            if k & DABS != 0 {
+                break;
+            }
+            let (clip, pen) = match &self.cmds[k as usize] {
+                Cmd::Area { clip, pen } => (clip, pen),
+                Cmd::Shape { shape, clip, pen } if !clip.is_rect() && shape.as_rect().is_some_and(|r| fills(&r, clip.rect.intersect(&band))) => (clip, pen),
+                _ => break,
+            };
+            // Under a soft mask too, if it is the one all the others are under.
+            let taken = if any { matches!(pen.ink, Ink::Solid(_)) && pen.alpha > 0.0 && pen.alpha <= 1.0 && (n == 0 || masked == pen.smask.as_ref().map(Arc::as_ptr)) } else { Veil::takes(pen) };
+            if !taken {
+                break;
+            }
+            masked = pen.smask.as_ref().map(Arc::as_ptr);
+            let lim = clip.rect.intersect(&band);
+            if let Some((before, held)) = prev {
+                let inside = lim.is_empty() || lim.x0 >= held.x0 && lim.y0 >= held.y0 && lim.x1 <= held.x1 && lim.y1 <= held.y1;
+                if !inside || !is_descendant(before.mask.as_ref(), clip.mask.as_ref()) {
+                    break;
+                }
+            }
+            nested |= clip.is_nested();
+            veiled |= pen.alpha < 1.0 || pen.blend != Blend::Normal || pen.smask.is_some();
+            prev = Some((clip, lim));
+            n += 1;
+        }
+        *seen = at + n.max(1);
+        if n >= 2 && nested && veiled { n } else { 0 }
+    }
+
+    /// Resolves at exact 8×8 samples one chain of clips with all that each lets through painted in
+    /// a way a [`Veil`] can hold (see [`Tape::veil_run`]), on the top layer, which is not a knockout
+    /// group: a sample has over it the coats of the clips it is in, which are the first ones, and it
+    /// is told what they come to when a clip leaves it out.
+    fn replay_veiled(&self, ops: &[u32], canvas: &mut Canvas, cw: &mut ClipWork, asked: &mut u32) {
+        let _p = h1_core::prof!("band.veiled");
+        let rect = canvas.top().rect;
+        if rect.is_empty() {
+            return;
+        }
+        let w = rect.width() as usize;
+        let npx = w * rect.height() as usize;
+        let op = |k: u32| -> Option<(&Clip, &Pen)> {
+            match &self.cmds[k as usize] {
+                Cmd::Area { clip, pen } => Some((clip, pen)),
+                Cmd::Shape { shape, clip, pen } if fills(&shape.as_rect()?, clip.rect.intersect(&rect)) => Some((clip, pen)),
+                _ => None,
+            }
+        };
+        let coat = |veil: &mut Veil, pen: &Pen| {
+            if let Ink::Solid(rgb) = pen.ink {
+                veil.coat(rgb, pen.alpha, pen.blend);
+            }
+        };
+        let Some((root, pen)) = op(ops[0]) else { return };
+        // All of it is inside the first clip: nothing else is cleared, nor looked at afterwards.
+        let lim = root.rect.intersect(&rect);
+        if lim.is_empty() {
+            return;
+        }
+        let veils = &mut cw.veils;
+        if veils.len() < npx {
+            veils.resize(npx, [0.0; 12]);
+        }
+        let across = (lim.x0 - rect.x0) as usize..(lim.x1 - rect.x0) as usize;
+        for r in (lim.y0 - rect.y0) as usize..(lim.y1 - rect.y0) as usize {
+            veils[r * w..][across.clone()].fill([0.0; 12]);
+        }
+        let alive = &mut cw.alive;
+        let scan = &mut cw.scan;
+        clip_samples(root, root.rect, None, rect, alive, &mut cw.marks, scan);
+        if alive.is_empty() {
+            return;
+        }
+        let mut veil = Veil::NONE;
+        coat(&mut veil, pen);
+        let mut step_nodes: Vec<&ClipNode> = Vec::new();
+        let mut before = root;
+        for &k in &ops[1..] {
+            if alive.is_empty() || self.over(asked) {
+                break;
+            }
+            let Some((clip, pen)) = op(k) else { break };
+            let row = veil.row();
+            let mut commit = |r: usize, x0: i32, x1: i32| commit_veil(veils, r * w, x0, x1, &row);
+            if clip.rect != before.rect {
+                alive.kill_outside_rect(clip.rect, &mut commit);
+                if alive.is_empty() {
+                    break;
+                }
+            }
+            let same = match (&before.mask, &clip.mask) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if !same && clip.mask.is_some() {
+                collect_step_nodes(before.mask.as_ref(), clip.mask.as_ref(), &mut step_nodes);
+                for &node in &step_nodes {
+                    intersect_clip_shape(alive, &node.shape, scan, &mut commit);
+                    if alive.is_empty() {
+                        break;
+                    }
+                }
+            }
+            coat(&mut veil, pen);
+            before = clip;
+        }
+        if !alive.is_empty() {
+            let row = veil.row();
+            alive.kill_all(|r, x0, x1| commit_veil(veils, r * w, x0, x1, &row));
+        }
+        canvas.composite_veils(rect, lim, &cw.veils[..npx]);
+    }
+
+    /// Resolves at exact 8×8 samples one chain of clips with all that each lets through painted in
+    /// a solid colour that mixes with what is under it in whatever way (see [`Tape::veil_run`]), on
+    /// the top layer, a knockout group or not, under a soft mask or none. What the coats over a
+    /// sample come to depends there on what its pixel had: it is worked out once for the pixels
+    /// that had the same, as far as the last coat over the samples that a clip leaves out (see
+    /// `canvas::Grounds`), and no further once a coat has hidden all that was under it.
+    fn replay_mixed(&self, ops: &[u32], canvas: &mut Canvas, cw: &mut ClipWork, asked: &mut u32) {
+        let _p = h1_core::prof!("band.mixed");
+        let rect = canvas.top().rect;
+        if rect.is_empty() {
+            return;
+        }
+        let w = rect.width() as usize;
+        let npx = w * rect.height() as usize;
+        let pen_of = |k: u32| -> Option<(&Clip, &Pen)> {
+            match &self.cmds[k as usize] {
+                Cmd::Area { clip, pen } => Some((clip, pen)),
+                Cmd::Shape { shape, clip, pen } if fills(&shape.as_rect()?, clip.rect.intersect(&rect)) => Some((clip, pen)),
+                _ => None,
+            }
+        };
+        let op = |k: u32| -> Option<(&Clip, Coat)> {
+            let (clip, pen) = pen_of(k)?;
+            let Ink::Solid(rgb) = pen.ink else { return None };
+            Some((clip, Coat { rgb, alpha: pen.alpha, blend: pen.blend }))
+        };
+        let Some((root, first)) = op(ops[0]) else { return };
+        // The soft mask they are all under, if they are under one.
+        let mask = pen_of(ops[0]).and_then(|(_, pen)| pen.smask.as_deref());
+        let lim = root.rect.intersect(&rect);
+        if lim.is_empty() {
+            return;
+        }
+        let ClipWork { alive, scan, coats, grounds, marks, .. } = cw;
+        grounds.begin(npx, w, (lim.y0 - rect.y0) as usize..(lim.y1 - rect.y0) as usize, (lim.x0 - rect.x0) as usize..(lim.x1 - rect.x0) as usize);
+        clip_samples(root, root.rect, None, rect, alive, marks, scan);
+        if alive.is_empty() {
+            return;
+        }
+        let layer = canvas.top();
+        let knockout = layer.knockout;
+        let under = if knockout { layer.backdrop.as_deref() } else { Some(&layer.px[..]) };
+        // What the coats so far come to where that is the same whatever was under them, and what
+        // they keep of the alpha of the group and add to it.
+        let mut same: Option<[f32; 4]> = None;
+        let mut ga = [1.0f32, 0.0];
+        let lay = |c: &Coat, same: &mut Option<[f32; 4]>, ga: &mut [f32; 2]| {
+            let hidden = [c.rgb[0], c.rgb[1], c.rgb[2], 1.0];
+            let hides = c.hides() && mask.is_none();
+            if knockout {
+                *same = hides.then_some(hidden);
+                *ga = [0.0, c.alpha];
+            } else {
+                if hides {
+                    *same = Some(hidden);
+                } else if let Some(now) = same.as_mut() {
+                    c.over(now);
+                }
+                *ga = [ga[0] * (1.0 - c.alpha), ga[1] * (1.0 - c.alpha) + c.alpha];
+            }
+        };
+        coats.clear();
+        lay(&first, &mut same, &mut ga);
+        coats.push(first);
+        let mut step_nodes: Vec<&ClipNode> = Vec::new();
+        let mut before = root;
+        for &k in &ops[1..] {
+            if alive.is_empty() || self.over(asked) {
+                break;
+            }
+            let Some((clip, coat)) = op(k) else { break };
+            {
+                let chain = Chain { coats: &coats[..], under, knockout, mask, origin: (rect.x0, rect.y0), w };
+                let mut commit = |r: usize, x0: i32, x1: i32| match same {
+                    Some(now) => grounds.tell_all(now, ga, r * w, x0, x1),
+                    None => grounds.tell(&chain, chain.coats.len(), r, x0, x1),
+                };
+                if clip.rect != before.rect {
+                    alive.kill_outside_rect(clip.rect, &mut commit);
+                }
+                let step = match (&before.mask, &clip.mask) {
+                    (None, None) => false,
+                    (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                    (_, held) => held.is_some(),
+                };
+                if step && !alive.is_empty() {
+                    collect_step_nodes(before.mask.as_ref(), clip.mask.as_ref(), &mut step_nodes);
+                    for &node in &step_nodes {
+                        intersect_clip_shape(alive, &node.shape, scan, &mut commit);
+                        if alive.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+            lay(&coat, &mut same, &mut ga);
+            coats.push(coat);
+            before = clip;
+        }
+        if !alive.is_empty() {
+            let chain = Chain { coats: &coats[..], under, knockout, mask, origin: (rect.x0, rect.y0), w };
+            alive.kill_all(|r, x0, x1| match same {
+                Some(now) => grounds.tell_all(now, ga, r * w, x0, x1),
+                None => grounds.tell(&chain, chain.coats.len(), r, x0, x1),
+            });
+        }
+        canvas.composite_grounds(rect, lim, &cw.grounds.sums[..npx]);
     }
 
     /// Paints the operations of band `i` on its canvas.
@@ -1009,23 +1516,44 @@ impl Tape {
         let mut at = 0;
         let mut seen = 0;
         let mut clip_seen = 0;
+        let mut odd_seen = 0;
+        let mut veil_seen = 0;
+        let mut mix_seen = 0;
         let mut asked = 0;
         let mut store = &self.dabs[i][..];
+        let mut mode = Blend::Normal;
         while at < bin.len() {
             if self.over(&mut asked) {
                 break;
             }
-            if self.nested && !canvas.top().knockout {
-                let n = self.clip_run(i, at, &mut clip_seen);
+            // In a knockout group too: paint that hides what is under it is there what it is anywhere.
+            if self.nested {
+                let n = self.clip_run(i, at, &mut clip_seen, &mut odd_seen);
                 if n > 0 {
                     self.replay_clipped(&bin[at..at + n], canvas, cw, &mut asked);
                     seams.renew();
                     at += n;
                     continue;
                 }
+                if !canvas.top().knockout {
+                    let n = self.veil_run(i, at, &mut veil_seen, false);
+                    if n > 0 {
+                        self.replay_veiled(&bin[at..at + n], canvas, cw, &mut asked);
+                        seams.renew();
+                        at += n;
+                        continue;
+                    }
+                }
+                let n = self.veil_run(i, at, &mut mix_seen, true);
+                if n > 0 {
+                    self.replay_mixed(&bin[at..at + n], canvas, cw, &mut asked);
+                    seams.renew();
+                    at += n;
+                    continue;
+                }
             }
             if canvas.layers.len() == 1 {
-                let n = self.coats(i, at, &mut seen);
+                let n = self.coats(i, at, &mut seen, odd_seen);
                 if n > 0 {
                     canvas.begin_behind();
                     seams.renew();
@@ -1045,13 +1573,21 @@ impl Tape {
             at += 1;
             if k & DABS != 0 {
                 if k & STORE != 0 {
+                    if k & MODE != 0 {
+                        mode = Blend::of(k & !(DABS | STORE | MODE));
+                        continue;
+                    }
                     let s = (k & !(DABS | STORE)) as usize;
                     store = if s == 0 { &self.dabs[i] } else { &self.stores[s - 1] };
                     continue;
                 }
                 let (a, b) = ((k & !DABS) as usize, bin[at] as usize);
                 at += 1;
-                dabs(&mut canvas.layers[0], &store[a..b]);
+                match &mut canvas.layers[..] {
+                    [page] if mode == Blend::Normal => dabs(page, &store[a..b]),
+                    [.., top] => dabs_in(top, &store[a..b], mode),
+                    [] => {}
+                }
                 continue;
             }
             self.one(k, canvas, ws, raster, cw, seams);
@@ -1167,6 +1703,7 @@ impl Tape {
         self.stores.clear();
         self.open.fill(SHUT);
         self.using.fill(0);
+        self.mode_on.fill(Blend::Normal);
         for l in &mut self.last {
             l.clear();
         }
@@ -1243,6 +1780,63 @@ impl Tape {
         let met = (met.saturating_mul(1000) / watched).min(u32::MAX as u64) as u32;
         Painted { rgb: out, met, work: self.work, late: self.late.into_inner() }
     }
+}
+
+/// What coats that let see what is under them make of it, one over another: each colour comes to
+/// `under * keeps + alpha_under * owes + adds`, and the alpha to `alpha_under * keeps[3] + adds[3]`,
+/// all premultiplied. Normal, Multiply, Screen and Exclusion are of that form, whatever the alpha
+/// of the coat, and so is any run of them.
+#[derive(Clone, Copy)]
+struct Veil {
+    adds: [f32; 4],
+    keeps: [f32; 4],
+    owes: [f32; 3],
+}
+
+impl Veil {
+    const NONE: Veil = Veil { adds: [0.0; 4], keeps: [1.0; 4], owes: [0.0; 3] };
+
+    /// Whether a coat of `pen` is one of those.
+    fn takes(pen: &Pen) -> bool {
+        matches!(pen.ink, Ink::Solid(_))
+            && matches!(pen.blend, Blend::Normal | Blend::Multiply | Blend::Screen | Blend::Exclusion)
+            && pen.smask.is_none()
+            && pen.alpha > 0.0
+            && pen.alpha <= 1.0
+    }
+
+    /// With one more coat on top.
+    fn coat(&mut self, rgb: [f32; 3], alpha: f32, blend: Blend) {
+        for j in 0..3 {
+            let s = alpha * rgb[j];
+            // What the coat keeps of the colour under it, and what it takes for the alpha under it.
+            let (m, n) = match blend {
+                Blend::Multiply => (1.0 - alpha + s, -s),
+                Blend::Screen => (1.0 - s, 0.0),
+                Blend::Exclusion => (1.0 - 2.0 * s, 0.0),
+                _ => (1.0 - alpha, 0.0),
+            };
+            self.owes[j] = settled(self.owes[j] * m + self.keeps[3] * n);
+            self.adds[j] = self.adds[j] * m + self.adds[3] * n + s;
+            self.keeps[j] = settled(self.keeps[j] * m);
+        }
+        self.keeps[3] = settled(self.keeps[3] * (1.0 - alpha));
+        self.adds[3] = self.adds[3] * (1.0 - alpha) + alpha;
+    }
+
+    /// As twelve numbers: what it adds, what it keeps and what it owes.
+    fn row(&self) -> [f32; 12] {
+        let (a, k, o) = (self.adds, self.keeps, self.owes);
+        [a[0], a[1], a[2], a[3], k[0], k[1], k[2], k[3], o[0], o[1], o[2], 0.0]
+    }
+}
+
+/// `v`, or nought if it is too small to show: what a thousand coats keep of what is under them
+/// never gets to nought by halves, it stays at the smallest number there is, and sums with those
+/// are many times slower than with any other.
+#[inline]
+fn settled(v: f32) -> f32 {
+    if v.abs() < 1e-30 { 0.0 } else { v }
 }
 
 /// Whether the rectangle `r`, in device space, takes in all the pixels of `lim`: painted under a

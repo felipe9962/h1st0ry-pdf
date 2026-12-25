@@ -758,3 +758,668 @@ fn a_clip_of_many_thousands_of_edges_takes_the_grid_of_sums() {
         }
     }
 }
+
+/// Thirty thousand clips on a page 700 across, each inside the one before and with the whole page
+/// painted under it.
+fn onion() -> String {
+    onion_under("0 0 700 700 re f")
+}
+
+/// The same clips with the page painted under each of them in the given way.
+fn onion_under(paint: &str) -> String {
+    let mut onion = String::new();
+    for i in 0..30_000 {
+        onion += &onion_clip(i);
+        onion += &format!("W n .{} .{} .{} rg {paint}\n", i * 7 % 10, i * 3 % 10, i % 10);
+    }
+    onion
+}
+
+/// The outline of one of those clips.
+fn onion_clip(i: usize) -> String {
+    let turn = i as f64 * 0.37;
+    let (cx, cy, r) = (350.0 + 9.0 * turn.cos(), 350.0 + 9.0 * turn.sin(), 335.0 - i as f64 * 0.01);
+    let mut clip = String::new();
+    for k in 0..16 {
+        let a = (k as f64 + 0.5) * std::f64::consts::PI / 8.0;
+        clip += &format!("{:.3} {:.3} {} ", cx + r * a.cos(), cy + r * a.sin(), if k == 0 { "m" } else { "l" });
+    }
+    clip + "h "
+}
+
+/// Two thousand round clips on a page 1000 across, their middles going once around that of the
+/// page, each with a colour and `paint` under it; and the outline of the first of them.
+fn round_onion(paint: &str) -> (String, String) {
+    use std::f64::consts::{FRAC_PI_4, PI, TAU};
+    let h = 4.0 / 3.0 * (PI / 16.0).tan();
+    let (mut onion, mut first) = (String::new(), String::new());
+    for n in 0..2000 {
+        let (s, c) = (TAU * n as f64 / 2000.0).sin_cos();
+        let (cx, cy, r) = (500.0 + 4.0 * c, 500.0 + 4.0 * s, 480.0);
+        let mut clip = format!("{:.3} {:.3} m ", cx + r, cy);
+        for i in 0..8 {
+            let ((s0, c0), (s1, c1)) = ((i as f64 * FRAC_PI_4).sin_cos(), ((i + 1) as f64 * FRAC_PI_4).sin_cos());
+            let (p0, p1) = ((cx + r * c0, cy + r * s0), (cx + r * c1, cy + r * s1));
+            clip += &format!(
+                "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c ",
+                p0.0 - h * r * s0,
+                p0.1 + h * r * c0,
+                p1.0 + h * r * s1,
+                p1.1 - h * r * c1,
+                p1.0,
+                p1.1
+            );
+        }
+        if n == 0 {
+            first = clip.clone();
+        }
+        onion += &format!("{clip}W n {:.3} {:.3} {:.3} rg {paint}\n", (n * 7 % 97) as f64 / 97.0, (n * 3 % 89) as f64 / 89.0, (n % 83) as f64 / 83.0);
+    }
+    (onion, first)
+}
+
+/// How many values of two pictures are further apart than `by`.
+fn further(a: &[u8], b: &[u8], by: u8) -> usize {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).filter(|&(&a, &b)| a.abs_diff(b) > by).count()
+}
+
+/// The picture of a page 700 across, and how long it took.
+fn timed(content: &str, resources: &str, objects: &str) -> (Vec<u8>, std::time::Duration) {
+    let begun = std::time::Instant::now();
+    let img = render_pdf(content, resources, objects, 700.0, 700.0, 700);
+    (img.rgb, begun.elapsed())
+}
+
+#[test]
+fn an_onion_in_a_knockout_group_is_peeled_like_one_on_the_page() {
+    // Thousands of clips, each inside the one before and with the whole page painted under it, are
+    // resolved by samples and from the front. So they are in a knockout group, where paint that hides
+    // what is under it is what it is anywhere: there every coat used to be painted in full, which
+    // took minutes.
+    let onion = onion();
+    let (page, plain) = timed(&onion, "", "");
+    assert!(page.iter().any(|&v| v != 255));
+    for kind in ["/K true", "/K true/I true"] {
+        let form = format!(
+            "9 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 700 700]/Group<</S/Transparency{kind}>>/Length {}>>stream\n{onion}\nendstream endobj",
+            onion.len()
+        );
+        let (inside, took) = timed("/F Do", "/XObject<</F 9 0 R>>", &form);
+        let far = page.iter().zip(&inside).filter(|&(&a, &b)| a.abs_diff(b) > 1).count();
+        assert_eq!(far, 0, "{kind}: {far} values are not those of the page");
+        assert!(took < plain * 8 + std::time::Duration::from_secs(2), "{kind}: {took:?}, and {plain:?} on the page");
+    }
+}
+
+#[test]
+fn an_onion_is_peeled_whatever_covers_the_page() {
+    // What is painted under each clip covers all that the clip lets through, and that is all that
+    // counts: not that it is a rectangle with level sides. A square askew, a triangle, a circle,
+    // a path that goes twice around: each used to be met with the clips sample by sample, every
+    // one of them in full.
+    let (page, plain) = timed(&onion(), "", "");
+    let ways = [
+        ("askew", "-400 150 m 550 -400 l 1100 550 l 150 1100 l h f"),
+        ("askew by the matrix", "q .94 .342 -.342 .94 0 0 cm -400 -400 1800 1500 re f Q"),
+        ("triangle", "-2000 -50 m 2700 -50 l 350 3000 l f"),
+        ("circle", "950 350 m 950 681.4 681.4 950 350 950 c 18.6 950 -250 681.4 -250 350 c -250 18.6 18.6 -250 350 -250 c 681.4 -250 950 18.6 950 350 c f"),
+        ("twice around", "-9 -9 m 709 -9 l 709 709 l -9 709 l h -20 -20 m 720 -20 l 720 720 l -20 720 l h f"),
+        ("holes that are none", "-9 -9 718 718 re -30 -30 m 730 -30 l 730 730 l -30 730 l h -20 -20 m -20 720 l 720 720 l 720 -20 l h f*"),
+    ];
+    for (name, paint) in ways {
+        let (seen, took) = timed(&onion_under(paint), "", "");
+        let far = page.iter().zip(&seen).filter(|&(&a, &b)| a != b).count();
+        assert_eq!(far, 0, "{name}: {far} values are not those of the page under a rectangle");
+        assert!(took < plain * 8 + std::time::Duration::from_secs(2), "{name}: {took:?}, and {plain:?} under a rectangle");
+    }
+    // What leaves a part of the page out is not all that the clips let through.
+    let (seen, _) = timed(&onion_under("-400 150 m 550 -400 l 1100 550 l 150 1100 l h -9 300 m 400 300 l 400 400 l -9 400 l h f*"), "", "");
+    assert!(seen != page);
+}
+
+#[test]
+fn an_onion_is_peeled_with_a_line_around_each_coat() {
+    // The page filled and stroked as one object under each clip: the line runs along the edge of
+    // the page, where no clip lets anything through, and what is left is the fill. Every line used
+    // to be met with all the clips of its coat.
+    let (page, plain) = timed(&onion(), "", "");
+    for paint in ["0 0 700 700 re B", "-20 -20 740 740 re B", "-20 -20 740 740 re b*", "6 w -20 -20 m 720 -20 l 720 720 l -20 720 l b"] {
+        let (seen, took) = timed(&onion_under(paint), "", "");
+        assert_eq!(further(&seen, &page, 0), 0, "{paint}");
+        assert!(took < plain * 8 + std::time::Duration::from_secs(2), "{paint}: {took:?}, and {plain:?} with no line");
+    }
+}
+
+#[test]
+fn an_onion_is_peeled_with_more_painted_on_each_coat() {
+    // On every coat, after the page, something that covers a part of it: a bar, a frame, a line
+    // around a square. What is seen at the end is the onion with that painted once on top of it
+    // under its first clip, for every sample keeps the last coat that reached it and has that
+    // over it where it falls. Each of those used to be met with the clips of its coat, all of them.
+    let (_, plain) = timed(&onion(), "", "");
+    let ways = [
+        ("bar", "0 g 345 0 10 700 re f", 0),
+        ("frame", "0 g 140 140 420 420 re 210 210 280 280 re f*", 0),
+        ("line around a square", "2 w 140 140 420 420 re S", 0),
+        // Edges that cut through pixels: there the one counts samples and the other measures.
+        ("bar askew", "1 0 0 rg 300 -10 m 330 -10 l 420 710 l 390 710 l f", 6),
+        ("disc", "0 1 0 rg 450 350 m 450 405.2 405.2 450 350 450 c 294.8 450 250 405.2 250 350 c 250 294.8 294.8 250 350 250 c 405.2 250 450 294.8 450 350 c f", 6),
+    ];
+    for (name, more, by) in ways {
+        let (seen, took) = timed(&onion_under(&format!("0 0 700 700 re f {more}")), "", "");
+        let (same, _) = timed(&format!("q {} Q q {}W n {more} Q", onion(), onion_clip(0)), "", "");
+        let far = further(&seen, &same, by);
+        assert_eq!(far, 0, "{name}: {far} values are not those of the onion with it on top");
+        assert!(took < plain * 16 + std::time::Duration::from_secs(4), "{name}: {took:?}, and {plain:?} without it");
+    }
+}
+
+#[test]
+fn an_onion_is_peeled_under_coats_of_a_part_of_the_page() {
+    // Coats that leave a half of the page out are the onion seen through that half; coats that
+    // cover it in pieces, in one path or in several, are the onion.
+    let (page, plain) = timed(&onion(), "", "");
+    let (left, _) = timed(&format!("q 0 0 350 700 re W n {} Q", onion()), "", "");
+    let ways = [
+        ("left half", "0 0 350 700 re f", &left),
+        ("two halves", "0 0 350 700 re f 350 0 350 700 re f", &page),
+        ("two fills that overlap", "0 0 420 700 re f 280 0 420 700 re f", &page),
+        ("two pieces that overlap", "0 0 420 700 re 280 0 420 700 re f", &page),
+        ("four quarters", "0 0 350 350 re 350 0 350 350 re 0 350 350 350 re 350 350 350 350 re f", &page),
+        ("two triangles", "0 0 m 700 0 l 700 700 l h 0 0 m 700 700 l 0 700 l h f", &page),
+    ];
+    for (name, paint, same) in ways {
+        let (seen, took) = timed(&onion_under(paint), "", "");
+        // A sample that lies on the very side of a clip is taken in or left out: one of the 64 of
+        // a pixel, here and there.
+        let far = further(&seen, same, 4);
+        assert_eq!(far, 0, "{name}: {far} values are not those of the onion");
+        assert!(further(&seen, same, 1) < 12, "{name}");
+        assert!(took < plain * 16 + std::time::Duration::from_secs(4), "{name}: {took:?}, and {plain:?} under a rectangle");
+    }
+}
+
+#[test]
+fn round_clips_cut_every_part_of_a_coat_at_the_same_samples() {
+    // Where the edge of a curve falls is found for the rows at hand, and not quite alike for other
+    // rows: the parts of one coat, each with rows of its own, are cut by one look at every clip, or
+    // a sample at an edge is left in two of them and painted twice, or in none.
+    let side = |content: &str| render_pdf(content, "", "", 1000.0, 1000.0, 1000).rgb;
+    let (onion, first) = round_onion("0 0 1000 1000 re f");
+    let page = side(&onion);
+    assert!(page.iter().any(|&v| v != 255));
+    let half = side(&round_onion("0 0 500 1000 re f").0);
+    assert_eq!(further(&half, &side(&format!("q 0 0 500 1000 re W n {onion} Q")), 0), 0, "half of the page");
+    let bar = "0 g 495 0 10 1000 re f";
+    let barred = side(&round_onion(&format!("0 0 1000 1000 re f {bar}")).0);
+    assert_eq!(further(&barred, &side(&format!("q {onion} Q q {first}W n {bar} Q")), 0), 0, "a bar on each coat");
+    // The pieces of one coat start anew from the clips now and then, and from there the edges of
+    // the curves are found once more: what moves is within what a curve is known to.
+    for paint in ["0 0 600 1000 re f 400 0 600 1000 re f", "0 0 600 1000 re 400 0 600 1000 re f"] {
+        let seen = side(&round_onion(paint).0);
+        assert_eq!(further(&seen, &page, 16), 0, "{paint}");
+        assert!(further(&seen, &page, 0) < page.len() / 1000, "{paint}");
+    }
+}
+
+#[test]
+fn an_onion_is_peeled_under_shadings_and_patterns() {
+    // A shading over the page under every clip, or a pattern of one: nothing can be seen through
+    // it, so the coat under it is hidden as under a colour, and what is left at the end is the
+    // shading through the first clip. Each one used to be painted in full, all over what its clip
+    // let through.
+    let resources = "/Shading<</S 9 0 R>>/Pattern<</P 10 0 R>>";
+    let objects = "9 0 obj<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 700 700]/Function<</FunctionType 2/Domain[0 1]/C0[1 .2 .1]/C1[.1 .3 1]/N 1>>/Extend[true true]>>endobj
+10 0 obj<</Type/Pattern/PatternType 2/Shading 9 0 R>>endobj";
+    let (_, plain) = timed(&onion(), "", "");
+    let (same, _) = timed(&format!("{}W n /S sh", onion_clip(0)), resources, objects);
+    assert!(same.iter().any(|&v| v != 255));
+    // A bar that keeps away from the edge of the first clip, where one thing painted over another
+    // under the same edge would let the first show.
+    let bar = "0 g 345 100 10 500 re f";
+    let (barred, _) = timed(&format!("{}W n /S sh {bar}", onion_clip(0)), resources, objects);
+    let ways = [
+        ("shading", "/S sh", &same),
+        ("pattern", "/Pattern cs /P scn 0 0 700 700 re f", &same),
+        ("pattern under a path askew", "/Pattern cs /P scn -400 150 m 550 -400 l 1100 550 l 150 1100 l h f", &same),
+        ("shading, and a bar", "/S sh 0 g 345 100 10 500 re f", &barred),
+    ];
+    for (name, paint, same) in ways {
+        let (seen, took) = timed(&onion_under(paint), resources, objects);
+        // Where the first clip cuts through a pixel the one counts samples and the other measures.
+        let far = further(&seen, same, 16);
+        assert_eq!(far, 0, "{name}: {far} values are not those of the shading under the first clip");
+        assert!(further(&seen, same, 0) < same.len() / 100, "{name}");
+        assert!(took < plain * 16 + std::time::Duration::from_secs(4), "{name}: {took:?}, and {plain:?} under a colour");
+    }
+}
+
+#[test]
+fn an_onion_is_peeled_under_tiles_that_hide() {
+    // Tiles that fill their cells let nothing be seen between them, wherever they are looked at:
+    // each coat of them hides the one under it, and what is left is the tiling through the first
+    // clip. (Colours in fifths: a tenth falls half way between two levels, where the last bit of
+    // a sum decides.)
+    let resources = "/Pattern<</T 9 0 R/U 10 0 R>>/ColorSpace<</Own[/Pattern/DeviceRGB]>>";
+    let objects = "9 0 obj<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 7 7]/XStep 7/YStep 7/Resources<<>>/Length 48>>stream
+1 .8 .2 rg 0 0 7 7 re f .2 .4 .6 rg 1 1 3 3 re f
+endstream endobj
+10 0 obj<</Type/Pattern/PatternType 1/PaintType 2/TilingType 1/BBox[0 0 5 9]/XStep 5/YStep 9/Matrix[.8 .6 -.6 .8 3 2]/Resources<<>>/Length 12>>stream
+0 0 5 9 re f
+endstream endobj";
+    let (_, plain) = timed(&onion(), "", "");
+    let ways = [("tiles with their colours", "/Pattern cs /T scn"), ("tiles askew, of the colour of the state", "/Own cs .2 .6 .4 /U scn")];
+    for (name, ink) in ways {
+        let (same, _) = timed(&format!("{}W n {ink} 0 0 700 700 re f", onion_clip(0)), resources, objects);
+        assert!(same.iter().any(|&v| v != 255), "{name}");
+        let (seen, took) = timed(&onion_under(&format!("{ink} 0 0 700 700 re f")), resources, objects);
+        // Where the first clip cuts through a pixel the one counts samples and the other measures.
+        let far = further(&seen, &same, 16);
+        assert_eq!(far, 0, "{name}: {far} values are not those of the tiling under the first clip");
+        assert!(further(&seen, &same, 0) < same.len() / 100, "{name}");
+        assert!(took < plain * 16 + std::time::Duration::from_secs(4), "{name}: {took:?}, and {plain:?} under a colour");
+    }
+}
+
+#[test]
+fn an_image_of_one_sample_is_the_fill_of_its_square() {
+    // One sample, with no opacity of its own, is its colour all over the square of the image: it is
+    // painted as that square filled, which is the same picture and has no pixels to be made first.
+    let resources = "/XObject<</I 9 0 R/M 10 0 R/N 11 0 R/R 12 0 R/W 13 0 R>>/Pattern<</P 15 0 R>>/ExtGState<</G<</ca .5/BM/Multiply>>>>";
+    let objects = "9 0 obj<</Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/ASCIIHexDecode/Length 7>>stream
+4090e0>
+endstream endobj
+10 0 obj<</Type/XObject/Subtype/Image/Width 1/Height 1/ImageMask true/Filter/ASCIIHexDecode/Length 3>>stream
+00>
+endstream endobj
+11 0 obj<</Type/XObject/Subtype/Image/Width 1/Height 1/ImageMask true/Filter/ASCIIHexDecode/Length 3>>stream
+80>
+endstream endobj
+12 0 obj<</Type/XObject/Subtype/Image/Width 1/Height 1/ImageMask true/Decode[1 0]/Filter/ASCIIHexDecode/Length 3>>stream
+80>
+endstream endobj
+13 0 obj<</Type/XObject/Subtype/Image/Width 2/Height 1/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/ASCIIHexDecode/Length 13>>stream
+4090e04090e0>
+endstream endobj
+14 0 obj<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 100 100]/Function<</FunctionType 2/Domain[0 1]/C0[1 .2 .1]/C1[.1 .3 1]/N 1>>/Extend[true true]>>endobj
+15 0 obj<</Type/Pattern/PatternType 2/Shading 14 0 R>>endobj";
+    let page = |content: &str| render_pdf(content, resources, objects, 100.0, 100.0, 300).rgb;
+    let blue = ".25098 .56471 .87843 rg";
+    let under = "1 .8 .2 rg 0 0 100 60 re f";
+    let pairs = [
+        ("upright", "q 60 0 0 40 20 30 cm /I Do Q".to_string(), format!("{blue} 20 30 60 40 re f")),
+        ("between pixels", "q 60.4 0 0 40.7 20.3 30.1 cm /I Do Q".into(), format!("{blue} 20.3 30.1 60.4 40.7 re f")),
+        ("upside down", "q -60.4 0 0 -40.7 80.7 70.8 cm /I Do Q".into(), format!("{blue} 20.3 30.1 60.4 40.7 re f")),
+        ("turned", "q 40 30 -30 40 50 10 cm /I Do Q".into(), format!("{blue} q 40 30 -30 40 50 10 cm 0 0 1 1 re f Q")),
+        ("in the content", "q 60 0 0 40 20 30 cm BI /W 1 /H 1 /CS /RGB /BPC 8 /F /AHx ID 4090e0> EI Q".into(), format!("{blue} 20 30 60 40 re f")),
+        ("the colour of the state is left alone", "1 0 0 rg q 60 0 0 40 20 30 cm /I Do Q 0 0 30 30 re f".into(), format!("{blue} 20 30 60 40 re f 1 0 0 rg 0 0 30 30 re f")),
+        ("see-through and mixed", format!("{under} /G gs q 60.4 0 0 40.7 20.3 30.1 cm /I Do Q"), format!("{under} /G gs {blue} 20.3 30.1 60.4 40.7 re f")),
+        ("under a clip", "20 50 m 50 12 l 83 47 l 55 90 l h W n q 100 0 0 100 0 0 cm /I Do Q".into(), format!("20 50 m 50 12 l 83 47 l 55 90 l h W n {blue} 0 0 100 100 re f")),
+        ("stencil", ".9 .3 .1 rg q 60.4 0 0 40.7 20.3 30.1 cm /M Do Q".into(), ".9 .3 .1 rg 20.3 30.1 60.4 40.7 re f".into()),
+        ("stencil that lets nothing through", ".9 .3 .1 rg q 60 0 0 40 20 30 cm /N Do Q".into(), String::new()),
+        ("stencil the other way around", ".9 .3 .1 rg q 60 0 0 40 20 30 cm /R Do Q".into(), ".9 .3 .1 rg 20 30 60 40 re f".into()),
+        ("stencil over a pattern", "/Pattern cs /P scn q 60.4 0 0 40.7 20.3 30.1 cm /M Do Q".into(), "/Pattern cs /P scn 20.3 30.1 60.4 40.7 re f".into()),
+        // And so do two samples of one colour look, which go the way of every other image.
+        ("two samples", "q 60 0 0 40 20 30 cm /W Do Q".into(), format!("{blue} 20 30 60 40 re f")),
+    ];
+    for (name, image, fill) in pairs {
+        let (seen, same) = (page(&image), page(&fill));
+        assert_eq!(further(&seen, &same, 1), 0, "{name}");
+        assert_eq!(seen.iter().any(|&v| v != 255), !fill.is_empty(), "{name}");
+    }
+    // Under every clip of the onion, such an image is a coat like any other.
+    let image = "/XObject<</I 9 0 R>>";
+    let (_, plain) = timed(&onion(), "", "");
+    let (same, _) = timed(&format!("{}W n {blue} 0 0 700 700 re f", onion_clip(0)), "", "");
+    for paint in ["q 700 0 0 700 0 0 cm /I Do Q", "q 900 400 -400 900 100 -300 cm /I Do Q", "q 700 0 0 700 0 0 cm BI /W 1 /H 1 /CS /RGB /BPC 8 /F /AHx ID 4090e0> EI Q"] {
+        let (seen, took) = timed(&onion_under(paint), image, objects);
+        // Where the first clip cuts through a pixel the one counts samples and the other measures.
+        assert_eq!(further(&seen, &same, 16), 0, "{paint}");
+        assert!(further(&seen, &same, 1) < same.len() / 100, "{paint}");
+        assert!(took < plain * 16 + std::time::Duration::from_secs(4), "{paint}: {took:?}, and {plain:?} under a rectangle");
+    }
+}
+
+#[test]
+fn one_clip_is_filled_alike_by_whatever_covers_it() {
+    // Under a single clip too: what covers all that it lets through is its rectangle, whatever
+    // its own outline, so the picture is that of a rectangle painted there.
+    let clip = "20 50 m 50 12 l 83 47 l 55 90 l h W n .2 .5 .8 rg ";
+    let page = render_pdf(&format!("{clip}0 0 100 100 re f"), "", "", 100.0, 100.0, 300).rgb;
+    assert!(page.iter().any(|&v| v != 255));
+    for paint in [
+        "-90 50 m 50 -90 l 190 50 l 50 190 l h f",
+        "-300 -10 m 400 -10 l 50 500 l f*",
+        "150 50 m 150 105.2 105.2 150 50 150 c -5.2 150 -50 105.2 -50 50 c -50 -5.2 -5.2 -50 50 -50 c 105.2 -50 150 -5.2 150 50 c f",
+        "q .8 .6 -.6 .8 0 0 cm -100 -200 400 400 re f Q",
+    ] {
+        let seen = render_pdf(&format!("{clip}{paint}"), "", "", 100.0, 100.0, 300).rgb;
+        assert!(seen == page, "{paint}");
+    }
+    // With a corner of the clip left out it is another picture.
+    let seen = render_pdf(&format!("{clip}-90 50 m 50 -90 l 80 50 l 50 190 l h f"), "", "", 100.0, 100.0, 300).rgb;
+    assert!(seen != page);
+}
+
+#[test]
+fn an_onion_of_coats_that_let_see_through_is_peeled_too() {
+    // The same clips with every coat at half its opacity, or multiplied by what is under it: each
+    // one painted in full was the whole page thirty thousand times.
+    let onion = onion();
+    let (page, plain) = timed(&onion, "", "");
+    for veil in ["/H", "/M", "/S"] {
+        let (seen, took) = timed(&format!("{veil} gs\n{onion}"), "/ExtGState<</H<</ca .5>>/M<</BM/Multiply>>/S<</BM/Screen/ca .25>>>>", "");
+        assert!(seen != page, "{veil} changes nothing");
+        assert!(took < plain * 8 + std::time::Duration::from_secs(2), "{veil}: {took:?}, and {plain:?} with paint that hides");
+    }
+}
+
+#[test]
+fn coats_that_let_see_through_add_up_at_each_sample_of_a_chain_of_clips() {
+    // Clips with a notch, each inside the one before and with every edge on an eighth of a pixel, and
+    // all that each lets through painted so that what is under it shows: at part of its opacity,
+    // multiplied, screened. A sample has over it the coats of the clips it is in, and a pixel is the
+    // mean of its samples: worked out here sample by sample with the formulas of the standard, on
+    // the page, in a group that starts with nothing under it and in one that starts with the page.
+    const BACK: [f64; 3] = [0.9, 0.8, 0.6];
+    let edges = |j: usize| (2.0 + j as f64 * 0.375, 62.0 - j as f64 * 0.625);
+    let colour = |j: usize| [(j * 7 % 10) as f64 / 10.0, (j * 3 % 10) as f64 / 10.0, (j % 10) as f64 / 10.0];
+    // The name of each way of painting, its opacity and its blend mode: normal, multiply, screen, exclusion.
+    let ways: [(&str, f64, usize); 6] = [("/H", 0.5, 0), ("/M", 1.0, 1), ("/N", 0.6, 1), ("/S", 0.7, 2), ("/X", 0.8, 3), ("/O", 1.0, 0)];
+    let resources = "/ExtGState<</H<</ca .5/BM/Normal>>/M<</ca 1/BM/Multiply>>/N<</ca .6/BM/Multiply>>/S<</ca .7/BM/Screen>>/X<</ca .8/BM/Exclusion>>/O<</ca 1/BM/Normal>>>>";
+    let blend = |mode: usize, under: f64, over: f64| match mode {
+        0 => over,
+        1 => under * over,
+        2 => under + over - under * over,
+        _ => under + over - 2.0 * under * over,
+    };
+    for (what, picked) in [("see-through", &[0][..]), ("multiplied", &[1]), ("multiplied in part", &[2]), ("screened", &[3]), ("excluded", &[4]), ("one of each", &[0, 1, 2, 3, 4, 5])] {
+        let mut chain = String::new();
+        for j in 0..40 {
+            let (lo, hi) = edges(j);
+            let [r, g, b] = colour(j);
+            let name = ways[picked[j % picked.len()]].0;
+            chain += &format!("{lo} {lo} m {hi} {lo} l {hi} {n} l {n} {n} l {n} {hi} l {lo} {hi} l h W n {r} {g} {b} rg {name} gs 0 0 64 64 re f\n", n = hi - 10.0);
+        }
+        // What the coats over the sample at `(x, y)` make of `under`, premultiplied with its alpha.
+        let coated = |x: f64, y: f64, mut under: [f64; 4]| {
+            for j in 0..40 {
+                let (lo, hi) = edges(j);
+                if !(x > lo && x < hi && y > lo && y < hi) || x > hi - 10.0 && y > hi - 10.0 {
+                    break;
+                }
+                let (_, alpha, mode) = ways[picked[j % picked.len()]];
+                let a = under[3];
+                for (u, s) in under.iter_mut().zip(colour(j)) {
+                    let straight = if a > 0.0 { *u / a } else { 0.0 };
+                    *u = (1.0 - alpha) * *u + alpha * ((1.0 - a) * s + a * blend(mode, straight, s));
+                }
+                under[3] = a + alpha - a * alpha;
+            }
+            under
+        };
+        let back = format!("{} {} {} rg 0 0 64 64 re f\n", BACK[0], BACK[1], BACK[2]);
+        let form = |group: &str| format!("9 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 64 64]/Resources<<{resources}>>/Group<</S/Transparency{group}>>/Length {}>>stream\n{chain}\nendstream endobj", chain.len());
+        for (place, alone) in [("on the page", false), ("in a group of its own", true), ("in a group over the page", false)] {
+            let img = match place {
+                "on the page" => render_pdf(&format!("{back}{chain}"), resources, "", 64.0, 64.0, 64),
+                "in a group of its own" => render_pdf(&format!("{back}/F Do"), "/XObject<</F 9 0 R>>", &form("/I true"), 64.0, 64.0, 64),
+                _ => render_pdf(&format!("{back}/F Do"), "/XObject<</F 9 0 R>>", &form(""), 64.0, 64.0, 64),
+            };
+            let mut far = 0;
+            for py in 0..64 {
+                for px in 0..64 {
+                    let mut sum = [0.0; 3];
+                    for v in 0..8 {
+                        for u in 0..8 {
+                            let (x, y) = (px as f64 + (u as f64 + 0.5) / 8.0, 64.0 - (py as f64 + (v as f64 + 0.5) / 8.0));
+                            let got = coated(x, y, if alone { [0.0; 4] } else { [BACK[0], BACK[1], BACK[2], 1.0] });
+                            for j in 0..3 {
+                                sum[j] += got[j] + (1.0 - got[3]) * BACK[j];
+                            }
+                        }
+                    }
+                    let o = (py * 64 + px) * 3;
+                    for j in 0..3 {
+                        let want = (sum[j] / 64.0 * 255.0).round() as i32;
+                        if (img.rgb[o + j] as i32 - want).abs() > 1 {
+                            far += 1;
+                            if far < 4 {
+                                eprintln!("{what} {place}: at {px}, {py} channel {j}: {} for {want}", img.rgb[o + j]);
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(far, 0, "{what} {place}: {far} values are not what the samples come to");
+        }
+    }
+}
+
+#[test]
+fn an_onion_mixed_in_any_way_is_peeled_too() {
+    // The same clips with every coat mixed with what is under it in a way that has no short form,
+    // over a page that is not all one colour; in a knockout group, at half their opacity; under a
+    // soft mask of two greys. Each coat painted in full was the whole page thirty thousand times.
+    let onion = onion();
+    let (page, plain) = timed(&onion, "", "");
+    let soon = |what: &str, seen: &[u8], took: std::time::Duration| {
+        assert!(seen != page, "{what} changes nothing");
+        assert!(took < plain * 8 + std::time::Duration::from_secs(2), "{what}: {took:?}, and {plain:?} with paint that hides");
+    };
+    let back = "1 .8 .6 rg 0 0 400 700 re f .5 .9 .7 rg 300 100 400 300 re f .8 .8 1 rg 100 450 500 200 re f\n";
+    let states = "/ExtGState<</D<</BM/Darken>>/F<</BM/Difference>>/L<</BM/Luminosity/ca .5>>/O<</BM/Overlay/ca .7>>/H<</ca .5>>/W<</SMask<</S/Luminosity/G 8 0 R>>>>>>";
+    for way in ["/D", "/F", "/L", "/O"] {
+        let (seen, took) = timed(&format!("{back}{way} gs\n{onion}"), states, "");
+        soon(way, &seen, took);
+    }
+    for kind in ["/K true", "/K true/I true"] {
+        let inside = format!("/H gs\n{onion}");
+        let form = format!(
+            "9 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 700 700]/Resources<<{states}>>/Group<</S/Transparency{kind}>>/Length {}>>stream\n{inside}\nendstream endobj",
+            inside.len()
+        );
+        let (seen, took) = timed(&format!("{back}/F Do"), "/XObject<</F 9 0 R>>", &form);
+        soon(kind, &seen, took);
+    }
+    let greys = ".3 g 0 0 350 700 re f .9 g 350 0 350 700 re f";
+    let mask = format!("8 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 700 700]/Group<</S/Transparency/CS/DeviceGray>>/Length {}>>stream\n{greys}\nendstream endobj", greys.len());
+    let (seen, took) = timed(&format!("{back}/W gs\n{onion}"), states, &mask);
+    soon("under a mask", &seen, took);
+}
+
+#[test]
+fn coats_mixed_in_any_way_add_up_at_each_sample_of_a_chain_of_clips() {
+    // The notched clips again, with coats mixed with what is under them in the ways that have no
+    // short form, one way to a chain and all of them in one: on the page, in groups, in knockout
+    // groups, where a sample shows the last coat over it laid on what the group began with, and
+    // under a soft mask of two greys, where a coat is as opaque as the mask lets it be. Worked out
+    // here sample by sample with the formulas of the standard.
+    const BACK: [f64; 3] = [0.9, 0.8, 0.6];
+    let edges = |j: usize| (2.0 + j as f64 * 0.375, 62.0 - j as f64 * 0.625);
+    let colour = |j: usize| [(j * 7 % 10) as f64 / 10.0, (j * 3 % 10) as f64 / 10.0, (j % 10) as f64 / 10.0];
+    let ways: [(&str, f64); 9] = [
+        ("Darken", 1.0),
+        ("Lighten", 0.6),
+        ("Difference", 1.0),
+        ("Overlay", 0.5),
+        ("HardLight", 0.7),
+        ("ColorDodge", 0.5),
+        ("SoftLight", 1.0),
+        ("Luminosity", 0.8),
+        ("Normal", 0.5),
+    ];
+    let states: String = ways.iter().map(|(mode, alpha)| format!("/{mode}<</ca {alpha}/BM/{mode}>>")).collect();
+    let resources = format!("/ExtGState<<{states}/Masked<</SMask<</S/Luminosity/G 8 0 R>>>>>>");
+    fn lum(c: [f64; 3]) -> f64 {
+        0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+    }
+    fn mixed(mode: &str, under: [f64; 3], over: [f64; 3]) -> [f64; 3] {
+        if mode == "Luminosity" {
+            // The colour under it with the luminosity of the coat, brought back into range.
+            let d = lum(over) - lum(under);
+            let c = under.map(|v| v + d);
+            let (l, lo, hi) = (lum(c), c.iter().cloned().fold(1.0, f64::min), c.iter().cloned().fold(0.0, f64::max));
+            return c.map(|v| {
+                let mut v = v;
+                if lo < 0.0 {
+                    v = l + (v - l) * l / (l - lo);
+                }
+                if hi > 1.0 {
+                    v = l + (v - l) * (1.0 - l) / (hi - l);
+                }
+                v
+            });
+        }
+        let hard = |b: f64, s: f64| if s <= 0.5 { b * 2.0 * s } else { b + (2.0 * s - 1.0) - b * (2.0 * s - 1.0) };
+        std::array::from_fn(|j| {
+            let (b, s) = (under[j], over[j]);
+            match mode {
+                "Darken" => b.min(s),
+                "Lighten" => b.max(s),
+                "Difference" => (b - s).abs(),
+                "Overlay" => hard(s, b),
+                "HardLight" => hard(b, s),
+                "ColorDodge" => {
+                    if s < 1.0 {
+                        (b / (1.0 - s)).min(1.0)
+                    } else {
+                        1.0
+                    }
+                }
+                "SoftLight" => {
+                    if s <= 0.5 {
+                        b - (1.0 - 2.0 * s) * b * (1.0 - b)
+                    } else {
+                        let d = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() };
+                        b + (2.0 * s - 1.0) * (d - b)
+                    }
+                }
+                _ => s,
+            }
+        })
+    }
+    let all: Vec<usize> = (0..ways.len()).collect();
+    let mut chains: Vec<(&str, Vec<usize>)> = ways[..8].iter().enumerate().map(|(k, w)| (w.0, vec![k])).collect();
+    chains.push(("one of each", all));
+    for (what, picked) in &chains {
+        let mut chain = String::new();
+        for j in 0..40 {
+            let (lo, hi) = edges(j);
+            let [r, g, b] = colour(j);
+            let name = ways[picked[j % picked.len()]].0;
+            chain += &format!("{lo} {lo} m {hi} {lo} l {hi} {n} l {n} {n} l {n} {hi} l {lo} {hi} l h W n {r} {g} {b} rg /{name} gs 0 0 64 64 re f\n", n = hi - 10.0);
+        }
+        // What the coats over the sample at `(x, y)` make of `under`, premultiplied with its alpha,
+        // with `veil` of each let through; in a knockout group only the last of them counts.
+        let coated = |x: f64, y: f64, under: [f64; 4], veil: f64, knockout: bool| {
+            let mut now = under;
+            for j in 0..40 {
+                let (lo, hi) = edges(j);
+                if !(x > lo && x < hi && y > lo && y < hi) || x > hi - 10.0 && y > hi - 10.0 {
+                    break;
+                }
+                let (mode, alpha) = ways[picked[j % picked.len()]];
+                let alpha = alpha * veil;
+                let base = if knockout { under } else { now };
+                let a = base[3];
+                let straight = if a > 0.0 { [base[0] / a, base[1] / a, base[2] / a] } else { [0.0; 3] };
+                let over = colour(j);
+                let mix = if a > 0.0 { mixed(mode, straight, over) } else { over };
+                for k in 0..3 {
+                    now[k] = (1.0 - alpha) * base[k] + alpha * ((1.0 - a) * over[k] + a * mix[k]);
+                }
+                now[3] = a + alpha - a * alpha;
+            }
+            now
+        };
+        let back = format!("{} {} {} rg 0 0 64 64 re f\n", BACK[0], BACK[1], BACK[2]);
+        let form = |group: &str| format!("9 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 64 64]/Resources<<{resources}>>/Group<</S/Transparency{group}>>/Length {}>>stream\n{chain}\nendstream endobj", chain.len());
+        let greys = ".3 g 0 0 32 64 re f .9 g 32 0 32 64 re f";
+        let mask = format!("8 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 64 64]/Group<</S/Transparency/CS/DeviceGray>>/Length {}>>stream\n{greys}\nendstream endobj", greys.len());
+        let inside = "/XObject<</F 9 0 R>>";
+        for (place, alone, knockout, masked) in [
+            ("on the page", false, false, false),
+            ("in a group of its own", true, false, false),
+            ("in a group over the page", false, false, false),
+            ("in a knockout group of its own", true, true, false),
+            ("in a knockout group over the page", false, true, false),
+            ("under a mask", false, false, true),
+        ] {
+            let img = match place {
+                "on the page" => render_pdf(&format!("{back}{chain}"), &resources, "", 64.0, 64.0, 64),
+                "in a group of its own" => render_pdf(&format!("{back}/F Do"), inside, &form("/I true"), 64.0, 64.0, 64),
+                "in a group over the page" => render_pdf(&format!("{back}/F Do"), inside, &form(""), 64.0, 64.0, 64),
+                "in a knockout group of its own" => render_pdf(&format!("{back}/F Do"), inside, &form("/I true/K true"), 64.0, 64.0, 64),
+                "in a knockout group over the page" => render_pdf(&format!("{back}/F Do"), inside, &form("/K true"), 64.0, 64.0, 64),
+                _ => render_pdf(&format!("{back}/Masked gs\n{chain}"), &resources, &mask, 64.0, 64.0, 64),
+            };
+            let mut far = 0;
+            for py in 0..64 {
+                for px in 0..64 {
+                    let veil = if !masked {
+                        1.0
+                    } else if px < 32 {
+                        0.3
+                    } else {
+                        0.9
+                    };
+                    let mut sum = [0.0; 3];
+                    for v in 0..8 {
+                        for u in 0..8 {
+                            let (x, y) = (px as f64 + (u as f64 + 0.5) / 8.0, 64.0 - (py as f64 + (v as f64 + 0.5) / 8.0));
+                            let got = coated(x, y, if alone { [0.0; 4] } else { [BACK[0], BACK[1], BACK[2], 1.0] }, veil, knockout);
+                            for j in 0..3 {
+                                sum[j] += got[j] + (1.0 - got[3]) * BACK[j];
+                            }
+                        }
+                    }
+                    let o = (py * 64 + px) * 3;
+                    for j in 0..3 {
+                        let want = (sum[j] / 64.0 * 255.0).round() as i32;
+                        if (img.rgb[o + j] as i32 - want).abs() > 1 {
+                            far += 1;
+                            if far < 4 {
+                                eprintln!("{what} {place}: at {px}, {py} channel {j}: {} for {want}", img.rgb[o + j]);
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(far, 0, "{what} {place}: {far} values are not what the samples come to");
+        }
+    }
+}
+
+#[test]
+fn a_soft_mask_that_lets_everything_through_is_no_mask() {
+    // White wherever paint can get to, it changes nothing and nothing is any slower under it: the
+    // onion is peeled as it is with none. White only inside its own box, it still hides what is
+    // painted outside it.
+    let mask = |bbox: &str| {
+        let white = "1 g 0 0 700 700 re f";
+        format!("9 0 obj<</Type/XObject/Subtype/Form/BBox[{bbox}]/Group<</S/Transparency/CS/DeviceGray>>/Length {}>>stream\n{white}\nendstream endobj", white.len())
+    };
+    let under = "/ExtGState<</W<</SMask<</S/Luminosity/G 9 0 R>>>>>>";
+    let onion = onion();
+    let (page, plain) = timed(&onion, "", "");
+    let (seen, took) = timed(&format!("/W gs\n{onion}"), under, &mask("0 0 700 700"));
+    assert!(seen == page, "a white mask changes the page");
+    assert!(took < plain * 8 + std::time::Duration::from_secs(2), "{took:?}, and {plain:?} with no mask");
+
+    let square = "0 0 1 rg 100 100 500 500 re f\n";
+    let (bare, _) = timed(square, "", "");
+    let (whole, _) = timed(&format!("/W gs {square}"), under, &mask("0 0 700 700"));
+    let (half, _) = timed(&format!("/W gs {square}"), under, &mask("0 0 350 700"));
+    assert!(whole == bare);
+    let at = |img: &[u8], x: usize, y: usize| [img[(y * 700 + x) * 3], img[(y * 700 + x) * 3 + 1], img[(y * 700 + x) * 3 + 2]];
+    for y in [150, 350, 550] {
+        for x in [150, 250, 345] {
+            assert_eq!(at(&half, x, y), [0, 0, 255], "at {x}, {y}");
+        }
+        for x in [355, 450, 550] {
+            assert_eq!(at(&half, x, y), [255, 255, 255], "at {x}, {y}");
+        }
+    }
+}

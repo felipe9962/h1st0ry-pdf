@@ -11,7 +11,7 @@
 use std::ffi::OsString;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use h1_core::doc::Document;
 use h1_render::{Fine, Renderer};
@@ -22,6 +22,9 @@ const NAME: &str = "H1st0ry";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Deep but legal nesting (forms, patterns) recurses; the stack is only committed as it is used.
 const STACK: usize = 1 << 30;
+/// How long a page may take to be read before what has been read of it is all that is drawn. There
+/// is as long again to paint it.
+const PAGE_TIME: Duration = Duration::from_secs(15);
 
 fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -90,6 +93,12 @@ fn run(args: Vec<OsString>) -> i32 {
         Ok("siempre") => renderer.fine = Fine::Always,
         _ => {}
     }
+    // H1ST0RY_PLAZO=segundos is how long a page may take to be read; 0, as long as it takes.
+    let patience = match std::env::var("H1ST0RY_PLAZO").ok().and_then(|v| v.trim().parse::<f64>().ok()) {
+        Some(s) if s > 0.0 => Duration::try_from_secs_f64(s).ok(),
+        Some(_) => None,
+        None => Some(PAGE_TIME),
+    };
     let mut failures = 0;
     for a in &args[4..] {
         let n: i64 = a.to_string_lossy().trim().parse().unwrap_or(0);
@@ -99,13 +108,20 @@ fn run(args: Vec<OsString>) -> i32 {
             continue;
         }
         let t = Instant::now();
-        let r = catch_unwind(AssertUnwindSafe(|| renderer.render(n as usize - 1, side, None)));
+        let until = patience.and_then(|p| t.checked_add(p));
+        let r = catch_unwind(AssertUnwindSafe(|| renderer.render(n as usize - 1, side, until)));
         let secs = t.elapsed().as_secs_f64();
         match r {
             Ok(Ok(img)) => {
                 emit(format!(
-                    "{{\"paso\":\"pagina\",\"n\":{},\"s\":{:.6},\"pt\":[{:.3},{:.3}],\"px\":[{},{}]}}",
-                    n, secs, img.pt[0], img.pt[1], img.width, img.height
+                    "{{\"paso\":\"pagina\",\"n\":{},\"s\":{:.6},\"pt\":[{:.3},{:.3}],\"px\":[{},{}]{}}}",
+                    n,
+                    secs,
+                    img.pt[0],
+                    img.pt[1],
+                    img.width,
+                    img.height,
+                    if img.partial { ",\"parcial\":true" } else { "" }
                 ));
                 if std::env::var_os("H1ST0RY_TRAZA").is_some() {
                     eprintln!("pagina {n}: cruces {} por mil, trabajo {}, pase fino {}", img.met, img.work, if img.fine { "sí" } else { "no" });

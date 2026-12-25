@@ -82,6 +82,7 @@ impl Renderer {
         if side == 0 || side > MAX_REGION_SIDE {
             return Err(Error::new("image side out of range"));
         }
+        crate::clip::new_page();
         let page = self.doc.page(index)?;
         let frame = PageFrame::of(&page);
         let (w, h) = frame.pixels(side);

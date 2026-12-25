@@ -617,9 +617,14 @@ impl Ctx<'_> {
     }
 
     fn decode_at<'b>(&'b self, s: &'b Stream, depth: usize, max: usize) -> Decoded<'b> {
+        self.decode_some(s, depth, max, usize::MAX)
+    }
+
+    /// The stream with the first `upto` of its filters undone.
+    fn decode_some<'b>(&'b self, s: &'b Stream, depth: usize, max: usize, upto: usize) -> Decoded<'b> {
         let mut data = self.raw(s);
         let mut ok = true;
-        for (name, parms) in self.filters(&s.dict) {
+        for (name, parms) in self.filters(&s.dict).into_iter().take(upto) {
             let n = name.as_bytes();
             let image = match n {
                 b"DCTDecode" | b"DCT" => Some(ImageFilter::Dct),
@@ -2100,19 +2105,46 @@ impl Document {
         }
     }
 
-    /// The compressed bytes of a stream that is deflated and nothing else: one Flate filter, no
-    /// predictor. Inflating them gives what [`Document::stream_bytes`] returns.
+    /// How many bytes a stream takes in the file, as they are there: known without decoding it.
+    pub fn encoded_len(&self, s: &Stream) -> usize {
+        match &s.data {
+            StreamData::File { offset, len } => (*len).min(self.data.len().saturating_sub(*offset)),
+            StreamData::Owned(v) => v.len(),
+        }
+    }
+
+    /// The bytes of a stream that are in the file as [`Document::stream_bytes`] returns them: no
+    /// filter, and nothing to decrypt.
+    pub fn stored(&self, s: &Stream) -> Option<&[u8]> {
+        let StreamData::File { offset, len } = &s.data else { return None };
+        let resolve = |o: &Object| self.resolve(o);
+        let ctx = self.ctx(&resolve);
+        if !ctx.filters(&s.dict).is_empty() || matches!(ctx.raw(s), Cow::Owned(_)) {
+            return None;
+        }
+        let a = (*offset).min(self.data.len());
+        let b = (a + *len).min(self.data.len());
+        Some(&self.data[a..b])
+    }
+
+    /// The compressed bytes of a stream whose last filter is Flate, with no predictor: inflating them
+    /// gives what [`Document::stream_bytes`] returns. The filters before that one, if there are any,
+    /// are undone here.
     pub fn deflated<'a>(&'a self, s: &'a Stream) -> Option<Cow<'a, [u8]>> {
         let resolve = |o: &Object| self.resolve(o);
         let ctx = self.ctx(&resolve);
         let filters = ctx.filters(&s.dict);
-        let [(name, parms)] = &filters[..] else { return None };
+        let ((name, parms), before) = filters.split_last()?;
         if !matches!(name.as_bytes(), b"FlateDecode" | b"Fl") {
             return None;
         }
         let p = ctx.predictor(parms);
         if p.checked().is_some_and(|p| p.predictor > 1) {
             return None;
+        }
+        if !before.is_empty() {
+            let d = ctx.decode_some(s, 0, filters::MAX_DECODED, before.len());
+            return (d.ok && d.image.is_none()).then(|| Cow::Owned(d.data.into_owned()));
         }
         // What is not decrypted is borrowed from the file or from the stream itself.
         match ctx.raw(s) {

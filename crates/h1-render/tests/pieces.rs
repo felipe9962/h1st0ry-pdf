@@ -1,4 +1,5 @@
-//! Large content, inflated, read and run by several threads, against the same content read in order.
+//! Large content, decoded, read and run by several threads, against the same content read in order:
+//! however it is packed, and whether the page holds it or a form that the page draws.
 
 use std::fmt::Write;
 
@@ -312,12 +313,71 @@ fn stored(data: &[u8]) -> Vec<u8> {
     z
 }
 
+/// How a stream is packed.
+#[derive(Clone, Copy, PartialEq)]
+enum Pack {
+    Plain,
+    Deflated,
+    /// Deflated, and that in hexadecimal.
+    Hex,
+}
+
+/// Where the content is, and who reads it.
+#[derive(Clone, Copy, PartialEq)]
+enum Read {
+    /// One thread, in order: what the others are held against.
+    InOrder,
+    Beside,
+    /// The same, and all of it is in one form that the page draws.
+    Form,
+    /// In that form, and read in order.
+    FormInOrder,
+}
+
+/// In order and as it is, or in pieces and deflated.
 fn draw(contents: &[&str], pieces: bool, side: u32) -> Vec<u8> {
-    draw_with(contents, |_| pieces, side)
+    if pieces { picture(contents, |_| Pack::Deflated, Read::Beside, side) } else { picture(contents, |_| Pack::Plain, Read::InOrder, side) }
 }
 
 /// Draws a page of these streams, deflated those that `pieces` says.
 fn draw_with(contents: &[&str], pieces: impl Fn(usize) -> bool, side: u32) -> Vec<u8> {
+    picture(contents, |i| if pieces(i) { Pack::Deflated } else { Pack::Plain }, Read::Beside, side)
+}
+
+const RESOURCES: &str = "/Font<</F1 5 0 R/bQWUV 6 0 R/a#20long#20name 5 0 R>>/ColorSpace<</CS1 7 0 R>>\
+                         /ExtGState<</G1<</ca 1/CA 1/BM/Normal>>/G2<</ca .5/CA .6/BM/Multiply>>>>";
+
+fn stream(pdf: &mut Vec<u8>, n: usize, dict: &str, data: &[u8], pack: Pack) {
+    let (bytes, filter) = match pack {
+        Pack::Plain => (data.to_vec(), ""),
+        Pack::Deflated => (stored(data), "/Filter/FlateDecode"),
+        Pack::Hex => {
+            let mut hex = String::new();
+            for (i, b) in stored(data).iter().enumerate() {
+                write!(hex, "{b:02x}{}", if i % 40 == 39 { "\n" } else { "" }).unwrap();
+            }
+            hex.push('>');
+            (hex.into_bytes(), "/Filter[/ASCIIHexDecode/FlateDecode]")
+        }
+    };
+    pdf.extend(format!("{n} 0 obj<<{dict}{filter}/Length {}>>stream\n", bytes.len()).bytes());
+    pdf.extend(bytes);
+    pdf.extend(b"\nendstream endobj\n");
+}
+
+/// Draws a page of these streams, each packed as `pack` says.
+fn picture(contents: &[&str], pack: impl Fn(usize) -> Pack, read: Read, side: u32) -> Vec<u8> {
+    let pdf = page_of(contents, pack, read);
+    let mut renderer = Renderer::new(Document::from_bytes(pdf).unwrap());
+    renderer.fine = Fine::Never;
+    renderer.in_order = matches!(read, Read::InOrder | Read::FormInOrder);
+    let r = renderer.render(0, side, None).unwrap();
+    assert!(!r.partial);
+    r.rgb
+}
+
+/// A file of one page with these streams, each packed as `pack` says.
+fn page_of(contents: &[&str], pack: impl Fn(usize) -> Pack, read: Read) -> Vec<u8> {
     let mut pdf = b"%PDF-1.7
 1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
@@ -327,35 +387,36 @@ fn draw_with(contents: &[&str], pieces: impl Fn(usize) -> bool, side: u32) -> Ve
 "
     .to_vec();
     let mut refs = String::new();
-    for (i, c) in contents.iter().enumerate() {
-        let n = 10 + i;
-        write!(refs, "{n} 0 R ").unwrap();
-        let (bytes, filter) = if pieces(i) { (stored(c.as_bytes()), "/Filter/FlateDecode") } else { (c.as_bytes().to_vec(), "") };
-        pdf.extend(format!("{n} 0 obj<<{filter}/Length {}>>stream\n", bytes.len()).bytes());
-        pdf.extend(bytes);
-        pdf.extend(b"\nendstream endobj\n");
+    let mut forms = "";
+    if matches!(read, Read::Form | Read::FormInOrder) {
+        // What the streams of a page hold, each followed by a line feed.
+        let all = contents.iter().flat_map(|c| [c, "\n"]).collect::<String>();
+        let dict = format!("/Type/XObject/Subtype/Form/BBox[0 0 600 600]/Resources<<{RESOURCES}>>");
+        stream(&mut pdf, 10, &dict, all.as_bytes(), pack(0));
+        stream(&mut pdf, 11, "", b"/Fm Do", Pack::Plain);
+        refs += "11 0 R";
+        forms = "/XObject<</Fm 10 0 R>>";
+    } else {
+        for (i, c) in contents.iter().enumerate() {
+            let n = 10 + i;
+            write!(refs, "{n} 0 R ").unwrap();
+            stream(&mut pdf, n, "", c.as_bytes(), pack(i));
+        }
     }
     pdf.extend(
         format!(
-            "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 600]/Contents[{refs}]/Resources<<\
-             /Font<</F1 5 0 R/bQWUV 6 0 R/a#20long#20name 5 0 R>>/ColorSpace<</CS1 7 0 R>>\
-             /ExtGState<</G1<</ca 1/CA 1/BM/Normal>>/G2<</ca .5/CA .6/BM/Multiply>>>>>>>>endobj
+            "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 600]/Contents[{refs}]/Resources<<{RESOURCES}{forms}>>>>endobj
 trailer<</Root 1 0 R>>\n%%EOF"
         )
         .bytes(),
     );
-    let mut renderer = Renderer::new(Document::from_bytes(pdf).unwrap());
-    renderer.fine = Fine::Never;
-    let r = renderer.render(0, side, None).unwrap();
-    assert!(!r.partial);
-    r.rgb
+    pdf
 }
 
-/// The same picture both ways, but for the last bit of the sums.
-fn same(what: &str, contents: &[&str], side: u32) {
-    let (a, b) = (draw(contents, false, side), draw(contents, true, side));
+/// Whether two pictures are the same but for the last bit of the sums.
+fn alike(what: &str, a: &[u8], b: &[u8], side: u32) {
     let (mut most, mut n, mut first) = (0, 0, None);
-    for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+    for (i, (a, b)) in a.iter().zip(b).enumerate() {
         let d = a.abs_diff(*b);
         if d > 0 {
             n += 1;
@@ -368,18 +429,33 @@ fn same(what: &str, contents: &[&str], side: u32) {
     assert!(most <= 1 && n * 100 <= a.len(), "{what} at {side}: {n} of {} differ, by {most}, first at {first:?}", a.len());
 }
 
+/// The same picture in order and in pieces, however the content is packed.
+fn same(what: &str, contents: &[&str], side: u32) {
+    let a = picture(contents, |_| Pack::Plain, Read::InOrder, side);
+    alike(&format!("{what}, deflated"), &a, &picture(contents, |_| Pack::Deflated, Read::Beside, side), side);
+    alike(&format!("{what}, as it is"), &a, &picture(contents, |_| Pack::Plain, Read::Beside, side), side);
+}
+
 type Kind = fn(&mut Rng, &mut String, usize);
 
 /// At least `len` bytes of stretches of these kinds.
 fn content(seed: u64, len: usize, kinds: &[(Kind, usize)]) -> String {
+    content_cut(seed, len, kinds).0
+}
+
+/// The same, and where each stretch ends: between two of them one stream may end and another begin.
+fn content_cut(seed: u64, len: usize, kinds: &[(Kind, usize)]) -> (String, Vec<usize>) {
     let mut r = Rng(seed | 1);
     let mut out = String::with_capacity(len + 65536);
+    let mut ends = Vec::new();
     while out.len() < len {
         let (kind, n) = kinds[r.below(kinds.len() as u64) as usize];
         let n = 1 + r.below(n as u64) as usize;
         kind(&mut r, &mut out, n);
+        out += "\n";
+        ends.push(out.len());
     }
-    out
+    (out, ends)
 }
 
 #[test]
@@ -476,4 +552,130 @@ fn a_tiny_outline_ends_a_long_path() {
         let at = ((59 - (k / 4 * 15 + 7)) * 60 + k % 4 * 15 + 7) * 3;
         assert_eq!(rgb[at..at + 3], [(k % 3).min(1) as u8 * 255, 0, ((k + 1) % 2) as u8 * 255], "path {k}");
     }
+}
+
+/// Megabytes of content in streams of a few kilobytes each, as some writers leave it: none of them
+/// is much, all of them are.
+#[test]
+fn thousands_of_short_streams() {
+    let kinds: [(Kind, usize); 6] = [(lines, 60), (specks, 40), (words, 20), (states, 30), (dots, 40), (clipped, 12)];
+    for seed in 1..=2 {
+        let (c, ends) = content_cut(seed + 20, 5 << 20, &kinds);
+        let mut contents = Vec::new();
+        let mut from = 0;
+        for &e in &ends {
+            if e - from >= 2000 {
+                contents.push(&c[from..e]);
+                from = e;
+            }
+        }
+        contents.push(&c[from..]);
+        assert!(contents.len() > 1000, "{}", contents.len());
+        let side = 130 + 150 * seed as u32;
+        let a = picture(&contents, |_| Pack::Plain, Read::InOrder, side);
+        alike("short, deflated", &a, &picture(&contents, |_| Pack::Deflated, Read::Beside, side), side);
+        alike("short, as they are", &a, &picture(&contents, |_| Pack::Plain, Read::Beside, side), side);
+        alike("short, each its way", &a, &picture(&contents, |i| [Pack::Plain, Pack::Deflated, Pack::Hex][i % 3], Read::Beside, side), side);
+    }
+}
+
+/// A filter before the one that deflates: undone by one thread, and the rest as ever.
+#[test]
+fn deflated_and_then_some() {
+    let kinds: [(Kind, usize); 6] = [(lines, 20_000), (specks, 8000), (words, 5000), (states, 500), (dots, 8000), (clipped, 3000)];
+    let c = content(77, 5 << 20, &kinds);
+    let small = content(78, 1 << 16, &kinds);
+    let contents = [&small[..], &c[..], &small[..]];
+    let a = picture(&contents, |_| Pack::Plain, Read::InOrder, 310);
+    alike("hex", &a, &picture(&contents, |_| Pack::Hex, Read::Beside, 310), 310);
+}
+
+/// The content of a page inside a form that the page draws: the same picture, read the same way.
+#[test]
+fn content_in_a_form() {
+    let kinds: [(Kind, usize); 6] = [(lines, 20_000), (specks, 8000), (words, 5000), (states, 500), (dots, 8000), (clipped, 3000)];
+    for (seed, pack) in [(1, Pack::Deflated), (2, Pack::Plain), (3, Pack::Hex)] {
+        let c = content(seed + 30, 6 << 20, &kinds);
+        let side = 120 + 140 * seed as u32;
+        let a = picture(&[&c], |_| Pack::Plain, Read::InOrder, side);
+        alike("form, in order", &a, &picture(&[&c], |_| pack, Read::FormInOrder, side), side);
+        alike("form", &a, &picture(&[&c], |_| pack, Read::Form, side), side);
+    }
+}
+
+/// A page that draws forms with much in them, in the ways a page may: `page` is its content and
+/// `forms` those it may name, `/Fa`, `/Fb`… with what goes in their dictionaries.
+fn scene(page: &str, forms: &[(&str, &str, Pack)], in_order: bool, side: u32) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj
+6 0 obj<</Type/Font/Subtype/Type1/BaseFont/Times-Italic/Encoding/WinAnsiEncoding>>endobj
+7 0 obj[/CalGray<</WhitePoint[0.95 1 1.09]/Gamma 1.8>>]endobj
+"
+    .to_vec();
+    let names: String = (0..forms.len()).map(|i| format!("/F{} {} 0 R", (b'a' + i as u8) as char, 20 + i)).collect();
+    let resources = format!("{RESOURCES}/XObject<<{names}>>");
+    for (i, (dict, content, pack)) in forms.iter().enumerate() {
+        let dict = format!("/Type/XObject/Subtype/Form/BBox[0 0 600 600]/Resources<<{resources}>>{dict}");
+        stream(&mut pdf, 20 + i, &dict, content.as_bytes(), *pack);
+    }
+    stream(&mut pdf, 10, "", page.as_bytes(), Pack::Plain);
+    pdf.extend(format!("3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 600]/Contents 10 0 R/Resources<<{resources}>>>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF").bytes());
+    let mut renderer = Renderer::new(Document::from_bytes(pdf).unwrap());
+    renderer.fine = Fine::Never;
+    renderer.in_order = in_order;
+    let r = renderer.render(0, side, None).unwrap();
+    assert!(!r.partial);
+    r.rgb
+}
+
+/// What a form does to the graphics state stays in it, and what it is drawn in is not its own to
+/// restore, whoever runs its content; nor does a form draw itself.
+#[test]
+fn a_form_keeps_to_itself() {
+    let kinds: [(Kind, usize); 6] = [(lines, 9000), (specks, 4000), (words, 2000), (states, 300), (dots, 4000), (clipped, 1500)];
+    let body = content(41, 5 << 20, &kinds);
+    // More `Q` than `q`, a colour, a clip and a state left open, itself, and a small form among it all.
+    let cut = body[..body.len() / 2].rfind("\n").unwrap();
+    let heavy = format!(
+        "Q Q Q 0 0.5 0 rg 3 w {} /Fa Do /Fb Do Q Q {} q 1 0 0 rg 0 0 1 RG 7 w 100 100 300 300 re W n q /G2 gs 0.9 0 0 0.9 5 5 cm\n",
+        &body[..cut],
+        &body[cut..]
+    );
+    let small = "q 0.2 0.4 0.9 rg 40 500 80 60 re f Q Q Q 1 0 1 rg 130 500 30 60 re f";
+    let other = content(42, 5 << 20, &kinds);
+    // The page draws it as it is, smaller, as one thing that lets what is under it show, and from
+    // inside a small form; what it paints after each is painted as if the form had not been.
+    let page = "q 0 0 1 rg 0 1 0 RG 5 w /Fa Do 20 20 60 60 re B Q \
+                q 0.4 0 0 0.4 330 20 cm /Fa Do 0 0 80 80 re f Q \
+                q /G2 gs 0.5 0 0 0.5 0 300 cm /Fc Do Q \
+                q 0.3 0 0 0.3 400 400 cm /Fd Do Q 300 300 40 40 re f";
+    let forms = |pack: Pack, group: Pack| {
+        [
+            ("", &heavy[..], pack),
+            ("", small, Pack::Plain),
+            ("/Group<</S/Transparency>>", &other[..], group),
+            ("", "0 1 1 rg /Fa Do 10 10 90 90 re f", Pack::Plain),
+        ]
+    };
+    for side in [140, 333] {
+        let a = scene(page, &forms(Pack::Plain, Pack::Plain), true, side);
+        alike("forms, deflated", &a, &scene(page, &forms(Pack::Deflated, Pack::Hex), false, side), side);
+        alike("forms, as they are", &a, &scene(page, &forms(Pack::Plain, Pack::Deflated), false, side), side);
+    }
+}
+
+/// Where the tape of a unit ends is nowhere in the picture. Runs of plain paint over each other
+/// are told from what is next to them and laid another way, to the last bit the same but for the
+/// borders that two shapes share, which are looked for among those laid together: a run cut where a
+/// unit ends lost the ones across the cut, and thin lines that cross left pixels a quarter off.
+#[test]
+fn where_a_unit_ends() {
+    let kinds: [(Kind, usize); 6] = [(lines, 20_000), (specks, 8000), (words, 5000), (states, 500), (dots, 8000), (clipped, 3000)];
+    let (c, ends) = content_cut(33, 6 << 20, &kinds);
+    let part = |i: usize| &c[if i == 0 { 0 } else { ends[i - 1] }..ends[i]];
+    // Strokes of thousands of thin lines each, a few to a unit, and enough after them to be read in pieces.
+    let text: String = [0, 3, 4, 5, 6, 7, 8].iter().map(|&i| part(i)).chain([&filler()[..]]).collect();
+    same("cut", &[&text], 400);
 }

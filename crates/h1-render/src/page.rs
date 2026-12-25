@@ -1,23 +1,16 @@
 //! The page driver: geometry, the page group and the final image.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use h1_core::doc::{Document, PageInfo};
 use h1_core::error::{Error, Result};
 use h1_core::geom::{Matrix, Rect};
-use h1_core::object::Stream;
 use h1_core::sys::abreast;
-use h1_core::{filters, inflate, pflate};
 
 use crate::canvas::{Blend, Canvas, Clip};
-use crate::code;
-use crate::interp::{Cache, Feed, Fleet, Interp, Layers};
+use crate::interp::{Cache, Feed, Fleet, Interp, Layers, heavy};
 use crate::tape::Painted;
-
-/// Bytes of plain content in each piece that is read ahead by another thread.
-const PIECE: usize = 1 << 19;
 
 /// Largest image side the renderer accepts.
 pub const MAX_SIDE: u32 = 32768;
@@ -64,6 +57,9 @@ pub struct Renderer {
     layers: Layers,
     /// Whether [`Renderer::render`] draws again, finer, the pages where coverage falls short.
     pub fine: Fine,
+    /// Reads and runs the content in order, on one thread, however much of it there is: what the
+    /// other way, with every core at it, is held against.
+    pub in_order: bool,
 }
 
 pub struct Rendered {
@@ -98,7 +94,7 @@ impl Renderer {
     /// A renderer over a document other renderers use too, each on its own thread.
     pub fn shared(doc: Arc<Document>) -> Renderer {
         let layers = Layers::load(&doc);
-        Renderer { doc, cache: Cache::default(), layers, fine: Fine::Auto }
+        Renderer { doc, cache: Cache::default(), layers, fine: Fine::Auto, in_order: false }
     }
 
     /// Forgets everything kept between pages (after a failure in the middle of one).
@@ -111,6 +107,7 @@ impl Renderer {
         if side == 0 || side > MAX_SIDE {
             return Err(Error::new("image side out of range"));
         }
+        crate::clip::new_page();
         let page = self.doc.page(index)?;
         let mut bx = page.crop_box.intersect(&page.media_box);
         if bx.is_empty() || !(bx.width() > 0.0 && bx.height() > 0.0) {
@@ -170,14 +167,10 @@ impl Renderer {
     /// piece of it, each pixel of the device `dev` of these across. Tells whether time ran out.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(&mut self, page: &PageInfo, w: usize, h: usize, ctm: Matrix, dev: f64, deadline: Option<Instant>, pass: Pass) -> (bool, Canvas) {
-        // Content deflated into many megabytes is inflated and read on every core while it runs.
-        let threads = abreast();
+        // Content that is megabytes long is decoded and read on every core while it runs.
+        let threads = if self.in_order { 1 } else { abreast() };
         let streams = self.doc.page_content_streams(&page);
-        let doc = &self.doc;
-        fn big<'a>(doc: &'a Document, s: &'a h1_core::object::Stream) -> Option<std::borrow::Cow<'a, [u8]>> {
-            doc.deflated(s).filter(|z| z.len() >= pflate::WORTH)
-        }
-        let piecewise = threads > 1 && streams.iter().any(|s| big(doc, s).is_some());
+        let piecewise = threads > 1 && heavy(&self.doc, &streams);
         let content = if piecewise {
             Vec::new()
         } else {
@@ -191,7 +184,7 @@ impl Renderer {
         // What was read in time is still painted, for as long again: a small file may ask for hours of it.
         let painted = deadline.and_then(|d| d.checked_add(d.saturating_duration_since(Instant::now())));
         // Out of order first, where the content allows it; in order if that came to nothing.
-        let mut fleet_on = piecewise;
+        let mut fleet_on = threads > 1;
         loop {
             let mut canvas = Canvas::recording(w as i32, h as i32);
             if let Some(t) = canvas.tape() {
@@ -206,79 +199,24 @@ impl Renderer {
             let mut it = Interp::new(&self.doc, &mut self.cache, &self.layers, canvas, ctm, deadline);
             it.set_device(dev);
             it.set_resources(page.resources.clone());
+            it.set_beside(fleet_on);
             if group {
                 // The page is an isolated group laid over the paper at the end.
                 it.canvas_mut().push_group(rect, true, false, false);
             }
             if piecewise {
-                let _p = h1_core::prof!("page.feed");
                 let mut feed = if fleet_on { Feed::with(&fleet) } else { Feed::default() };
-                // Small streams before a big one are run while the others begin with it.
-                let mut lead = 0;
-                for (i, s) in streams.iter().enumerate() {
-                    let Some(z) = big(doc, s) else { continue };
-                    let small = &streams[std::mem::replace(&mut lead, i + 1)..i];
-                    // A damaged stream gives what it has, as it does when inflated in one go.
-                    pflate::inflate_map_beside(
-                        inflate::zlib_body(&z),
-                        filters::MAX_DECODED,
-                        pflate::Cuts::new(threads),
-                        |seq, bytes, piece| {
-                            let _p = h1_core::prof!("feed.tokenize");
-                            let c = fleet.read(&bytes[piece.clone()], seq == 0, false);
-                            (bytes, piece, c)
-                        },
-                        |piece| {
-                            match piece {
-                                None => feed_small(&mut it, &mut feed, &fleet, doc, small),
-                                Some((bytes, piece, c)) => {
-                                    it.feed_code(&mut feed, &bytes[piece], &c);
-                                    let _p = h1_core::prof!("feed.spent");
-                                    fleet.spent(bytes);
-                                    fleet.done_with(c);
-                                }
-                            }
-                            !it.stopped
-                        },
-                        Some(&fleet),
-                    );
-                    feed.gap();
-                }
-                for s in &streams[lead..] {
-                    let _p = h1_core::prof!("feed.small");
-                    let bytes = self.doc.stream_bytes(s);
-                    if bytes.len() < 2 * PIECE {
-                        it.feed(&mut feed, &bytes)
-                    } else {
-                        pflate::map_beside(
-                            &bytes,
-                            PIECE,
-                            threads,
-                            |seq, b| {
-                                let _p = h1_core::prof!("feed.tokenize");
-                                fleet.read(b, seq == 0, false)
-                            },
-                            |b, c| {
-                                it.feed_code(&mut feed, b, &c);
-                                fleet.done_with(c);
-                                !it.stopped
-                            },
-                            Some(&fleet),
-                        );
-                    }
-                    feed.gap();
-                }
-                {
-                    let _p = h1_core::prof!("feed.end");
-                    it.feed_end(&mut feed);
-                }
-                if it.lost && fleet_on {
-                    fleet_on = false;
-                    continue;
-                }
+                it.feed_streams(&mut feed, &fleet, &streams);
+                let _p = h1_core::prof!("feed.end");
+                it.feed_end(&mut feed);
             } else {
                 let _p = h1_core::prof!("page.run");
                 it.run(&content);
+            }
+            // A form may have been run out of order too.
+            if it.lost && fleet_on {
+                fleet_on = false;
+                continue;
             }
             if group {
                 it.canvas_mut().pop_group(&Clip::rect(rect), 1.0, Blend::Normal, None);
@@ -289,44 +227,3 @@ impl Renderer {
     }
 }
 
-/// Runs streams that are read whole, while others are at work beside: those inflate them, and read them
-/// in pieces, before this thread gets there.
-fn feed_small<'d>(it: &mut Interp, feed: &mut Feed, fleet: &Fleet<'d>, doc: &'d Document, streams: &'d [Arc<Stream>]) {
-    let _p = h1_core::prof!("feed.small");
-    let whole: Vec<_> = streams.iter().map(|s| fleet.send(move || Arc::new(doc.stream_bytes(s)))).collect();
-    let ahead = 2 * abreast() + 2;
-    for bytes in whole {
-        // Those left are not waited for: a page that has to be run again drops all that waits.
-        if it.stopped {
-            return;
-        }
-        let bytes = fleet.wait(bytes);
-        if bytes.len() < 2 * PIECE {
-            it.feed(feed, &bytes);
-        } else {
-            let part = |i: usize| i * PIECE..((i + 1) * PIECE).min(bytes.len());
-            let n = bytes.len().div_ceil(PIECE);
-            let mut codes = VecDeque::new();
-            for i in 0..n {
-                if it.stopped {
-                    return;
-                }
-                while codes.len() < ahead && i + codes.len() < n {
-                    let (k, bytes) = (i + codes.len(), bytes.clone());
-                    let r = part(k);
-                    let mut code = fleet.blank();
-                    codes.push_back(fleet.send(move || {
-                        let _p = h1_core::prof!("feed.tokenize");
-                        code::tokenize_into(&mut code, &bytes[r], k == 0, false);
-                        code
-                    }));
-                }
-                let Some(c) = codes.pop_front() else { break };
-                let c = Arc::new(fleet.wait(c));
-                it.feed_code(feed, &bytes[part(i)], &c);
-                fleet.done_with(c);
-            }
-        }
-        feed.gap();
-    }
-}

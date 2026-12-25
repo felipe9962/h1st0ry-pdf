@@ -35,6 +35,7 @@ mod image;
 mod lod;
 #[path = "text.rs"]
 mod text;
+pub(crate) use exec::heavy;
 pub use exec::{Feed, Fleet};
 use formtex::FormTex;
 pub use text::{Run, Shown, TextSink, TextState};
@@ -62,6 +63,9 @@ pub struct Form {
     /// Identity for recursion checks and caches.
     pub key: usize,
     pub content: Arc<[u8]>,
+    /// The stream it is in, when that is so much that it is not kept decoded: it is read each time
+    /// the form is run, in pieces and by every core where there are some (see `exec`).
+    pub heavy: Option<Arc<Stream>>,
     pub resources: Option<Arc<Dict>>,
     pub matrix: Matrix,
     pub bbox: Rect,
@@ -426,6 +430,9 @@ pub struct Interp<'a> {
     strokes: Vec<(crate::tape::Tape, exec::Stroke)>,
     /// Whether there are others to lay them.
     fleeted: bool,
+    /// Whether a form with much in it is read in pieces by every core, as the content of a page is
+    /// (see `exec`): only where the page is drawn, not in what others run of it.
+    beside: bool,
 }
 
 fn num(o: &Object) -> f64 {
@@ -506,7 +513,13 @@ impl<'a> Interp<'a> {
             lazy: Vec::new(),
             strokes: Vec::new(),
             fleeted: false,
+            beside: false,
         }
+    }
+
+    /// Lets forms with much in them be read by every core.
+    pub fn set_beside(&mut self, on: bool) {
+        self.beside = on;
     }
 
     fn lose(&mut self) {
@@ -601,7 +614,8 @@ impl<'a> Interp<'a> {
         }
         let doc = self.doc;
         let d = &s.dict;
-        let content: Arc<[u8]> = Arc::from(doc.stream_bytes(s));
+        let heavy = exec::heavy(doc, std::slice::from_ref(s)).then(|| s.clone());
+        let content: Arc<[u8]> = if heavy.is_some() { Arc::from(&[][..]) } else { Arc::from(doc.stream_bytes(s)) };
         let matrix = doc.key_nums(d, b"Matrix").and_then(|v| Matrix::from_slice(&v)).unwrap_or(Matrix::IDENTITY);
         let bbox = doc.key_nums(d, b"BBox").filter(|v| v.len() >= 4).map(|v| rect_of(&v)).unwrap_or(Rect::INFINITE);
         let group = doc.key_dict(d, b"Group").filter(|g| doc.resolve_key(g, b"S").as_name() == Some(b"Transparency")).map(|g| {
@@ -615,6 +629,7 @@ impl<'a> Interp<'a> {
         let f = Arc::new(Form {
             key: self.cache.fresh_key(),
             content,
+            heavy,
             resources: doc.key_dict(d, b"Resources"),
             matrix,
             bbox,
@@ -1041,7 +1056,7 @@ impl<'a> Interp<'a> {
                 // An unusable pattern paints nothing.
                 p.pattern = Some(pat.unwrap_or_else(|| {
                     Arc::new(Pattern::Tiling(Tiling {
-                        form: Arc::new(Form { key: 0, content: Arc::from(&[][..]), resources: None, matrix: Matrix::IDENTITY, bbox: Rect::EMPTY, group: None, oc: None }),
+                        form: Arc::new(Form { key: 0, content: Arc::from(&[][..]), heavy: None, resources: None, matrix: Matrix::IDENTITY, bbox: Rect::EMPTY, group: None, oc: None }),
                         paint_type: 1,
                         xstep: 0.0,
                         ystep: 0.0,
@@ -1233,10 +1248,7 @@ impl<'a> Interp<'a> {
     /// when the target records its paint, coverage otherwise.
     pub(crate) fn mask(&mut self, rule: FillRule) -> Mask {
         if self.t.canvas.taping() {
-            // Under a chain of clips even a speck is sampled with them, and needs its outline.
-            let nested = self.t.gs.clip.is_nested();
-            let shape = if nested { self.raster.finish_outline(rule) } else { self.raster.finish_shape(rule) };
-            match shape {
+            match self.raster.finish_shape(rule) {
                 Some(s) => Mask::Shape(s),
                 None => Mask::empty(),
             }
@@ -1379,8 +1391,17 @@ impl<'a> Interp<'a> {
         let text = self.text_save();
         self.depth += 1;
         self.active.push(form.key);
-        let content = form.content.clone();
-        self.run(&content);
+        match &form.heavy {
+            Some(s) if self.beside && self.sink.is_none() => self.run_beside(s),
+            Some(s) => {
+                let content = self.doc.stream_bytes(s);
+                self.run(&content);
+            }
+            None => {
+                let content = form.content.clone();
+                self.run(&content);
+            }
+        }
         self.active.pop();
         self.depth -= 1;
         self.text_restore(text);
@@ -1531,7 +1552,7 @@ impl<'a> Interp<'a> {
 
     fn tiling_shader(&mut self, t: &Tiling, rgb: [f32; 3], region: IRect) -> Option<Arc<dyn Shader>> {
         let form = &t.form;
-        if self.depth >= MAX_DEPTH || self.active.contains(&form.key) || form.content.is_empty() {
+        if self.depth >= MAX_DEPTH || self.active.contains(&form.key) || (form.content.is_empty() && form.heavy.is_none()) {
             return None;
         }
         let bbox = form.bbox;

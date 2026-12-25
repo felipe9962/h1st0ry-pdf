@@ -109,14 +109,18 @@ Diecisiete *crates* pequeños en `crates/`, cada uno con una tarea:
 Algunas ideas del motor:
 
 - **Todo en paralelo y por bandas.** El contenido se convierte en una cinta de órdenes por bandas
-  horizontales que se rasterizan y componen en todos los núcleos; los flujos Deflate enormes se
-  descomprimen y se leen a trozos mientras se dibuja. Dónde se corta cada trozo no depende de qué
-  hilo llegue antes: la misma página da los mismos píxeles cada vez.
+  horizontales que se rasterizan y componen en todos los núcleos; el contenido grande se lee a trozos
+  mientras se dibuja, venga como venga: en un flujo Deflate enorme (que además se descomprime a
+  trozos), en miles de flujos pequeños, sin comprimir, con más filtros encima o dentro de un
+  formulario. Dónde se corta cada trozo no depende de qué hilo llegue antes: la misma página da los
+  mismos píxeles cada vez.
 - **Cobertura exacta por área**, no por muestreo: el borde de cada figura aporta a cada píxel la
   fracción exacta que cubre.
 - **Recortes que no se calculan hasta que alguien pinta.** Un recorte solo (o cortado por un rectángulo)
   se aplica con su área exacta; cuando se encadenan varios, la cadena entera se resuelve sobre 8 × 8
-  muestras por píxel, así que las figuras que comparten un borde no lo van comiendo una tras otra.
+  muestras por píxel, así que las figuras que comparten un borde no lo van comiendo una tras otra. Lo
+  que se pinta debajo conserva sus propios bordes, con su área exacta: un nido que no corta nada no los
+  cambia.
 - **Un segundo pase más fino cuando hace falta.** La cobertura por píxel no basta cuando muchos bordes
   distintos caen en los mismos píxeles (tramas de guiones, figuras encajadas). El motor lo mide
   mientras dibuja y, si pasa, repite la página a 4 × 4 y la reduce, salvo que el trabajo que cuenta (no
@@ -124,8 +128,8 @@ Algunas ideas del motor:
   queda con el primero.
 - **Niveles de detalle**: lo que queda muy por debajo del píxel (trazos finísimos, glifos diminutos,
   mosaicos microscópicos) se integra como tinta en vez de dibujarse pieza a pieza, con el mismo
-  resultado medio; también bajo un recorte de una sola figura, que deja pasar de cada píxel la parte
-  que no tapa. Un trazo es una sola figura por muchas veces que su path pase por la misma línea, así
+  resultado medio; también bajo un recorte, de una figura o de varias encadenadas, que deja pasar de
+  cada píxel la parte que no tapa. Un trazo es una sola figura por muchas veces que su path pase por la misma línea, así
   que cada línea de un trazo fino se deposita una vez, se escriba desde el extremo que se escriba
   (dos que solo se pisan en parte, o que casi coinciden, siguen sumándose). Las marcas opacas de un mismo color que no pasan de un píxel y van seguidas (el millón
   de puntos de un plóter) se reúnen sobre una rejilla de muestras: cien puntos en la misma mitad de un

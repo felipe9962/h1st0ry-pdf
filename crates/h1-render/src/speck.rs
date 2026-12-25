@@ -254,7 +254,8 @@ impl Specks {
         }
         // The second time under a clip, all of it: no more than twice for each, however the marks come.
         let lim = if self.cover.is_some() { clip.rect.intersect(&IRect { x0: 0, y0: 0, x1: self.w, y1: self.h }) } else { b };
-        self.cover = RASTER.with(|r| clip.lone_cov(lim, &mut r.borrow_mut())).map(|c| (lim, c));
+        let whole = IRect { x0: 0, y0: 0, x1: self.w, y1: self.h };
+        self.cover = RASTER.with(|r| clip.own_cov(lim, whole, &mut r.borrow_mut())).map(|c| (lim, c));
     }
 
     /// Hands over what was gathered, as a dab for each pixel, and is empty again.

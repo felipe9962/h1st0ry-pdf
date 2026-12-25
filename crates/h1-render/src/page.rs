@@ -8,7 +8,7 @@ use h1_core::error::{Error, Result};
 use h1_core::geom::{Matrix, Rect};
 use h1_core::sys::abreast;
 
-use crate::canvas::{Blend, Canvas, Clip};
+use crate::canvas::Canvas;
 use crate::interp::{Cache, Feed, Fleet, Interp, Layers, heavy};
 use crate::tape::Painted;
 
@@ -141,8 +141,10 @@ impl Renderer {
         let (again, until) = match self.fine {
             Fine::Never => (false, deadline),
             Fine::Auto => {
+                // The time there is to read the page is there again to paint it, and this is painting.
                 let end = begun + FINE_TOTAL;
-                (met >= MET && work <= FINE_WORK, Some(deadline.map_or(end, |d| d.min(end))))
+                let last = deadline.and_then(|d| d.checked_add(d.saturating_duration_since(begun))).map_or(end, |d| d.min(end));
+                (met >= MET && work <= FINE_WORK, Some(last))
             }
             Fine::Always => (true, deadline),
         };
@@ -177,10 +179,6 @@ impl Renderer {
             let _p = h1_core::prof!("page.content");
             self.doc.page_content(&page)
         };
-        let group = self
-            .doc
-            .key_dict(&page.dict, b"Group")
-            .is_some_and(|g| self.doc.resolve_key(&g, b"S").as_name() == Some(b"Transparency"));
         // What was read in time is still painted, for as long again: a small file may ask for hours of it.
         let painted = deadline.and_then(|d| d.checked_add(d.saturating_duration_since(Instant::now())));
         // Out of order first, where the content allows it; in order if that came to nothing.
@@ -193,17 +191,12 @@ impl Renderer {
                     t.watch();
                 }
             }
-            let rect = canvas.rect();
             let fleet = Fleet::new(&self.doc, &self.layers);
             self.cache.drawing += 1;
             let mut it = Interp::new(&self.doc, &mut self.cache, &self.layers, canvas, ctm, deadline);
             it.set_device(dev);
             it.set_resources(page.resources.clone());
             it.set_beside(fleet_on);
-            if group {
-                // The page is an isolated group laid over the paper at the end.
-                it.canvas_mut().push_group(rect, true, false, false);
-            }
             if piecewise {
                 let mut feed = if fleet_on { Feed::with(&fleet) } else { Feed::default() };
                 it.feed_streams(&mut feed, &fleet, &streams);
@@ -217,9 +210,6 @@ impl Renderer {
             if it.lost && fleet_on {
                 fleet_on = false;
                 continue;
-            }
-            if group {
-                it.canvas_mut().pop_group(&Clip::rect(rect), 1.0, Blend::Normal, None);
             }
             it.annotations(&page.dict, ctm);
             break (it.stopped, it.into_canvas());

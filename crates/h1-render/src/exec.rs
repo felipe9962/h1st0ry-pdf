@@ -152,6 +152,8 @@ struct Snap {
     depth: usize,
     active: Vec<usize>,
     floor: usize,
+    /// What the dashes of the page have taken, counted by everyone who draws it.
+    dashes: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A stretch of code to be run on its own: no operator in it needs what the ones before it painted,
@@ -416,6 +418,8 @@ impl Unit {
         it.depth = snap.depth;
         it.active = snap.active;
         it.t.floor = snap.floor;
+        it.unit = true;
+        it.dashes = snap.dashes;
         it.text.stale = true;
         it.run_ops(&code, &mut Cx::default(), from, to);
         // A unit ends where it began: with no path and outside any text.
@@ -1202,6 +1206,7 @@ impl Interp<'_> {
             depth: self.depth,
             active: self.active.clone(),
             floor: self.t.floor,
+            dashes: self.dashes.clone(),
         }
     }
 

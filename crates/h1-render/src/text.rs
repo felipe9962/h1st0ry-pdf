@@ -548,7 +548,11 @@ impl<'a> Interp<'a> {
         }
         if stroke {
             let lim = if both.is_some() { self.reach() } else { cx.lim };
-            let line = Self::line_for(&self.t.gs.line, &cx.ctm, self.os * self.dev);
+            let finest = self.dash_finest(&cx.outline_path, &cx.ctm, lim);
+            let mut line = Self::line_for(&self.t.gs.line, &cx.ctm, self.os * self.dev);
+            if finest > line.finest {
+                line.to_mut().finest = finest;
+            }
             let (cov, tint) = if dashes_many(&cx.outline_path, &line, &cx.ctm, lim) {
                 (Mask::Lone(stroke_parts(&cx.outline_path, &line, &cx.ctm, &mut self.raster, lim)), 1.0)
             } else {
@@ -570,7 +574,8 @@ impl<'a> Interp<'a> {
     fn lay_ink(&mut self, cx: &mut Ink) {
         if cx.ink > 0.0 {
             let (alpha, rgb) = (self.t.gs.fill_alpha, self.t.gs.fill.rgb);
-            if let Some(tape) = self.t.canvas.dabbing(&self.t.gs.clip) {
+            let mask = self.dab_mask();
+            if let Some(tape) = self.t.canvas.dabbing(&self.t.gs.clip, self.t.gs.blend, mask.as_ref()) {
                 lod::deposit(tape, &cx.lim, cx.at, cx.ink, alpha, rgb);
             }
         }

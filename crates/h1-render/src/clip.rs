@@ -32,7 +32,7 @@ const MAX_CLIP_DEPTH: u32 = 1 << 17;
 const MAX_CLIP_BYTES: usize = 96 << 20;
 
 /// Depth from which a chain is resolved from what was found for its ancestors (see [`Marks`]).
-const MARK_DEPTH: u32 = 16;
+pub(crate) const MARK_DEPTH: u32 = 16;
 /// Grids kept for that: how many for each strip of rows, of how many strips, and with how many spans
 /// beyond two to a row in all.
 const MAX_MARKS: usize = 20;
@@ -1702,6 +1702,91 @@ impl SpanGrid {
         self.recompute_bounds();
     }
 
+    /// Keeps of `self` the samples that are in `other` too (`self &= other`), a grid over the same
+    /// rows, telling `on_dead` of the spans that go, and tightens active bounds.
+    pub(crate) fn keep_common<F: FnMut(usize, i32, i32)>(&mut self, other: &SpanGrid, tmp: &mut Vec<(i32, i32)>, mut on_dead: F) {
+        if self.is_empty() {
+            return;
+        }
+        if other.is_empty() || other.s_first >= self.s_last || other.s_last <= self.s_first || other.max_x <= self.min_x || other.min_x >= self.max_x {
+            self.kill_all(on_dead);
+            return;
+        }
+        let mut abuf = [(0, 0); 2];
+        let mut bbuf = [(0, 0); 2];
+        let mut less = false;
+        for s in self.s_first..self.s_last {
+            let sn = self.len[s];
+            if sn == 0 {
+                continue;
+            }
+            let on = if s >= other.s_first && s < other.s_last { other.len[s] } else { 0 };
+            if on == 0 {
+                self.kill_row(s, &mut on_dead);
+                less = true;
+                continue;
+            }
+            let r = s >> 3;
+            if sn == 1 && on == 1 {
+                let (lo, hi) = self.span0[s];
+                let (blo, bhi) = other.span0[s];
+                let (a, b) = (lo.max(blo), hi.min(bhi));
+                if a == lo && b == hi {
+                    continue;
+                }
+                less = true;
+                if a < b {
+                    if a > lo {
+                        on_dead(r, lo, a);
+                    }
+                    if b < hi {
+                        on_dead(r, b, hi);
+                    }
+                    self.span0[s] = (a, b);
+                } else {
+                    on_dead(r, lo, hi);
+                    self.len[s] = 0;
+                }
+                continue;
+            }
+            tmp.clear();
+            let b = other.row_spans_into(s, &mut bbuf);
+            let mut j = 0usize;
+            let mut gone = false;
+            for &(lo, hi) in self.row_spans_into(s, &mut abuf) {
+                while j < b.len() && b[j].1 <= lo {
+                    j += 1;
+                }
+                // How far the span is known to be kept or gone.
+                let mut done = lo;
+                let mut k = j;
+                while k < b.len() && b[k].0 < hi {
+                    let (x0, x1) = (lo.max(b[k].0), hi.min(b[k].1));
+                    if x0 > done {
+                        on_dead(r, done, x0);
+                        gone = true;
+                    }
+                    tmp.push((x0, x1));
+                    done = x1;
+                    k += 1;
+                }
+                if done < hi {
+                    on_dead(r, done, hi);
+                    gone = true;
+                }
+                // The last one may reach the next span of `self` too.
+                j = k.max(j + 1) - 1;
+            }
+            if gone {
+                self.set_row_spans(s, tmp);
+                less = true;
+            }
+        }
+        if less {
+            self.recompute_bounds();
+        }
+    }
+
     /// Builds 64-bit pixel masks for pixel row `r` across `[p_min, p_max)`.
     fn build_row_masks(&self, r: usize, masks: &mut Vec<u64>) -> (usize, usize) {
         let s_base = r * 8;
@@ -1821,6 +1906,65 @@ pub(crate) fn commit_span(acc: &mut [[f32; 4]], row_off: usize, x0: i32, x1: i32
         a[1] += cg * w;
         a[2] += cb * w;
         a[3] += w;
+    }
+}
+
+/// Calls `put` with each pixel that the 1/8-pixel span `[x0, x1)` of one row of samples touches, and
+/// the part of the pixel that its samples there are.
+#[inline(always)]
+pub(crate) fn each_px(x0: i32, x1: i32, mut put: impl FnMut(usize, f32)) {
+    debug_assert!(x0 < x1);
+    let p0 = (x0 >> 3) as usize;
+    let p1 = ((x1 - 1) >> 3) as usize;
+    if p0 == p1 {
+        put(p0, (x1 - x0) as f32 * (1.0 / 64.0));
+        return;
+    }
+    let r0 = x0 & 7;
+    let mut cur = p0;
+    if r0 != 0 {
+        put(cur, (8 - r0) as f32 * (1.0 / 64.0));
+        cur += 1;
+    }
+    let full_end = (x1 >> 3) as usize;
+    for p in cur..full_end {
+        put(p, 0.125);
+    }
+    let r1 = x1 & 7;
+    if r1 != 0 {
+        put(full_end, r1 as f32 * (1.0 / 64.0));
+    }
+}
+
+/// Accumulates a killed 1/8-pixel span like [`commit_span`], with twelve numbers to each sample
+/// instead of a colour: what the coats over it add, keep and owe (see `tape::Veil`).
+#[inline(always)]
+pub(crate) fn commit_veil(acc: &mut [[f32; 12]], row_off: usize, x0: i32, x1: i32, v: &[f32; 12]) {
+    debug_assert!(x0 < x1);
+    let mut put = |p: usize, w: f32| {
+        for (a, s) in acc[row_off + p].iter_mut().zip(v) {
+            *a += s * w;
+        }
+    };
+    let p0 = (x0 >> 3) as usize;
+    let p1 = ((x1 - 1) >> 3) as usize;
+    if p0 == p1 {
+        put(p0, (x1 - x0) as f32 * (1.0 / 64.0));
+        return;
+    }
+    let r0 = x0 & 7;
+    let mut cur = p0;
+    if r0 != 0 {
+        put(cur, (8 - r0) as f32 * (1.0 / 64.0));
+        cur += 1;
+    }
+    let full_end = (x1 >> 3) as usize;
+    for p in cur..full_end {
+        put(p, 0.125);
+    }
+    let r1 = x1 & 7;
+    if r1 != 0 {
+        put(full_end, r1 as f32 * (1.0 / 64.0));
     }
 }
 
@@ -3283,6 +3427,36 @@ pub(crate) fn intersect_chain_leaf_to_root<F: FnMut(usize, i32, i32)>(grid: &mut
     }
 }
 
+/// Leaves in `grid` the samples of `rect`, a canvas of no more than [`SCAN_ROWS`] rows, that are
+/// inside `lim`, in `within` and in the clip `clip`. Those of a long chain go on from what `marks`
+/// keeps of its ancestors over `rect`: paint that begins anew at every level of the chain would
+/// otherwise go through all of it each time.
+pub(crate) fn clip_samples(clip: &Clip, lim: IRect, within: Option<&SpanGrid>, rect: IRect, grid: &mut SpanGrid, marks: &mut Marks, scan: &mut SampleScan) {
+    match clip.mask.as_ref() {
+        Some(node) if node.depth >= MARK_DEPTH => {
+            marks.resolve(node, rect, grid, scan);
+            grid.kill_outside_rect(lim, |_, _, _| {});
+            if let Some(w) = within {
+                grid.keep_common(w, &mut scan.tmp_spans, |_, _, _| {});
+            }
+        }
+        node => {
+            match within {
+                Some(w) => grid.copy_from_masked(w, lim, &mut scan.tmp_spans),
+                None => {
+                    grid.fill_rect(rect);
+                    grid.kill_outside_rect(lim, |_, _, _| {});
+                }
+            }
+            if let Some(node) = node
+                && !grid.is_empty()
+            {
+                intersect_chain_leaf_to_root(grid, node, scan, |_, _, _| {});
+            }
+        }
+    }
+}
+
 /// Maximum depth gap checked when testing if one clip node is a descendant of another.
 pub(crate) const MAX_CHAIN_GAP: u32 = 64;
 
@@ -3407,7 +3581,18 @@ impl Marks {
 pub(crate) struct ClipWork {
     pub(crate) rem: SpanGrid,
     pub(crate) alive: SpanGrid,
+    /// All the samples that a chain of clips still holds, when shapes have taken some from `alive`.
+    pub(crate) whole: SpanGrid,
+    /// Grids not in use.
+    pub(crate) spare: Vec<SpanGrid>,
     pub(crate) acc: Vec<[f32; 4]>,
+    /// The colours of a row of pixels.
+    pub(crate) row: Vec<f32>,
+    /// What see-through coats come to at each pixel (see `tape::Veil`).
+    pub(crate) veils: Vec<[f32; 12]>,
+    /// The coats of a chain that mix with what is under them, and what they come to.
+    pub(crate) coats: Vec<crate::canvas::Coat>,
+    pub(crate) grounds: crate::canvas::Grounds,
     pub(crate) scan: SampleScan,
     pub(crate) marks: Marks,
     cache: Vec<(usize, IRect, Arc<Cov>)>,
@@ -3430,5 +3615,117 @@ impl ClipWork {
             self.cache.remove(0);
         }
         self.cache.push((ptr, lim, cov));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Random numbers (xorshift).
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 11) % n as u64) as usize
+        }
+    }
+
+    /// A grid over `rect` with the given spans on each of its sub-rows.
+    fn grid(rect: IRect, rows: &[Vec<(i32, i32)>]) -> SpanGrid {
+        let mut g = SpanGrid::default();
+        g.fill_rect(rect);
+        for (s, spans) in rows.iter().enumerate() {
+            g.set_row_spans(s, spans);
+        }
+        g.recompute_bounds();
+        g
+    }
+
+    /// The samples of each sub-row, one after another.
+    fn bits(g: &SpanGrid) -> Vec<bool> {
+        let w8 = g.w * 8;
+        let mut out = vec![false; g.n_sub * w8];
+        let mut buf = [(0, 0); 2];
+        for s in 0..g.n_sub {
+            for &(lo, hi) in g.row_spans_into(s, &mut buf) {
+                assert!(0 <= lo && lo < hi && hi as usize <= w8);
+                out[s * w8 + lo as usize..s * w8 + hi as usize].fill(true);
+            }
+        }
+        out
+    }
+
+    /// The spans of a row of samples.
+    fn spans(row: &[bool]) -> Vec<(i32, i32)> {
+        let mut out: Vec<(i32, i32)> = Vec::new();
+        for (x, _) in row.iter().enumerate().filter(|(_, on)| **on) {
+            match out.last_mut() {
+                Some(last) if last.1 == x as i32 => last.1 += 1,
+                _ => out.push((x as i32, x as i32 + 1)),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn what_two_grids_share_is_kept_and_the_rest_is_told() {
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        let mut tmp = Vec::new();
+        for round in 0..3000 {
+            let (w, h) = (1 + rng.below(12), 1 + rng.below(6));
+            let rect = IRect { x0: 7, y0: 3, x1: 7 + w as i32, y1: 3 + h as i32 };
+            let w8 = w * 8;
+            // Rows with nothing, with everything, and with a few spans; whole stretches with nothing.
+            let any = |rng: &mut Rng| {
+                let (from, to) = (rng.below(h * 8), 1 + rng.below(h * 8));
+                let mut all = vec![false; h * 8 * w8];
+                for (s, row) in all.chunks_mut(w8).enumerate() {
+                    if rng.below(4) == 0 && !(from..to).contains(&s) {
+                        continue;
+                    }
+                    match rng.below(6) {
+                        0 => {}
+                        1 => row.fill(true),
+                        _ => {
+                            for _ in 0..1 + rng.below(4) {
+                                let lo = rng.below(w8);
+                                let hi = lo + 1 + rng.below(w8 - lo);
+                                row[lo..hi].fill(true);
+                            }
+                        }
+                    }
+                }
+                all
+            };
+            let (a, b) = (any(&mut rng), any(&mut rng));
+            let rows = |all: &[bool]| all.chunks(w8).map(spans).collect::<Vec<_>>();
+            let mut mine = grid(rect, &rows(&a));
+            let other = grid(rect, &rows(&b));
+            assert_eq!(bits(&mine), a, "round {round}");
+            let mut told = vec![0usize; h];
+            mine.keep_common(&other, &mut tmp, |r, x0, x1| {
+                assert!(0 <= x0 && x0 < x1 && x1 as usize <= w8, "round {round}");
+                told[r] += (x1 - x0) as usize;
+            });
+            let both: Vec<bool> = a.iter().zip(&b).map(|(a, b)| *a && *b).collect();
+            assert_eq!(bits(&mine), both, "round {round}");
+            for (r, told) in told.iter().enumerate() {
+                let rows = r * 8 * w8..(r + 1) * 8 * w8;
+                let gone = a[rows.clone()].iter().zip(&both[rows]).filter(|(a, k)| **a && !**k).count();
+                assert_eq!(*told, gone, "round {round}, row {r}");
+            }
+            // And it knows where what is left lies, as a grid made of that alone does.
+            let fresh = grid(rect, &rows(&both));
+            assert_eq!(mine.is_empty(), fresh.is_empty(), "round {round}");
+            assert_eq!(mine.is_empty(), !both.contains(&true), "round {round}");
+            if !mine.is_empty() {
+                assert_eq!((mine.s_first, mine.s_last, mine.min_x, mine.max_x), (fresh.s_first, fresh.s_last, fresh.min_x, fresh.max_x), "round {round}");
+                assert_eq!(mine.sub_active, fresh.sub_active, "round {round}");
+            }
+        }
     }
 }

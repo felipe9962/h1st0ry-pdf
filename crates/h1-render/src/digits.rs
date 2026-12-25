@@ -4,6 +4,7 @@
 //! Vector versions for x86-64 (AVX2, for code that has found out that it is there) and AArch64
 //! (NEON), and a scalar one. Each says what `code::number` says, or nothing at all.
 
+#[cfg(any(test, not(target_arch = "aarch64")))]
 use h1_core::lexer::is_regular;
 
 pub static POW10: [f64; 20] = [
@@ -124,39 +125,109 @@ pub fn vector(h: &[u8; 32]) -> Option<f64> {
     }
 }
 
+/// What the reader for AArch64 keeps at hand between one number and the next: where its tables are,
+/// and what it multiplies and compares with. They are given to it as values it knows nothing of, so
+/// that they are kept in registers while numbers are read and not made again for each one.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+pub struct Hand {
+    moves: *const [u8; 16],
+    scale: *const f64,
+    zero: std::arch::aarch64::uint8x16_t,
+    nine: std::arch::aarch64::uint8x16_t,
+    tens: std::arch::aarch64::uint8x16_t,
+    hundreds: std::arch::aarch64::uint16x8_t,
+    myriads: std::arch::aarch64::uint32x4_t,
+    eights: f64,
+}
+
+/// The bit that says a token ends before a character, in the table of them given to `vector_at`.
+pub const ENDS: u8 = 0x80;
+
+#[cfg(target_arch = "aarch64")]
+impl Hand {
+    #[inline(always)]
+    pub fn new() -> Hand {
+        use std::arch::aarch64::*;
+        use std::hint::black_box;
+        const TENS: [u8; 16] = [10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1];
+        const HUNDREDS: [u16; 8] = [100, 1, 100, 1, 100, 1, 100, 1];
+        const MYRIADS: [u32; 4] = [10_000, 1, 10_000, 1];
+        // SAFETY: NEON is part of the AArch64 baseline; constants of the size of what they are loaded
+        // into.
+        unsafe {
+            Hand {
+                moves: black_box(MOVES.as_ptr()),
+                scale: black_box(SCALE.as_ptr()),
+                zero: black_box(vdupq_n_u8(0u8.wrapping_sub(b'0'))),
+                nine: black_box(vdupq_n_u8(9)),
+                tens: black_box(vld1q_u8(TENS.as_ptr())),
+                hundreds: black_box(vld1q_u16(HUNDREDS.as_ptr())),
+                myriads: black_box(vld1q_u32(MYRIADS.as_ptr())),
+                eights: black_box(1e8),
+            }
+        }
+    }
+}
+
 /// See the one for x86-64.
+#[cfg(all(test, target_arch = "aarch64"))]
+pub fn vector(h: &[u8; 32]) -> Option<f64> {
+    static REGULAR: [u8; 256] = {
+        let mut t = [0; 256];
+        let mut c = 0;
+        while c < 256 {
+            if matches!(c as u8, 0 | 9 | 10 | 12 | 13 | 32 | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%') {
+                t[c] = ENDS;
+            }
+            c += 1;
+        }
+        t
+    };
+    // SAFETY: 32 bytes can be read from `h`.
+    unsafe { vector_at(h.as_ptr(), (h[0] == b'-') as usize, &Hand::new(), REGULAR.as_ptr()) }
+}
+
+/// The number written at `h`, after a minus sign if `neg` is one and not zero: up to fifteen digits,
+/// with a dot before, after or among them. See the one for x86-64, which says the same for all that
+/// both read; this one also reads fifteen digits and a dot after them.
+///
+/// # Safety
+/// Eighteen bytes can be read from `h`, and `ends` is a table by character, with the bit [`ENDS`]
+/// for each one that is not a regular character.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-pub fn vector(h: &[u8; 32]) -> Option<f64> {
+pub unsafe fn vector_at(h: *const u8, neg: usize, k: &Hand, ends: *const u8) -> Option<f64> {
     use std::arch::aarch64::*;
-    const TENS: [u8; 16] = [10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1];
-    const HUNDREDS: [u16; 8] = [100, 1, 100, 1, 100, 1, 100, 1];
-    const MYRIADS: [u16; 4] = [10_000, 1, 10_000, 1];
-    let neg = (h[0] == b'-') as usize;
-    // SAFETY: NEON is part of the AArch64 baseline; sixteen bytes from the first or the second of 32,
-    // constants of the size of what they are loaded into, tables with an entry for every index, and
-    // places of `h` up to the 17th.
+    // SAFETY: NEON is part of the AArch64 baseline; sixteen bytes from the first or the second of
+    // those that can be read, and the one after them; tables with an entry for every index.
     unsafe {
-        let x = vsubq_u8(vld1q_u8(h.as_ptr().add(neg)), vdupq_n_u8(b'0'));
-        // Four bits for each character that is no digit, of which one is enough.
-        let other = vcgtq_u8(x, vdupq_n_u8(9));
-        let other = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(other)))) & 0x1111_1111_1111_1111;
-        let ka = other.trailing_zeros() / 4;
-        let next = (other & other.wrapping_sub(1)).trailing_zeros() / 4;
-        let end = if *h.get_unchecked(neg + ka as usize) == b'.' { next } else { ka };
-        if end > 15 || is_regular(*h.get_unchecked(neg + end as usize)) {
+        let h = h.add(neg);
+        let x = vaddq_u8(vld1q_u8(h), k.zero);
+        // A bit for each character that is no digit, and one for the last, as if it were none: no
+        // number goes on to it.
+        let other = vcgtq_u8(x, k.nine);
+        let other = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(other))));
+        let other = other & 0x1111_1111_1111_1111 | 1 << 60;
+        let ka = (other.trailing_zeros() / 4) as usize;
+        let next = ((other & other.wrapping_sub(1)).trailing_zeros() / 4) as usize;
+        let end = if *h.add(ka) == b'.' { next } else { ka };
+        // The last, if it was a digit, is a regular character.
+        if *ends.add(*h.add(end) as usize) & ENDS == 0 {
             return None;
         }
         let i = (ka << 4) + end - ka;
+        // No digits, or none before a dot and none after it.
         if i < 2 {
             return None;
         }
-        let d = vqtbl1q_u8(x, vld1q_u8(MOVES.as_ptr().add(i as usize).cast()));
-        let d = vpaddlq_u8(vmulq_u8(d, vld1q_u8(TENS.as_ptr())));
-        let d = vpaddlq_u16(vmulq_u16(d, vld1q_u16(HUNDREDS.as_ptr())));
-        let d = vpaddlq_u32(vmull_u16(vmovn_u32(d), vld1_u16(MYRIADS.as_ptr())));
-        let n = vgetq_lane_u64::<0>(d) * 100_000_000 + vgetq_lane_u64::<1>(d);
-        Some(n as i64 as f64 / *SCALE.get_unchecked(neg << 4 | (i & 15) as usize))
+        let d = vqtbl1q_u8(x, vld1q_u8(k.moves.add(i).cast()));
+        let d = vpaddlq_u8(vmulq_u8(d, k.tens));
+        let d = vpaddlq_u16(vmulq_u16(d, k.hundreds));
+        let d = vcvtq_f64_u64(vpaddlq_u32(vmulq_u32(d, k.myriads)));
+        // Fifteen digits at most: every step is exact.
+        let n = vgetq_lane_f64::<0>(d).mul_add(k.eights, vgetq_lane_f64::<1>(d));
+        Some(n / *k.scale.add(neg << 4 | i & 15))
     }
 }
 

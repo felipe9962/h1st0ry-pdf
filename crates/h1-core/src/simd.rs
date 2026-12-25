@@ -9,14 +9,16 @@ pub fn to8(v: f32) -> u8 {
 
 fn rgb8_scalar(px: &[f32], out: &mut [u8]) {
     for (o, p) in out.chunks_exact_mut(3).zip(px.chunks_exact(4)) {
-        o[0] = to8(p[0]);
-        o[1] = to8(p[1]);
-        o[2] = to8(p[2]);
+        let paper = 1.0 - p[3];
+        o[0] = to8(p[0] + paper);
+        o[1] = to8(p[1] + paper);
+        o[2] = to8(p[2] + paper);
     }
 }
 
-/// RGBA in `f32` (four values a pixel) to 8-bit RGB (three bytes a pixel); the fourth value is
-/// dropped. Converts as many pixels as both slices hold.
+/// Premultiplied RGBA in `f32` (four values a pixel) to 8-bit RGB (three bytes a pixel) over white
+/// paper: what the fourth value leaves uncovered is the paper's. Converts as many pixels as both
+/// slices hold.
 pub fn rgba_to_rgb8(px: &[f32], out: &mut [u8]) {
     let n = (px.len() / 4).min(out.len() / 3);
     let (px, out) = (&px[..n * 4], &mut out[..n * 3]);
@@ -49,6 +51,7 @@ mod x86 {
         let n = out.len() / 3;
         let k = _mm256_set1_ps(255.0);
         let half = _mm256_set1_ps(0.5);
+        let one = _mm256_set1_ps(1.0);
         let zero = _mm256_setzero_ps();
         // After the two packs the 32-bit groups of the eight pixels sit in this order.
         let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
@@ -63,7 +66,10 @@ mod x86 {
             unsafe {
                 let p = px.as_ptr().add(i * 4);
                 let cv = |q: *const f32| {
-                    let v = _mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(q), k), half);
+                    let v = _mm256_loadu_ps(q);
+                    // The alpha of each of the two pixels, four times over.
+                    let v = _mm256_add_ps(v, _mm256_sub_ps(one, _mm256_shuffle_ps(v, v, 0xff)));
+                    let v = _mm256_add_ps(_mm256_mul_ps(v, k), half);
                     // `max` with the constant second returns it for NaN.
                     _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(v, zero), k))
                 };
@@ -100,11 +106,14 @@ mod arm {
             unsafe {
                 let k = vdupq_n_f32(255.0);
                 let half = vdupq_n_f32(0.5);
+                let one = vdupq_n_f32(1.0);
                 let zero = vdupq_n_f32(0.0);
                 let idx = vld1q_u8(IDX.as_ptr());
                 let p = px.as_ptr().add(i * 4);
                 let cv = |q: *const f32| {
-                    let v = vaddq_f32(vmulq_f32(vld1q_f32(q), k), half);
+                    let v = vld1q_f32(q);
+                    let v = vaddq_f32(v, vsubq_f32(one, vdupq_laneq_f32::<3>(v)));
+                    let v = vaddq_f32(vmulq_f32(v, k), half);
                     // NaN goes through and converts to 0.
                     vmovn_u32(vcvtq_u32_f32(vminq_f32(vmaxq_f32(v, zero), k)))
                 };

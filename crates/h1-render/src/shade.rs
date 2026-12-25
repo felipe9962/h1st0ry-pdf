@@ -248,7 +248,7 @@ impl Shading {
                         }
                     });
                 }
-                Some(Arc::new(LayerShader { rect: region, data }))
+                Some(Arc::new(LayerShader::new(region, data)))
             }
             Kind::Mesh { params, data } => {
                 let to_device = [m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32];
@@ -304,7 +304,7 @@ impl Shading {
                         }
                     }
                 });
-                Some(Arc::new(LayerShader { rect: region, data: out }))
+                Some(Arc::new(LayerShader::new(region, out)))
             }
         }
     }
@@ -452,6 +452,14 @@ impl Gradient {
 impl Shader for Gradient {
     fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
         note(Arc::as_ptr(&self.lut) as *const () as usize, std::mem::size_of_val(&*self.lut));
+    }
+
+    fn hides(&self, _r: IRect) -> bool {
+        // An axial one that goes on beyond both ends paints the whole plane.
+        let [x0, y0, x1, y1] = self.axial;
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let all = self.radial.is_none() && self.extend == [true, true] && self.sh.bbox.is_none() && dx * dx + dy * dy > 0.0 && [x0, y0, x1, y1].iter().all(|v| v.is_finite());
+        (all || self.background.is_some()) && self.inv.is_finite()
     }
 
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {

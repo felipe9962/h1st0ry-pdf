@@ -2,11 +2,15 @@
 //! (textures in their own space, sampled through an affine map with a box
 //! filter) and device-space layers used as paint sources.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use h1_core::geom::{IRect, Matrix};
 
 use crate::canvas::Shader;
+
+/// The least alpha taken for opaque: sums of parts that make a whole fall short of it by their
+/// rounding, and no further.
+const OPAQUE: f32 = 1.0 - 1e-5;
 
 /// A premultiplied RGBA texture stored as a summed-area table, so the mean
 /// over any axis-aligned box costs the same whatever its size. That is what
@@ -17,6 +21,8 @@ pub struct Tex {
     /// `(w + 1) × (h + 1)` entries of four sums each.
     sat: Vec<f64>,
     pub periodic: bool,
+    /// No texel lets anything be seen through it.
+    pub opaque: bool,
 }
 
 impl Tex {
@@ -24,6 +30,7 @@ impl Tex {
     pub fn new(px: &[f32], w: usize, h: usize, periodic: bool) -> Tex {
         let sw = w + 1;
         let mut sat = vec![0.0f64; sw * (h + 1) * 4];
+        let opaque = w > 0 && h > 0 && px[..w * h * 4].chunks_exact(4).all(|p| p[3] >= OPAQUE);
         for y in 0..h {
             let mut acc = [0.0f64; 4];
             for x in 0..w {
@@ -36,7 +43,7 @@ impl Tex {
                 }
             }
         }
-        Tex { w, h, sat, periodic }
+        Tex { w, h, sat, periodic, opaque }
     }
 
     pub fn bytes(&self) -> usize {
@@ -218,6 +225,9 @@ impl Turned {
     }
 }
 
+/// How far from its origin, in texels, a texture is still told apart texel by texel.
+const FAR: f64 = 1e9;
+
 /// Paints with a texture seen through an affine map.
 pub struct TexShader {
     pub tex: Arc<Tex>,
@@ -289,6 +299,17 @@ impl Shader for TexShader {
         note(Arc::as_ptr(&self.tex) as usize, self.tex.bytes());
     }
 
+    fn hides(&self, r: IRect) -> bool {
+        // A texture that repeats and is opaque all over is opaque wherever it is looked at, as
+        // long as the place can be told: far enough, the sums no longer tell one texel from the
+        // next.
+        let near = |x: i32, y: i32| {
+            let (u, v) = (self.inv.a * x as f64 + self.inv.c * y as f64 + self.inv.e, self.inv.b * x as f64 + self.inv.d * y as f64 + self.inv.f);
+            u.abs() < FAR && v.abs() < FAR
+        };
+        !r.is_empty() && self.tex.periodic && self.tex.opaque && self.hu < FAR && self.hv < FAR && near(r.x0, r.y0) && near(r.x1, r.y0) && near(r.x0, r.y1) && near(r.x1, r.y1)
+    }
+
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
         let m = &self.inv;
         let fy = y as f64 + 0.5;
@@ -321,6 +342,9 @@ pub struct LayerShader {
     pub rect: IRect,
     /// Straight RGBA, `rect.width() × rect.height() × 4`.
     pub data: Vec<f32>,
+    /// The part of `rect` left when the rows and columns at its edges that let something be seen
+    /// through them are taken away, if nothing in it does: found when first asked for.
+    solid: OnceLock<IRect>,
 }
 
 impl LayerShader {
@@ -338,13 +362,47 @@ impl LayerShader {
                 p.fill(0.0);
             }
         }
-        LayerShader { rect, data: px }
+        LayerShader::new(rect, px)
+    }
+
+    /// From straight RGBA.
+    pub fn new(rect: IRect, data: Vec<f32>) -> LayerShader {
+        LayerShader { rect, data, solid: OnceLock::new() }
+    }
+
+    /// See `solid`.
+    fn solid(&self) -> IRect {
+        *self.solid.get_or_init(|| {
+            let r = self.rect;
+            let (w, h) = (r.width().max(0) as usize, r.height().max(0) as usize);
+            if w == 0 || h == 0 || self.data.len() < w * h * 4 {
+                return IRect::EMPTY;
+            }
+            let hides = |x: usize, y: usize| self.data[(y * w + x) * 4 + 3] >= OPAQUE;
+            // The edges of an image are whole rows and columns: the row and the column through the
+            // middle tell where they end, and that is what is tried, and no more.
+            let (mx, my) = (w / 2, h / 2);
+            let (Some(x0), Some(y0)) = ((0..w).find(|&x| hides(x, my)), (0..h).find(|&y| hides(mx, y))) else {
+                return IRect::EMPTY;
+            };
+            let x1 = (x0..w).rev().find(|&x| hides(x, my)).map_or(x0, |x| x + 1);
+            let y1 = (y0..h).rev().find(|&y| hides(mx, y)).map_or(y0, |y| y + 1);
+            if !(y0..y1).all(|y| (x0..x1).all(|x| hides(x, y))) {
+                return IRect::EMPTY;
+            }
+            IRect { x0: r.x0 + x0 as i32, y0: r.y0 + y0 as i32, x1: r.x0 + x1 as i32, y1: r.y0 + y1 as i32 }
+        })
     }
 }
 
 impl Shader for LayerShader {
     fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
         note(self.data.as_ptr() as usize, std::mem::size_of_val(&self.data[..]));
+    }
+
+    fn hides(&self, r: IRect) -> bool {
+        let s = self.solid();
+        !r.is_empty() && r.x0 >= s.x0 && r.y0 >= s.y0 && r.x1 <= s.x1 && r.y1 <= s.y1
     }
 
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
@@ -371,6 +429,48 @@ impl Shader for LayerShader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_layer_hides() {
+        // Six by five, all of it opaque but a column on the left and a row at the bottom.
+        let rect = IRect { x0: 10, y0: 20, x1: 16, y1: 25 };
+        let mut data = vec![1.0f32; 6 * 5 * 4];
+        for y in 0..5 {
+            data[(y * 6) * 4 + 3] = 0.5;
+        }
+        for x in 0..6 {
+            data[(4 * 6 + x) * 4 + 3] = 0.0;
+        }
+        let layer = LayerShader::new(rect, data.clone());
+        assert!(layer.hides(IRect { x0: 11, y0: 20, x1: 16, y1: 24 }));
+        assert!(layer.hides(IRect { x0: 12, y0: 21, x1: 13, y1: 22 }));
+        assert!(!layer.hides(IRect { x0: 10, y0: 20, x1: 16, y1: 24 }));
+        assert!(!layer.hides(IRect { x0: 11, y0: 20, x1: 16, y1: 25 }));
+        assert!(!layer.hides(IRect { x0: 11, y0: 19, x1: 16, y1: 24 }));
+        assert!(!layer.hides(IRect { x0: 11, y0: 20, x1: 17, y1: 24 }));
+        assert!(!layer.hides(IRect { x0: 12, y0: 21, x1: 12, y1: 22 }));
+        // A hole in the middle: nothing is said to be hidden across it.
+        data[(2 * 6 + 3) * 4 + 3] = 0.9;
+        let holed = LayerShader::new(rect, data);
+        for y0 in 20..25 {
+            for x0 in 10..16 {
+                for y1 in y0 + 1..=25 {
+                    for x1 in x0 + 1..=16 {
+                        let r = IRect { x0, y0, x1, y1 };
+                        let through = x0 == 10 || y1 == 25 || (x0 <= 13 && x1 > 13 && y0 <= 22 && y1 > 22);
+                        assert!(!(holed.hides(r) && through), "{r:?}");
+                    }
+                }
+            }
+        }
+        // All of it opaque: all of it, and no more.
+        let whole = LayerShader::new(rect, vec![1.0f32; 6 * 5 * 4]);
+        assert!(whole.hides(rect));
+        assert!(!whole.hides(IRect { x0: 9, ..rect }));
+        // Nothing opaque: nothing.
+        let none = LayerShader::new(rect, vec![0.25f32; 6 * 5 * 4]);
+        assert!(!none.hides(IRect { x0: 12, y0: 21, x1: 13, y1: 22 }));
+    }
 
     #[test]
     fn box_means() {

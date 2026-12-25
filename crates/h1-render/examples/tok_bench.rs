@@ -27,5 +27,18 @@ fn main() {
         best = best.min(t.elapsed().as_secs_f64());
     }
     h1_core::prof::report();
+    // What was read, in a number: the same for the same content, however it is read.
+    let mut sum = 0xcbf2_9ce4_8422_2325u64;
+    for (i, d) in data.chunks(piece).enumerate() {
+        h1_render::code::tokenize_into(&mut c, d, i == 0, false);
+        for &o in &c.ops {
+            sum = (sum ^ o as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        for &v in &c.vals {
+            sum = (sum ^ v).wrapping_mul(0x100_0000_01b3);
+        }
+        sum = (sum ^ c.end as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    println!("sum {sum:016x}");
     println!("{:.0} MB/s  ({} ops, {} values, {} bytes)", data.len() as f64 / 1e6 / best, ops, vals, data.len());
 }

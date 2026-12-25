@@ -190,6 +190,9 @@ impl Interp<'_> {
         if region.is_empty() {
             return;
         }
+        if img.width == 1 && img.height == 1 && !img.has_alpha && self.paint_sample(img, region) {
+            return;
+        }
         let across = m.b.abs() * iw < UPRIGHT && m.c.abs() * ih < UPRIGHT && m.a != 0.0 && m.d != 0.0;
         let turned = m.a.abs() * iw < UPRIGHT && m.d.abs() * ih < UPRIGHT && m.b != 0.0 && m.c != 0.0;
         if across || turned {
@@ -205,6 +208,37 @@ impl Interp<'_> {
             let cov = self.mask(FillRule::NonZero);
             self.image_ink(img, Arc::new(sh), |me, p| me.t.canvas.fill_mask(cov, &me.t.gs.clip, p));
         }
+    }
+
+    /// An image of one sample with no opacity of its own is its colour all over its square, and a
+    /// stencil of one sample is that square or nothing: a fill, with no pixels to make for it, that
+    /// goes the way fills go. Says whether it is painted.
+    fn paint_sample(&mut self, img: &Image, lim: IRect) -> bool {
+        let Some(pm) = img.render(self.doc, [0.0, 0.0, 1.0, 1.0], 1, 1, self.t.gs.fill.rgb, self.deadline) else {
+            return false;
+        };
+        let [r, g, b, a] = [pm.data[0], pm.data[1], pm.data[2], pm.data[3]];
+        if img.is_mask && a <= 0.0 {
+            return true;
+        }
+        if a != 1.0 {
+            return false;
+        }
+        let mut edge = Path::new();
+        edge.rect(0.0, 0.0, 1.0, 1.0);
+        // A stencil lets the fill of the state through; anything else brings its own colour.
+        let own = (!img.is_mask).then(|| {
+            let fill = &mut self.t.gs.fill;
+            (std::mem::replace(&mut fill.rgb, [r, g, b]), fill.pattern.take())
+        });
+        if let Some(cov) = self.fill_cover(&edge, FillRule::NonZero, lim, true) {
+            self.paint(cov, false, 1.0);
+        }
+        if let Some((rgb, pattern)) = own {
+            let fill = &mut self.t.gs.fill;
+            (fill.rgb, fill.pattern) = (rgb, pattern);
+        }
+        true
     }
 
     /// Paints with the image as the source, or with the fill pattern through it when it is a stencil.

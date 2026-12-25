@@ -10,8 +10,9 @@
 //! (two glyphs of a word in the same pixel, two sides of a thin outline) adds up as if their
 //! overlap within the pixel were a matter of chance. Round dots and small squares, which plotters
 //! lay side by side to fill whole areas, are joined first if they are opaque (see
-//! [`crate::speck`]). Only plain paint is laid this way: a solid colour, normal
-//! blending, no soft mask, no clipping path, no group.
+//! [`crate::speck`]). Paint of a solid colour is laid this way wherever it goes but straight into a
+//! knockout group: on the page or in a group, under clips and soft masks, which leave of each dab
+//! the part they let through on its pixel, and with any blend mode.
 //!
 //! A stroke is one shape however many times its path goes over the same line, so each line of a
 //! thin stroke is laid once (see [`Seen`]): drawings are full of lines written twice.
@@ -26,7 +27,7 @@ use h1_core::sys::pool;
 use h1_font::Font;
 
 use super::Interp;
-use crate::canvas::{Blend, Clip};
+use crate::canvas::{Blend, Clip, SoftMask};
 use crate::code::{NUMERIC, op};
 use crate::speck::Speck;
 use crate::tape::{Dab, Tape};
@@ -834,8 +835,10 @@ pub(super) struct HairJob {
     weight: f64,
     alpha: f32,
     rgb: [f32; 3],
-    /// The clip it is under: one shape at most.
+    /// The clip and the soft mask it is under, and the blend mode it is painted with.
     clip: Clip,
+    blend: Blend,
+    smask: Option<Arc<SoftMask>>,
 }
 
 thread_local! {
@@ -864,9 +867,7 @@ impl HairJob {
 
     /// Lays the subpaths `verbs`, whose points are `p`, on `tape`: all of the path.
     fn lay(&self, tape: &mut Tape, verbs: &[Verb], p: &[Point]) {
-        if !tape.under(&self.clip) {
-            return;
-        }
+        tape.under(&self.clip, self.blend, self.smask.as_ref());
         let mut hair = Hair { tape, lim: self.lim, weight: self.weight, alpha: self.alpha, rgb: self.rgb, cells: [(0, 0, 0.0); 8], used: 0 };
         let at = |i: usize| self.m.apply(p[i].x, p[i].y);
         // One line is there once.
@@ -961,9 +962,7 @@ impl HairInk {
 
     /// Lays what was gathered: a dab for all the line in each pixel, row after row.
     pub fn lay(&self, tape: &mut Tape) {
-        if !tape.under(&self.job.clip) {
-            return;
-        }
+        tape.under(&self.job.clip, self.job.blend, self.job.smask.as_ref());
         let grid = self.grid.lock().unwrap_or_else(|e| e.into_inner());
         let mut row = Vec::with_capacity(grid.w as usize);
         for (r, line) in grid.len.chunks_exact(grid.w.max(1) as usize).enumerate() {
@@ -1029,13 +1028,27 @@ impl HairJob {
 }
 
 impl Interp<'_> {
-    /// Whether paint in the state as it is can be laid as dabs, under whatever clip there is, if the
-    /// canvas takes them.
+    /// Whether paint in the state as it is can be laid as dabs, under whatever clip and soft mask
+    /// there are and with whatever blend mode, if the canvas takes them. In a knockout group what
+    /// is painted takes the place of what the group held where it lies, which is what lying over
+    /// it does when the paint lets nothing through: only that is laid as dabs there.
     #[inline]
     pub(super) fn lod_ok(&self, stroke: bool) -> bool {
         let gs = &self.t.gs;
-        let p = if stroke { &gs.stroke } else { &gs.fill };
-        gs.blend == Blend::Normal && gs.smask.is_none() && p.pattern.is_none() && self.t.hidden == 0 && self.t.canvas.can_dab()
+        let (p, alpha) = if stroke { (&gs.stroke, gs.stroke_alpha) } else { (&gs.fill, gs.fill_alpha) };
+        p.pattern.is_none()
+            && self.t.hidden == 0
+            && self.t.canvas.can_dab()
+            && (!self.t.canvas.in_knockout() || alpha >= 1.0 && gs.blend == Blend::Normal && gs.smask.is_none())
+    }
+
+    /// The soft mask that what is painted now is under, if there is one: painted first, if it was not.
+    #[inline]
+    pub(super) fn dab_mask(&mut self) -> Option<Arc<SoftMask>> {
+        if self.t.gs.smask.is_none() {
+            return None;
+        }
+        self.current_mask()
     }
 
     /// Whether opaque marks in the state as it is can be laid as specks, under whatever clip there
@@ -1063,7 +1076,7 @@ impl Interp<'_> {
         if !(width > 0.0 && max <= scale * 1.02 && long <= DOT_LONG * width && width + long <= TINY_FILL && a.x.is_finite() && a.y.is_finite()) {
             return false;
         }
-        let Some(tape) = self.t.canvas.dabbing(&gs.clip) else { return false };
+        let Some(tape) = self.t.canvas.dabbing(&gs.clip, Blend::Normal, None) else { return false };
         tape.speck(&Speck::Dot { a, b, r: width * 0.5 }, &gs.clip, gs.stroke.rgb);
         true
     }
@@ -1075,7 +1088,7 @@ impl Interp<'_> {
         if !(whole > 0.0 && ink >= whole * 0.9999 && self.specks_ok(false)) {
             return false;
         }
-        let Some(tape) = self.t.canvas.dabbing(&self.t.gs.clip) else { return false };
+        let Some(tape) = self.t.canvas.dabbing(&self.t.gs.clip, Blend::Normal, None) else { return false };
         let s = Speck::Box { lo: Point::new(b[0], b[1]), hi: Point::new(b[2], b[3]) };
         tape.speck(&s, &self.t.gs.clip, self.t.gs.fill.rgb);
         true
@@ -1164,7 +1177,8 @@ impl Interp<'_> {
             return false;
         }
         let (alpha, rgb) = (self.t.gs.fill_alpha, self.t.gs.fill.rgb);
-        let Some(tape) = self.t.canvas.dabbing(&self.t.gs.clip) else { return false };
+        let mask = self.dab_mask();
+        let Some(tape) = self.t.canvas.dabbing(&self.t.gs.clip, self.t.gs.blend, mask.as_ref()) else { return false };
         deposit(tape, &lim, b, ink, alpha, rgb);
         true
     }
@@ -1277,14 +1291,15 @@ impl Interp<'_> {
             }
             let lim = self.reach();
             let (alpha, rgb) = (self.t.gs.fill_alpha, self.t.gs.fill.rgb);
-            deposit(self.t.canvas.dabbing(&self.t.gs.clip)?, &lim, b, ink, alpha, rgb);
+            let mask = self.dab_mask();
+            deposit(self.t.canvas.dabbing(&self.t.gs.clip, self.t.gs.blend, mask.as_ref())?, &lim, b, ink, alpha, rgb);
         }
         Some((sides + 1, used))
     }
 
     /// How to lay the stroke of the path as ink, if its line is far thinner than a pixel: in every
     /// pixel, the length of line in it times its width.
-    pub(super) fn hair_job(&self, lim: IRect) -> Option<HairJob> {
+    pub(super) fn hair_job(&mut self, lim: IRect) -> Option<HairJob> {
         let m = self.t.gs.ctm;
         let line = &self.t.gs.line;
         let (scale, max) = (m.mean_scale(), m.max_scale());
@@ -1293,7 +1308,9 @@ impl Interp<'_> {
         if !(line.width > 0.0 && width <= HAIR && scale > 0.0 && max <= scale * 1.02) || !line.dash.is_empty() || !self.lod_ok(true) {
             return None;
         }
-        Some(HairJob { m, lim, weight: width, alpha: self.t.gs.stroke_alpha, rgb: self.t.gs.stroke.rgb, clip: self.t.gs.clip.clone() })
+        let smask = self.dab_mask();
+        let gs = &self.t.gs;
+        Some(HairJob { m, lim, weight: width, alpha: gs.stroke_alpha, rgb: gs.stroke.rgb, clip: gs.clip.clone(), blend: gs.blend, smask })
     }
 
     /// Lays the stroke of the path as ink if [`Interp::hair_job`] says it can be. Says whether it did.
@@ -1301,7 +1318,7 @@ impl Interp<'_> {
         let _p = h1_core::prof!("lod.hair");
         let Some(job) = self.hair_job(lim) else { return false };
         let path = &self.t.path;
-        let Some(tape) = self.t.canvas.dabbing(&self.t.gs.clip) else { return false };
+        let Some(tape) = self.t.canvas.dabbing(&self.t.gs.clip, job.blend, job.smask.as_ref()) else { return false };
         if path.pts.len() < HAIR_SPLIT {
             job.lay(tape, &path.verbs, &path.pts);
             return true;
@@ -1559,7 +1576,7 @@ mod tests {
         let ink = |cuts: &[(usize, usize)]| {
             let lim = IRect { x0: 3, y0: 0, x1: 100, y1: 90 };
             let m = Matrix::new(0.9, 0.1, -0.1, 0.9, 2.0, 1.0);
-            let ink = HairInk::new(HairJob { m, lim, weight: 0.05, alpha: 1.0, rgb: [0.0; 3], clip: Clip::rect(lim) }, 16);
+            let ink = HairInk::new(HairJob { m, lim, weight: 0.05, alpha: 1.0, rgb: [0.0; 3], clip: Clip::rect(lim), blend: Blend::Normal, smask: None }, 16);
             for w in cuts.windows(2) {
                 ink.gather(&path.verbs[w[0].0..w[1].0], &mut path.pts[w[0].1..w[1].1].to_vec());
             }
@@ -1699,7 +1716,7 @@ mod tests {
         let (once, again, cuts) = drawing(4000);
         let lim = IRect { x0: 3, y0: 0, x1: 100, y1: 90 };
         let m = Matrix::new(0.9, 0.1, -0.1, 0.9, 2.0, 1.0);
-        let job = || HairJob { m, lim, weight: 0.05, alpha: 1.0, rgb: [0.0; 3], clip: Clip::rect(lim) };
+        let job = || HairJob { m, lim, weight: 0.05, alpha: 1.0, rgb: [0.0; 3], clip: Clip::rect(lim), blend: Blend::Normal, smask: None };
         // Gathered: the path whole, and in parts that several threads take as they come.
         let whole = |path: &Path| {
             let ink = HairInk::new(job(), path.verbs.len());

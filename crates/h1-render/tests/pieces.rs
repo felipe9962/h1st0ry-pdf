@@ -345,7 +345,14 @@ fn draw_with(contents: &[&str], pieces: impl Fn(usize) -> bool, side: u32) -> Ve
 }
 
 const RESOURCES: &str = "/Font<</F1 5 0 R/bQWUV 6 0 R/a#20long#20name 5 0 R>>/ColorSpace<</CS1 7 0 R>>\
-                         /ExtGState<</G1<</ca 1/CA 1/BM/Normal>>/G2<</ca .5/CA .6/BM/Multiply>>>>";
+                         /ExtGState<</G1<</ca 1/CA 1/BM/Normal>>/G2<</ca .5/CA .6/BM/Multiply>>\
+                         /Gm<</SMask<</S/Luminosity/G 8 0 R>>>>/Gd<</SMask<</S/Luminosity/G 8 0 R>>/BM/Darken>>>>";
+
+/// A soft mask: darker around, lighter in the middle, with a bar across.
+const MASK: &str = "8 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 600 600]/Group<</S/Transparency/CS/DeviceGray>>/Length 70>>stream
+.3 g 0 0 600 600 re f 1 g 100 100 400 400 re f .6 g 250 0 100 600 re f
+endstream endobj
+";
 
 fn stream(pdf: &mut Vec<u8>, n: usize, dict: &str, data: &[u8], pack: Pack) {
     let (bytes, filter) = match pack {
@@ -386,6 +393,7 @@ fn page_of(contents: &[&str], pack: impl Fn(usize) -> Pack, read: Read) -> Vec<u
 7 0 obj[/CalGray<</WhitePoint[0.95 1 1.09]/Gamma 1.8>>]endobj
 "
     .to_vec();
+    pdf.extend(MASK.bytes());
     let mut refs = String::new();
     let mut forms = "";
     if matches!(read, Read::Form | Read::FormInOrder) {
@@ -606,6 +614,11 @@ fn content_in_a_form() {
 /// A page that draws forms with much in them, in the ways a page may: `page` is its content and
 /// `forms` those it may name, `/Fa`, `/Fb`… with what goes in their dictionaries.
 fn scene(page: &str, forms: &[(&str, &str, Pack)], in_order: bool, side: u32) -> Vec<u8> {
+    scene_on("", page, forms, in_order, side)
+}
+
+/// The same, with `sheet` in the dictionary of the page.
+fn scene_on(sheet: &str, page: &str, forms: &[(&str, &str, Pack)], in_order: bool, side: u32) -> Vec<u8> {
     let mut pdf = b"%PDF-1.7
 1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
@@ -614,6 +627,7 @@ fn scene(page: &str, forms: &[(&str, &str, Pack)], in_order: bool, side: u32) ->
 7 0 obj[/CalGray<</WhitePoint[0.95 1 1.09]/Gamma 1.8>>]endobj
 "
     .to_vec();
+    pdf.extend(MASK.bytes());
     let names: String = (0..forms.len()).map(|i| format!("/F{} {} 0 R", (b'a' + i as u8) as char, 20 + i)).collect();
     let resources = format!("{RESOURCES}/XObject<<{names}>>");
     for (i, (dict, content, pack)) in forms.iter().enumerate() {
@@ -621,7 +635,7 @@ fn scene(page: &str, forms: &[(&str, &str, Pack)], in_order: bool, side: u32) ->
         stream(&mut pdf, 20 + i, &dict, content.as_bytes(), *pack);
     }
     stream(&mut pdf, 10, "", page.as_bytes(), Pack::Plain);
-    pdf.extend(format!("3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 600]/Contents 10 0 R/Resources<<{resources}>>>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF").bytes());
+    pdf.extend(format!("3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 600]/Contents 10 0 R/Resources<<{resources}>>{sheet}>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF").bytes());
     let mut renderer = Renderer::new(Document::from_bytes(pdf).unwrap());
     renderer.fine = Fine::Never;
     renderer.in_order = in_order;
@@ -663,6 +677,36 @@ fn a_form_keeps_to_itself() {
         let a = scene(page, &forms(Pack::Plain, Pack::Plain), true, side);
         alike("forms, deflated", &a, &scene(page, &forms(Pack::Deflated, Pack::Hex), false, side), side);
         alike("forms, as they are", &a, &scene(page, &forms(Pack::Plain, Pack::Deflated), false, side), side);
+    }
+}
+
+/// Content read in pieces where paint is not just laid on the page: in the group of the page and in
+/// groups of every kind, with a blend mode, under a soft mask. The same picture as in order.
+#[test]
+fn in_groups_and_under_masks() {
+    let kinds: [(Kind, usize); 6] = [(lines, 9000), (specks, 4000), (words, 2000), (states, 300), (dots, 4000), (clipped, 1500)];
+    let body = content(51, 5 << 20, &kinds);
+    let back = "0.9 0.8 0.5 rg 0 0 600 600 re f 0.2 0.5 0.7 rg 150 0 200 600 re f ";
+    let sheet = "/Group<</S/Transparency/CS/DeviceRGB>>";
+    let veiled = |gs: &str| format!("{back}/{gs} gs {body}");
+    // The page that holds the content, with what is in its dictionary; or the form that does, with
+    // what is in its own, and what the page paints it with.
+    let cases: [(&str, &str, String, &str); 9] = [
+        ("the group of the page", sheet, format!("{back}{body}"), ""),
+        ("a soft mask", "", veiled("Gm"), ""),
+        ("a soft mask and a blend mode, in the group of the page", sheet, veiled("Gd"), ""),
+        ("a form in the group of the page", sheet, format!("{back}/Fa Do"), ""),
+        ("a group apart", "", format!("{back}/Fa Do"), "/Group<</S/Transparency/I true>>"),
+        ("a knockout group", "", format!("{back}/Fa Do"), "/Group<</S/Transparency/K true>>"),
+        ("a knockout group apart, in the group of the page", sheet, format!("{back}/Fa Do"), "/Group<</S/Transparency/I true/K true>>"),
+        ("a group that lets through", "", format!("{back}/G2 gs /Fa Do"), "/Group<</S/Transparency>>"),
+        ("a form under a soft mask", "", format!("{back}/Gd gs /Fa Do"), ""),
+    ];
+    for (i, (what, sheet, page, dict)) in cases.iter().enumerate() {
+        let side = 150 + 37 * i as u32;
+        let forms = |pack: Pack| [(*dict, &body[..], pack)];
+        let a = scene_on(sheet, page, &forms(Pack::Plain), true, side);
+        alike(what, &a, &scene_on(sheet, page, &forms(Pack::Deflated), false, side), side);
     }
 }
 

@@ -85,6 +85,26 @@ fn embedded_truetype_without_widths_uses_its_own() {
     assert_eq!(f.glyph_name(g[1].glyph).as_deref(), Some("Adieresis"));
 }
 
+/// A TrueType font keeps its first glyph for what it has no glyph for, and a code that finds none in an
+/// embedded one draws it, at the width the file gives the code. A font that is not in the file has no such
+/// glyph to draw.
+#[test]
+fn a_code_without_a_glyph_draws_the_first_of_a_truetype_font() {
+    let font = b"3 0 obj<</Type/Font/Subtype/TrueType/BaseFont/ABCDEF+X/FirstChar 1/LastChar 2/Widths[400 300]\
+          /FontDescriptor 4 0 R/Encoding<</BaseEncoding/WinAnsiEncoding/Differences[1/.notdef/nosuchname]>>>>endobj\n";
+    let (_d, f) = load(&[font, &descriptor(4, 32, "/MissingWidth 250/FontFile2 5 0 R"), &stream(5, "", SANS)]);
+    let first = crate::faces::handle(crate::faces::OWN, 0);
+    assert!(f.outline(first).is_some(), "the font of this test has a first glyph to draw");
+    let g = show(&f, b"\x01\x02A ");
+    assert_eq!((g[0].glyph, g[1].glyph), (first, first));
+    assert!(near(g[0].advance, 0.4) && near(g[1].advance, 0.3));
+    assert!(g[2].glyph != first && g[3].glyph != first && f.outline(g[3].glyph).is_none());
+    let (_d, f) = load(&[font, &descriptor(4, 32, "/MissingWidth 250")]);
+    let g = show(&f, b"\x01\x02A");
+    assert_eq!((g[0].glyph, g[1].glyph), (NO_GLYPH, NO_GLYPH));
+    assert!(g[2].glyph != NO_GLYPH);
+}
+
 const TYPE0: &str = "/Type/Font/Subtype/Type0/BaseFont/X";
 
 #[test]

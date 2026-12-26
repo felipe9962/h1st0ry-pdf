@@ -10,7 +10,7 @@ use h1_core::sys::abreast;
 
 use crate::canvas::Canvas;
 use crate::interp::{Cache, Feed, Fleet, Interp, Layers, WHOLE_MOST, heavy};
-use crate::tape::Painted;
+use crate::tape::{Painted, Paper, Pixels};
 
 /// Largest image side the renderer accepts.
 pub const MAX_SIDE: u32 = 32768;
@@ -69,11 +69,11 @@ pub struct Renderer {
     pub room: usize,
 }
 
-pub struct Rendered {
+pub struct Rendered<P = Vec<u8>> {
     pub width: usize,
     pub height: usize,
     /// 8-bit RGB, rows from the top.
-    pub rgb: Vec<u8>,
+    pub rgb: P,
     /// Page size in points, with /Rotate and /UserUnit applied.
     pub pt: [f64; 2],
     /// The time budget, or the room in memory, ran out before the page was finished.
@@ -111,6 +111,17 @@ impl Renderer {
 
     /// Draws page `index` (from zero) with its longest side at `side` pixels.
     pub fn render(&mut self, index: usize, side: u32, deadline: Option<Instant>) -> Result<Rendered> {
+        self.render_as(index, side, deadline)
+    }
+
+    /// [`Renderer::render`], with the pixels of a large page in pieces that follow one another:
+    /// each thread paints in memory of its own, which the system gives sooner than it gives one
+    /// block to all of them. The same pixels, all of them painted when this returns.
+    pub fn render_in_pieces(&mut self, index: usize, side: u32, deadline: Option<Instant>) -> Result<Rendered<Pixels>> {
+        self.render_as(index, side, deadline)
+    }
+
+    fn render_as<P: Paper>(&mut self, index: usize, side: u32, deadline: Option<Instant>) -> Result<Rendered<P>> {
         if side == 0 || side > MAX_SIDE {
             return Err(Error::new("image side out of range"));
         }
@@ -142,7 +153,7 @@ impl Renderer {
         let (partial, canvas) = self.draw(&page, w, h, ctm, 1.0, deadline, if self.fine == Fine::Auto { Pass::Watched } else { Pass::Plain });
         let Painted { mut rgb, met, work, late } = {
             let _p = h1_core::prof!("page.rgb8");
-            canvas.into_rgb8_of(1)
+            canvas.into_rgb8_as::<P>(1)
         };
         let partial = partial || late;
         // Too many edges met for coverage to tell what the page asks for: again, finer.
@@ -163,7 +174,7 @@ impl Renderer {
             let big = ctm.then(&Matrix::scale(k as f64, k as f64));
             let (cut, canvas) = self.draw(&page, w * k, h * k, big, k as f64, until, Pass::Fine);
             if !cut {
-                let p = canvas.into_rgb8_of(k);
+                let p = canvas.into_rgb8_as::<P>(k);
                 if !p.late {
                     rgb = p.rgb;
                     fine = true;

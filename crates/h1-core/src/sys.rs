@@ -137,7 +137,26 @@ mod map {
         fn munmap(addr: *mut u8, len: usize) -> i32;
     }
     const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
     const MAP_PRIVATE: i32 = 2;
+    /// Memory of no file, by the number that each system gives it: `None` where it is not known here.
+    const MAP_ANON: Option<i32> = if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )) {
+        Some(0x1000)
+    } else if cfg!(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86", target_arch = "arm", target_arch = "riscv64")
+    )) {
+        Some(0x20)
+    } else {
+        None
+    };
 
     pub fn map(file: &std::fs::File, len: usize) -> Option<*const u8> {
         if len == 0 {
@@ -153,6 +172,17 @@ mod map {
         unsafe {
             munmap(ptr as *mut u8, len);
         }
+    }
+
+    /// `len` bytes of zeroed memory that are in no block of the allocator's, if the system gives them.
+    pub fn fresh(len: usize) -> Option<*mut u8> {
+        let anon = MAP_ANON?;
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: a private mapping of no file, wherever the system puts it; failure is reported as MAP_FAILED.
+        let p = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | anon, -1, 0) };
+        if p as usize == usize::MAX || p.is_null() { None } else { Some(p) }
     }
 }
 
@@ -538,6 +568,84 @@ impl<T: ?Sized> SharedMut<T> {
     }
 }
 
+/// Zeroed memory taken from the system for itself alone, that nothing has touched yet. Memory is
+/// given when it is first written to, a piece at a time, and threads that write first to parts of
+/// one large block wait for each other in the system while it is; those that write first to
+/// different ones of these do not.
+pub struct Fresh {
+    ptr: *mut u8,
+    len: usize,
+    /// It was mapped; otherwise it is a block of the allocator's.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    mapped: bool,
+}
+
+// SAFETY: the memory is this value's alone. What is written through `as_ptr` is for the writers
+// to keep apart, as with any buffer they share.
+unsafe impl Send for Fresh {}
+unsafe impl Sync for Fresh {}
+
+impl Fresh {
+    const ALIGN: usize = 64;
+
+    pub fn new(len: usize) -> Fresh {
+        if len == 0 {
+            return Fresh { ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(), len: 0, mapped: false };
+        }
+        #[cfg(unix)]
+        if let Some(ptr) = map::fresh(len) {
+            taken(len);
+            return Fresh { ptr, len, mapped: true };
+        }
+        let layout = Layout::from_size_align(len, Self::ALIGN).expect("a size that memory can have");
+        // SAFETY: the size is not zero.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Fresh { ptr, len, mapped: false }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Where it starts. Each byte is for one thread to write, and for none while [`Fresh::bytes`]
+    /// are being read.
+    #[inline]
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: `len` bytes that were zeroed when they were taken and live as long as this.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for Fresh {
+    fn drop(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        #[cfg(unix)]
+        if self.mapped {
+            map::unmap(self.ptr, self.len);
+            given_back(self.len);
+            return;
+        }
+        // SAFETY: the block and the layout it was allocated with.
+        unsafe { std::alloc::dealloc(self.ptr, Layout::from_size_align_unchecked(self.len, Self::ALIGN)) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,6 +661,22 @@ mod tests {
         // The most there has been is no less than what there is now.
         let after = most_resident().unwrap();
         assert!(after >= before && after > 48 << 20, "{before} then {after}");
+    }
+
+    #[test]
+    fn fresh_memory_is_zeroed_and_its_own() {
+        let a = Fresh::new(3 << 20);
+        let b = Fresh::new(100);
+        assert_eq!((a.len(), b.len()), (3 << 20, 100));
+        assert!(a.bytes().iter().all(|&v| v == 0) && b.bytes().iter().all(|&v| v == 0));
+        // SAFETY: nothing else reads or writes them meanwhile.
+        unsafe {
+            a.as_ptr().write_bytes(7, a.len());
+            b.as_ptr().write_bytes(9, b.len());
+        }
+        assert!(a.bytes().iter().all(|&v| v == 7) && b.bytes().iter().all(|&v| v == 9));
+        let none = Fresh::new(0);
+        assert!(none.is_empty() && none.bytes().is_empty());
     }
 
     #[test]

@@ -1,13 +1,15 @@
 //! Text: the text state, the showing operators and Type 3 glyphs.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use h1_core::geom::{IRect, Matrix};
 use h1_core::later::Later;
-use h1_core::object::{Dict, Name, Object};
+use h1_core::lexer::{is_regular, is_ws};
+use h1_core::object::{Dict, Name, ObjRef, Object};
 use h1_core::path::Path;
 use h1_core::raster::FillRule;
 use h1_core::stroke::{dashes_many, stroke_into, stroke_parts};
+use h1_core::sys::pool;
 use h1_font::{Font, Glyph, NO_GLYPH, PIECE};
 
 use super::{Cat, Interp, Res, Together, args, lod, num};
@@ -19,6 +21,56 @@ pub use sink::{Run, Shown, TextSink};
 
 /// Fonts kept from one page to the next.
 pub(super) const MAX_FONTS: usize = 2048;
+/// Fonts that are read at once, at most.
+const FONTS_ABREAST: usize = 32;
+/// Bytes of content up to which it is looked through for the fonts it sets before it is run.
+const FONTS_SOUGHT_IN: usize = 4 << 20;
+
+/// The names of the fonts that content sets, as they stand before `Tf`: the first few, each once, and
+/// none that is written with escapes. What looks like it inside a string is taken for it too, which
+/// costs no more than reading a font before it is known to be needed.
+pub(super) fn fonts_set(data: &[u8]) -> Vec<&[u8]> {
+    let mut names: Vec<&[u8]> = Vec::new();
+    let mut from = 0;
+    while let Some(p) = data[from..].iter().position(|&b| b == b'T') {
+        let t = from + p;
+        from = t + 1;
+        if data.get(t + 1) != Some(&b'f') || data.get(t + 2).is_some_and(|&b| is_regular(b)) {
+            continue;
+        }
+        // Back over the size, which is a number, to the name.
+        let mut e = t;
+        while e > 0 && is_ws(data[e - 1]) {
+            e -= 1;
+        }
+        let size = e;
+        while e > 0 && matches!(data[e - 1], b'0'..=b'9' | b'.' | b'-' | b'+') {
+            e -= 1;
+        }
+        if e == size || e == t || e == 0 || !is_ws(data[e - 1]) {
+            continue;
+        }
+        while e > 0 && is_ws(data[e - 1]) {
+            e -= 1;
+        }
+        let end = e;
+        while e > 0 && is_regular(data[e - 1]) {
+            e -= 1;
+        }
+        if e == end || e == 0 || data[e - 1] != b'/' {
+            continue;
+        }
+        let name = &data[e..end];
+        if name.contains(&b'#') || names.contains(&name) {
+            continue;
+        }
+        names.push(name);
+        if names.len() >= FONTS_ABREAST {
+            break;
+        }
+    }
+    names
+}
 
 /// Text parameters of the graphics state.
 #[derive(Clone)]
@@ -149,6 +201,7 @@ impl<'a> Interp<'a> {
             }
         }
         let o = self.doc.resolve(raw);
+        let _p = h1_core::prof!("font.load");
         let f = Arc::new(Font::load(self.doc, o.as_dict()?));
         if let Some(sink) = &mut self.sink {
             sink.learn(self.doc, o.as_dict()?, &f);
@@ -160,6 +213,49 @@ impl<'a> Interp<'a> {
             self.cache.fonts.insert(id, f.clone());
         }
         Some(f)
+    }
+
+    /// Reads the fonts that this content sets and that are not read yet, several at once. Each is
+    /// otherwise read when the content gets to it, one after the other, while the other threads have
+    /// nothing to do: a page of text spends most of its time there the first time it is drawn.
+    pub(super) fn fonts_ahead(&mut self, data: &[u8]) {
+        if data.len() > FONTS_SOUGHT_IN || self.sink.is_some() || pool().width() < 2 {
+            return;
+        }
+        let Some(res) = &self.res else { return };
+        let names = fonts_set(data);
+        if names.len() < 2 {
+            return;
+        }
+        let doc = self.doc;
+        let Some(fonts) = doc.key_dict(res, b"Font") else { return };
+        let mut ids: Vec<ObjRef> = Vec::new();
+        for name in names {
+            if let Some(id) = fonts.get(name).and_then(|o| o.as_ref())
+                && !self.cache.fonts.contains_key(&id)
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+        if ids.len() < 2 || self.cache.fonts.len() + ids.len() > MAX_FONTS {
+            return;
+        }
+        let _p = h1_core::prof!("fonts.ahead");
+        let read: Vec<OnceLock<Arc<Font>>> = ids.iter().map(|_| OnceLock::new()).collect();
+        pool().run(ids.len(), |i| {
+            let o = doc.resolve(&Object::Ref(ids[i]));
+            if let Some(d) = o.as_dict() {
+                let _ = read[i].set(Arc::new(Font::load(doc, d)));
+            }
+        });
+        for (id, f) in ids.into_iter().zip(read) {
+            if let Some(f) = f.into_inner() {
+                self.cache.fonts.insert(id, f);
+            }
+        }
+        // Reading them may take long and much room.
+        self.clock();
     }
 
     /// What text is drawn with when the content names no usable font.

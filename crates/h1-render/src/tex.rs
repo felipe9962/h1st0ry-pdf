@@ -2,6 +2,7 @@
 //! (textures in their own space, sampled through an affine map with a box
 //! filter) and device-space layers used as paint sources.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use h1_core::geom::{IRect, Matrix};
@@ -13,6 +14,8 @@ use crate::tape::{BAND_VALUES, PARTS_WORTH};
 /// The least alpha taken for opaque: sums of parts that make a whole fall short of it by their
 /// rounding, and no further.
 pub(crate) const OPAQUE: f32 = 1.0 - 1e-5;
+/// Texels of a table of sums that are worth a thread of their own.
+const SUMS_WORTH: usize = 1 << 15;
 
 /// A premultiplied RGBA texture stored as a summed-area table, so the mean
 /// over any axis-aligned box costs the same whatever its size. That is what
@@ -32,19 +35,49 @@ impl Tex {
     pub fn new(px: &[f32], w: usize, h: usize, periodic: bool) -> Tex {
         let sw = w + 1;
         let mut sat = vec![0.0f64; sw * (h + 1) * 4];
-        let opaque = w > 0 && h > 0 && px[..w * h * 4].chunks_exact(4).all(|p| p[3] >= OPAQUE);
-        for y in 0..h {
-            let mut acc = [0.0f64; 4];
-            for x in 0..w {
-                let s = &px[(y * w + x) * 4..][..4];
-                let up = (y * sw + x + 1) * 4;
-                let at = ((y + 1) * sw + x + 1) * 4;
-                for j in 0..4 {
-                    acc[j] += s[j] as f64;
-                    sat[at + j] = sat[up + j] + acc[j];
+        let px = &px[..w * h * 4];
+        let seen_through = AtomicBool::new(false);
+        // A sum is that of its row up to there and the sum above it. The rows are summed first, each
+        // by itself, and then every column takes on what is above it: the same additions of the same
+        // numbers as going through the texels in order, shared among the threads, to which a large
+        // table is mostly memory to bring in.
+        let rows = (SUMS_WORTH / w.max(1)).max(1);
+        let shared = SharedMut::new(&mut sat[..]);
+        pool().run(h.div_ceil(rows), |i| {
+            // SAFETY: the parts are disjoint ranges of rows, and each writes to its own rows only.
+            let sat = unsafe { shared.get() };
+            let mut opaque = true;
+            for y in i * rows..((i + 1) * rows).min(h) {
+                let mut acc = [0.0f64; 4];
+                let to = &mut sat[((y + 1) * sw + 1) * 4..][..w * 4];
+                for (s, t) in px[y * w * 4..][..w * 4].chunks_exact(4).zip(to.chunks_exact_mut(4)) {
+                    opaque &= s[3] >= OPAQUE;
+                    for j in 0..4 {
+                        acc[j] += s[j] as f64;
+                        t[j] = acc[j];
+                    }
                 }
             }
-        }
+            if !opaque {
+                seen_through.store(true, Ordering::Relaxed);
+            }
+        });
+        let parts = if w * h < 2 * SUMS_WORTH { 1 } else { pool().width().min(w / 64).max(1) };
+        let columns = w.div_ceil(parts).max(1);
+        pool().run(parts, |i| {
+            // SAFETY: the parts are disjoint ranges of columns, and each reads and writes its own
+            // columns only.
+            let sat = unsafe { shared.get() };
+            let (c0, c1) = ((1 + i * columns).min(sw), (1 + (i + 1) * columns).min(sw));
+            for y in 1..h {
+                let (above, below) = sat.split_at_mut((y + 1) * sw * 4);
+                let up = &above[(y * sw + c0) * 4..(y * sw + c1) * 4];
+                for (at, up) in below[c0 * 4..c1 * 4].iter_mut().zip(up) {
+                    *at += *up;
+                }
+            }
+        });
+        let opaque = w > 0 && h > 0 && !seen_through.into_inner();
         Tex { w, h, sat, periodic, opaque }
     }
 
@@ -449,6 +482,47 @@ impl Shader for LayerShader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The table of sums made texel by texel, in order.
+    fn sums_in_order(px: &[f32], w: usize, h: usize) -> (Vec<f64>, bool) {
+        let sw = w + 1;
+        let mut sat = vec![0.0f64; sw * (h + 1) * 4];
+        for y in 0..h {
+            let mut acc = [0.0f64; 4];
+            for x in 0..w {
+                for j in 0..4 {
+                    acc[j] += px[(y * w + x) * 4 + j] as f64;
+                    sat[((y + 1) * sw + x + 1) * 4 + j] = sat[(y * sw + x + 1) * 4 + j] + acc[j];
+                }
+            }
+        }
+        (sat, w > 0 && h > 0 && px[..w * h * 4].chunks_exact(4).all(|p| p[3] >= OPAQUE))
+    }
+
+    #[test]
+    fn the_sums_are_those_made_in_order() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        // Small ones, which one thread makes, and large ones that are shared out; one that is a
+        // single row and one that is a single column; none at all.
+        for (w, h, solid) in [(0, 0, false), (0, 5, false), (7, 0, false), (1, 1, true), (5, 3, false), (700, 1, true), (1, 900, false), (300, 400, true), (1031, 257, false), (64, 1100, true)] {
+            let mut px: Vec<f32> = (0..w * h * 4).map(|i| if solid && i % 4 == 3 { 1.0 } else { next() }).collect();
+            let tex = Tex::new(&px, w, h, false);
+            let (sat, opaque) = sums_in_order(&px, w, h);
+            assert!(tex.sat.iter().zip(&sat).all(|(a, b)| a.to_bits() == b.to_bits()) && tex.sat.len() == sat.len(), "{w}x{h}");
+            assert_eq!((tex.opaque, opaque), (solid, solid), "{w}x{h}");
+            // One texel that lets something through, the last of them, is enough.
+            if solid {
+                *px.last_mut().unwrap() = 0.5;
+                assert!(!Tex::new(&px, w, h, true).opaque, "{w}x{h}");
+            }
+        }
+    }
 
     #[test]
     fn what_a_layer_hides() {

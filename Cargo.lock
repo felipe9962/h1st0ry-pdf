@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "h1-brotli"
-version = "0.1.8"
+version = "0.1.9"
 
 [[package]]
 name = "h1-cff"
@@ -12,7 +12,7 @@ version = "0.1.0"
 
 [[package]]
 name = "h1-color"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "h1-core",
  "h1-ps",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "h1-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "h1-brotli",
  "h1-crypt",
@@ -36,7 +36,7 @@ version = "0.1.0"
 
 [[package]]
 name = "h1-font"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "h1-cff",
  "h1-core",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "h1-image"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "h1-color",
  "h1-core",
@@ -65,19 +65,19 @@ version = "0.1.0"
 
 [[package]]
 name = "h1-jpx"
-version = "0.1.8"
+version = "0.1.9"
 
 [[package]]
 name = "h1-mesh"
-version = "0.1.8"
+version = "0.1.9"
 
 [[package]]
 name = "h1-ps"
-version = "0.1.8"
+version = "0.1.9"
 
 [[package]]
 name = "h1-render"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "h1-color",
  "h1-core",
@@ -95,7 +95,7 @@ version = "0.1.0"
 
 [[package]]
 name = "h1-view"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "h1-core",
  "h1-render",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "h1st0ry"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "h1-core",
  "h1-render",

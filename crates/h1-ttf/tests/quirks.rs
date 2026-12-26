@@ -844,3 +844,69 @@ fn nested_composite_local_point_matching_and_repeat_i16_min() {
     assert_eq!(s4.ops[0], Op::M(-32768.0, -32768.0));
     assert_eq!(s4.ops[1], Op::L(-65536.0, -65536.0));
 }
+
+/// A glyph's numbers are counted from where the font says the glyph starts: the left side of its box less the
+/// room before it. A font that leaves an outline at other numbers has it moved there, and a glyph made of
+/// others takes its start from the one it names for that.
+#[test]
+fn a_glyph_is_drawn_from_where_the_font_says_it_starts() {
+    let tri = make_triangle_glyph();
+    // A glyph made of one other, moved ten units across, with the given flags beside those that say so.
+    let made_of = |part: u16, more: u16, left: i16| -> Vec<u8> {
+        let mut g = Vec::new();
+        g.extend_from_slice(&(-1i16).to_be_bytes());
+        for side in [left, 0, left + 100, 100] {
+            g.extend_from_slice(&side.to_be_bytes());
+        }
+        g.extend_from_slice(&(0x0002u16 | more).to_be_bytes());
+        g.extend_from_slice(&part.to_be_bytes());
+        g.extend_from_slice(&[10u8, 0u8]);
+        g
+    };
+    // 0: as most fonts have it. 1: thirty units of room the outline does not have. 2: made of 1 and taking
+    // its measures. 3: made of 1 with its own. 4: no room given at all. 5: made of itself and taking its own.
+    let glyphs = [tri.clone(), tri.clone(), made_of(1, 0x0200, 10), made_of(1, 0, 10), tri.clone(), made_of(5, 0x0200, 10)];
+    let mut glyf = Vec::new();
+    let mut offsets = vec![0];
+    for g in &glyphs {
+        glyf.extend_from_slice(g);
+        offsets.push(glyf.len());
+    }
+    let hmtx: Vec<u8> = [(500u16, 0i16), (500, 30), (500, 0), (500, 10)].iter().flat_map(|(w, room)| [w.to_be_bytes(), room.to_be_bytes()].concat()).collect();
+    let bytes = build_sfnt(
+        [0, 1, 0, 0],
+        &[
+            (*b"glyf", &glyf),
+            (*b"head", &make_head(1000, 0)),
+            (*b"hhea", &make_hhea(800, -200, 6)),
+            (*b"hmtx", &hmtx),
+            (*b"loca", &make_short_loca(&offsets)),
+            (*b"maxp", &make_maxp(6)),
+        ],
+    );
+    let f = Font::parse(&bytes, 0).unwrap();
+    let starts_at = |glyph: u16| {
+        let mut sink = Sink::default();
+        assert_eq!(f.outline(glyph, &mut sink), Ok(true), "glyph {glyph}");
+        assert_eq!(sink.ops.len(), 5, "glyph {glyph}");
+        match sink.ops[0] {
+            Op::M(x, y) => {
+                assert_eq!(sink.ops[1], Op::L(x + 100.0, y), "glyph {glyph}");
+                assert_eq!(sink.ops[2], Op::L(x + 50.0, y + 100.0), "glyph {glyph}");
+                (x, y)
+            }
+            _ => panic!("glyph {glyph} does not start with a move"),
+        }
+    };
+    assert_eq!(starts_at(0), (0.0, 0.0));
+    assert_eq!(starts_at(1), (30.0, 0.0));
+    // The part's own start, and not the part's start again on top of where the part was laid.
+    assert_eq!(starts_at(2), (40.0, 0.0));
+    assert_eq!(starts_at(3), (10.0, 0.0));
+    assert_eq!(starts_at(4), (0.0, 0.0));
+    // Nothing to draw, and no end to look for either.
+    let mut sink = Sink::default();
+    assert_eq!(f.outline(5, &mut sink), Ok(false));
+    assert_eq!(f.left_side_bearing(1), 30);
+    assert_eq!(f.left_side_bearing(4), 0);
+}

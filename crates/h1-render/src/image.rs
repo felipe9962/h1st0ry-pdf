@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use h1_core::geom::{IRect, Matrix, Rect};
 use h1_core::object::{Dict, Object, Stream};
@@ -23,6 +23,10 @@ const MAX_IMAGES: usize = 4096;
 const MAX_TEXELS: f64 = 4_194_304.0;
 /// A slant below this many pixels across the whole image counts as none.
 const UPRIGHT: f64 = 1e-3;
+/// Rows of the device that one thread puts the way the device runs at a time, of an image that is
+/// turned or mirrored, and the pixels below which one thread does all of them.
+const TURN_ROWS: usize = 32;
+const TURN_ALONE: usize = 1 << 16;
 
 /// A texture seen through an affine map; boxes are cut to the texture, so its border does not fade.
 struct TexView {
@@ -429,14 +433,38 @@ impl Interp<'_> {
         let mut data = pm.data;
         if turned || kx < 0.0 || ky < 0.0 {
             let mut out = vec![0.0f32; w * h * 4];
-            for y in 0..h {
-                let sy = if ky < 0.0 { h - 1 - y } else { y };
-                for x in 0..w {
-                    let sx = if kx < 0.0 { w - 1 - x } else { x };
-                    let from = if turned { (sx * pw + sy) * 4 } else { (sy * pw + sx) * 4 };
-                    out[(y * w + x) * 4..][..4].copy_from_slice(&data[from..from + 4]);
+            // A few rows of the device at a time, by whoever takes them. In an image that is turned
+            // they are columns of it, and a few together are read in the order the pixels lie.
+            let lot = if w * h < TURN_ALONE { h } else { TURN_ROWS };
+            let lots: Vec<Mutex<Option<&mut [f32]>>> = out.chunks_mut(lot * w * 4).map(|c| Mutex::new(Some(c))).collect();
+            let from = &data;
+            h1_core::sys::pool().run(lots.len(), |i| {
+                let Some(rows) = lots[i].lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+                let (y0, n) = (i * lot, rows.len() / (w * 4));
+                let row_of = |y: usize| if ky < 0.0 { h - 1 - y } else { y };
+                if turned {
+                    for x in 0..w {
+                        let sx = if kx < 0.0 { w - 1 - x } else { x };
+                        for j in 0..n {
+                            let at = (sx * pw + row_of(y0 + j)) * 4;
+                            rows[(j * w + x) * 4..][..4].copy_from_slice(&from[at..at + 4]);
+                        }
+                    }
+                } else {
+                    for j in 0..n {
+                        let src = &from[row_of(y0 + j) * pw * 4..][..w * 4];
+                        let dst = &mut rows[j * w * 4..][..w * 4];
+                        if kx < 0.0 {
+                            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4).rev()) {
+                                d.copy_from_slice(s);
+                            }
+                        } else {
+                            dst.copy_from_slice(src);
+                        }
+                    }
                 }
-            }
+            });
+            drop(lots);
             data = out;
         }
         let _ = ph;

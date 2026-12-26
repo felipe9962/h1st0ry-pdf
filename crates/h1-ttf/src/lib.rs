@@ -330,11 +330,53 @@ impl<'a> Font<'a> {
         let (Some(glyf), Some(loca)) = (self.glyf, self.loca) else {
             return Err(Error::NoGlyfTable);
         };
-        let plain = glyf::collect(glyf, loca, self.loca_format, self.num_glyphs, glyph);
+        let mut plain = glyf::collect(glyf, loca, self.loca_format, self.num_glyphs, glyph);
         // A glyph made of others that says with a program how they go together is drawn the program's way
         // when that is another glyph than the one its record lays.
         let fitted = if plain.programmed { fit::fitted(self, glyf, loca, glyph, &plain) } else { None };
+        if fitted.is_none() {
+            let start = f64::from(self.start(glyf, loca, glyph));
+            if start != 0.0 {
+                for point in &mut plain.points {
+                    point.x -= start;
+                }
+            }
+        }
         Ok(glyf::emit_outline(fitted.as_ref().unwrap_or(&plain), sink))
+    }
+
+    /// Where a glyph starts across, in the units of its outline, going by its own record alone: the left
+    /// side of the box the font gives it, less the room the font leaves before it. Zero where the font does
+    /// not give both.
+    pub(crate) fn own_start(&self, glyph: u16, record: Option<&[u8]>) -> i32 {
+        let side = record.filter(|record| read_i16(record, 0).is_some_and(|contours| contours != 0)).and_then(|record| read_i16(record, 2));
+        match (side, self.bearing(glyph)) {
+            (Some(side), Some(room)) => i32::from(side) - i32::from(room),
+            _ => 0,
+        }
+    }
+
+    /// Where a glyph starts across, in the units of its outline.
+    ///
+    /// The numbers of an outline are counted from the glyph's start, and in a font made with care that is
+    /// where its numbers are zero. A font cut down without it may leave an outline at other numbers than
+    /// the box and the room before it say, and then the box and the room are the ones to believe: it is
+    /// by them that the font was laid out, and the outline is moved to start where they say. A glyph made
+    /// of others may take its start from one of them, the last that says so.
+    fn start(&self, glyf: &[u8], loca: &[u8], glyph: u16) -> i32 {
+        let mut glyph = glyph;
+        for _ in 0..glyf::MAX_COMPOSITE_DEPTH {
+            let record = glyf::glyph_slice(glyf, loca, self.loca_format, self.num_glyphs, glyph);
+            let made_of_others = record.is_some_and(|record| read_i16(record, 0).is_some_and(|contours| contours < 0));
+            let lender = record
+                .filter(|_| made_of_others)
+                .and_then(|record| glyf::Parts::new(record).take(glyf::MAX_COMPOSITE_COMPONENTS).filter(|part| part.flags & glyf::USE_MY_METRICS != 0).last());
+            match lender {
+                Some(part) if part.glyph != glyph => glyph = part.glyph,
+                _ => return self.own_start(glyph, record),
+            }
+        }
+        0
     }
 
     /// The font's programs, after the two that run before any glyph's.
@@ -379,30 +421,27 @@ impl<'a> Font<'a> {
 
     /// Left side bearing from `hmtx`.
     pub fn left_side_bearing(&self, glyph: u16) -> i16 {
-        let Some(hmtx) = self.hmtx else {
-            return 0;
-        };
+        self.bearing(glyph).unwrap_or(0)
+    }
+
+    /// The left side bearing `hmtx` holds for a glyph, where it holds one.
+    fn bearing(&self, glyph: u16) -> Option<i16> {
+        let hmtx = self.hmtx?;
         if self.num_glyphs > 0 && glyph >= self.num_glyphs {
-            return 0;
+            return None;
         }
         let g = usize::from(glyph);
         let avail = self.num_hmetrics.min(hmtx.len() / 4);
         if avail == 0 {
-            return 0;
+            return None;
         }
         if g < avail {
-            read_i16(hmtx, g * 4 + 2).unwrap_or(0)
+            read_i16(hmtx, g * 4 + 2)
         } else if g >= self.num_hmetrics {
-            let Some(off) = self
-                .num_hmetrics
-                .checked_mul(4)
-                .and_then(|base| (g - self.num_hmetrics).checked_mul(2)?.checked_add(base))
-            else {
-                return 0;
-            };
-            read_i16(hmtx, off).unwrap_or(0)
+            let off = self.num_hmetrics.checked_mul(4).and_then(|base| (g - self.num_hmetrics).checked_mul(2)?.checked_add(base))?;
+            read_i16(hmtx, off)
         } else {
-            0
+            None
         }
     }
 

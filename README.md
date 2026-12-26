@@ -80,7 +80,9 @@ Pruebas: `cargo test --release --workspace`.
   vecinas.
 - **Fuentes**: Type 1, CFF, TrueType, OpenType, Type 0 con CMaps predefinidos e incrustados, Type 3.
   Las 14 estándar sin incrustar se dibujan con TeX Gyre y Liberation, que van dentro del binario; las
-  demás que el documento no trae, con la fuente de ese nombre si está instalada en el sistema.
+  demás que el documento no trae, con la fuente de ese nombre si está instalada en el sistema. Un glifo
+  TrueType se dibuja desde donde su fuente dice que empieza, y un código para el que una fuente
+  TrueType incrustada no tiene glifo dibuja el primero de la fuente.
 - **Color**: DeviceGray, RGB y CMYK, CalGray, CalRGB, Lab, ICCBased (los perfiles de matriz y
   curvas, RGB y de grises, se aplican; los de tablas van por su alternativa), Indexed, Separation y
   DeviceN; funciones de tipo 0, 2, 3 y 4 (las PostScript se compilan a un núcleo vectorial, con AVX2
@@ -116,7 +118,25 @@ Algunas ideas del motor:
   mientras se dibuja, venga como venga: en un flujo Deflate enorme (que además se descomprime a
   trozos), en miles de flujos pequeños, sin comprimir, con más filtros encima, dentro de un
   formulario o de un grupo de transparencia. Dónde se corta cada trozo no depende de qué hilo llegue
-  antes: la misma página da los mismos píxeles cada vez.
+  antes: la misma página da los mismos píxeles cada vez. Las fuentes que nombra el contenido de una
+  página se leen a la vez, entre todos los núcleos, antes de ejecutarlo, y un perfil de color que el
+  documento nombra en cada página y en cada imagen se lee una vez.
+- **Las imágenes, entre todos los núcleos y al tamaño al que se ven.** Lo que hay en un JPEG entre dos
+  marcas de reinicio no depende de lo demás, así que cada tramo lo lee un hilo; y mientras se lee un
+  lote de filas, el anterior se pasa a muestras y el de antes a píxeles, de modo que el JPEG sin
+  marcas, que solo puede leer un hilo, tampoco tiene a los demás esperando. Sale lo mismo, byte a
+  byte, que leyéndolo en orden, también de un fichero estropeado. Cuando la imagen se va a ver a la
+  mitad de su tamaño o menos se le pide a su descodificador a la mitad, a un cuarto o a un octavo,
+  mientras quede una muestra por píxel: es la imagen hecha con las frecuencias bajas de cada bloque,
+  sin el detalle que no se iba a ver, y una fracción del trabajo. Lo que queda por reducir se reduce
+  con la media exacta por áreas, también cuando la imagen y su máscara van en rejillas distintas. Las
+  imágenes giradas o en espejo las colocan entre todos los hilos, unas filas cada uno, y las máscaras
+  suaves se hacen igual.
+- **La página, en bloques de memoria aparte.** Una página grande no se pinta en un solo bloque que
+  todos los hilos tocan: cada hilo escribe sus filas en bloques suyos, y la página se entrega en
+  trozos que van uno detrás de otro y que juntos son, byte a byte, la página en un solo bloque. Cuando
+  se para el reloj de la página todos los hilos han acabado y todos sus bytes están hechos; después
+  solo se escriben en el fichero.
 - **El contenido se lee a bloques, no carácter a carácter.** Un primer paso vectorial (AVX2 en
   x86-64, NEON en ARM64) marca dónde empieza cada palabra de un bloque entero; el segundo lee cada
   número de una vez y busca cada operador en una tabla. Lo que no es corriente (cadenas con escapes,
@@ -214,10 +234,10 @@ sorteo:
 |---|---|
 | Monstruos | las 16 sesiones dentro del límite, con sus testigos y sus figuras sueltas |
 | Conformidad | 99 de 99 |
-| Estabilidad | los 127 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
+| Estabilidad | los 142 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
 | Páginas corrientes | 320 de 320 |
-| PDFs reales (pdf.js, 813 páginas con consenso) | 810 como MuPDF y Poppler, los dos jueces que hay en esta máquina (la arena, con sus cuatro, da por buenas las 813) |
-| PDFs de internet (2432 páginas con consenso) | las 2432 salen como en la versión anterior, a la que la arena dio todas por buenas |
+| PDFs reales (pdf.js) | 790 de las 795 páginas que aquí juzgan MuPDF y Poppler, los dos jueces que hay en esta máquina (la arena, con sus cuatro, dio por buenas a la versión anterior todas menos una, que ahora se dibuja) |
+| PDFs de internet (2432 páginas con consenso) | las 2432 salen como en la versión anterior, sin un bloque distinto, y a esa la arena le dio todas por buenas |
 | ARM64 (binario estático bajo QEMU) | los mismos píxeles que en x86-64 en 19 páginas de los monstruos, la gigante entre ellas, sin el segundo pase |
 
 Las notas de verdad son las que mida la arena en su máquina y con su semilla.

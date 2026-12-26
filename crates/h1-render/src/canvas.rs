@@ -18,7 +18,7 @@ use h1_core::sys::{SharedMut, pool};
 pub use crate::clip::Clip;
 use crate::clip::{ClipNode, ClipWork, Marks};
 use crate::seam::{Edge, Seams};
-use crate::tape::{BAND_VALUES, Dab, PARTS_WORTH, Painted, Tape};
+use crate::tape::{BAND_VALUES, Dab, PARTS_WORTH, Painted, Paper, Tape};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Blend {
@@ -281,6 +281,35 @@ pub trait Shader: Send + Sync {
     fn light(&self) -> bool {
         false
     }
+
+    /// The colour it gives every pixel there is, opaque, if it is one alone.
+    fn flat(&self) -> Option<[f32; 3]> {
+        None
+    }
+}
+
+/// One colour everywhere, as paint that can wait.
+pub(crate) struct Flat(pub [f32; 3]);
+
+impl Shader for Flat {
+    fn row(&self, _y: i32, _x0: i32, out: &mut [f32]) {
+        let c = self.0;
+        for o in out.chunks_exact_mut(4) {
+            o.copy_from_slice(&[c[0], c[1], c[2], 1.0]);
+        }
+    }
+
+    fn hides(&self, _r: IRect) -> bool {
+        true
+    }
+
+    fn light(&self) -> bool {
+        true
+    }
+
+    fn flat(&self) -> Option<[f32; 3]> {
+        Some(self.0)
+    }
 }
 
 /// A fill that waits to be painted: `shader` on the pixels of `cov` that are in `lim`, laid the
@@ -290,6 +319,8 @@ pub(crate) struct Listed {
     pub lim: IRect,
     pub shader: Arc<dyn Shader>,
     pub alpha: f32,
+    /// The soft mask it is painted through, if there is one.
+    pub smask: Option<Arc<SoftMask>>,
 }
 
 /// The fills that a canvas puts off, at most: a list longer than this is no lighter to keep than
@@ -299,6 +330,16 @@ const LISTED_MOST: usize = 16;
 pub enum Source<'a> {
     Solid([f32; 3]),
     Shader(&'a Arc<dyn Shader>),
+}
+
+impl<'a> Source<'a> {
+    /// What a shader paints with: a plain colour, where it is of one alone.
+    pub fn of(sh: &'a Arc<dyn Shader>) -> Source<'a> {
+        match sh.flat() {
+            Some(c) => Source::Solid(c),
+            None => Source::Shader(sh),
+        }
+    }
 }
 
 /// Row `y` of a shader from `x0` on, into `out`: by [`Shader::show`] where it can, which is told
@@ -673,12 +714,37 @@ impl Canvas {
         let l = &mut self.layers[0];
         l.px = vec![0.0; l.w * l.rect.height().max(0) as usize * 4];
         for f in &fills {
-            self.fill_with_cov(&f.cov, f.lim, None, &Paint { src: Source::Shader(&f.shader), alpha: f.alpha, blend: Blend::Normal, smask: None });
+            self.fill_with_cov(&f.cov, f.lim, None, &Paint { src: Source::Shader(&f.shader), alpha: f.alpha, blend: Blend::Normal, smask: f.smask.as_ref() });
+        }
+    }
+
+    /// Whether painting with `p` is put off: the canvas still does that, and the paint can wait. A
+    /// plain colour is painted as soon now as later, unless it goes through a soft mask.
+    fn puts_off(&self, p: &Paint<'_>) -> bool {
+        self.listing.as_ref().is_some_and(|l| l.len() < LISTED_MOST)
+            && p.blend == Blend::Normal
+            && match p.src {
+                Source::Shader(sh) => sh.light(),
+                Source::Solid(_) => p.smask.is_some(),
+            }
+    }
+
+    /// Puts off painting `cov`, within `lim`, with `p` (see [`Canvas::puts_off`]).
+    fn put_off(&mut self, cov: Arc<Cov>, lim: IRect, p: &Paint<'_>) {
+        if p.alpha <= 0.0 || cov.is_empty() {
+            return;
+        }
+        let shader: Arc<dyn Shader> = match p.src {
+            Source::Shader(sh) => sh.clone(),
+            Source::Solid(c) => Arc::new(Flat(c)),
+        };
+        if let Some(list) = &mut self.listing {
+            list.push(Listed { cov, lim, shader, alpha: p.alpha, smask: p.smask.cloned() });
         }
     }
 
     /// Evaluates `clip` over `lim` on a direct (non-taping) canvas, caching the last mask.
-    fn resolve_clip(&mut self, clip: &Clip, lim: IRect) -> Option<Arc<Cov>> {
+    pub(crate) fn resolve_clip(&mut self, clip: &Clip, lim: IRect) -> Option<Arc<Cov>> {
         let node = clip.mask.as_ref()?;
         let lim = lim.intersect(&clip.rect);
         if lim.is_empty() {
@@ -861,6 +927,23 @@ impl Canvas {
 
     /// Paints a mask through the clip.
     pub fn fill_mask(&mut self, m: Mask, clip: &Clip, p: &Paint<'_>) {
+        let m = match m {
+            // Paint that can wait does, on a canvas that puts it off: neither a colour for each
+            // pixel nor one that goes through a soft mask has to do with the edges of other
+            // shapes, and what is painted of them later is what [`Canvas::fill`] paints now.
+            Mask::Cov(c) | Mask::Lone(c) if self.puts_off(p) => {
+                let lim = self.rect().intersect(&clip.rect);
+                if !lim.is_empty() && !c.is_empty() {
+                    let c = match self.resolve_clip(clip, lim) {
+                        None => c,
+                        Some(through) => Cov::intersect_exact(&c, &through),
+                    };
+                    self.put_off(Arc::new(c), lim, p);
+                }
+                return;
+            }
+            m => m,
+        };
         match (&mut self.tape, m) {
             (Some(t), Mask::Cov(c) | Mask::Lone(c)) => t.fill(Arc::new(c), clip, p),
             (Some(t), Mask::Shape(s)) => t.shape(s, clip, p),
@@ -1168,19 +1251,9 @@ impl Canvas {
         }
         // Paint that can wait does, on a canvas that puts it off: laid the usual way on a bottom
         // layer, which is what there is while this holds, it is painted later as it would be now.
-        if let Source::Shader(sh) = p.src
-            && self.listing.as_ref().is_some_and(|l| l.len() < LISTED_MOST)
-            && sh.light()
-            && p.blend == Blend::Normal
-            && p.smask.is_none()
-        {
-            if p.alpha > 0.0 {
-                let cov = self.resolve_clip(clip, lim).unwrap_or_else(|| Arc::new(Cov::rect(lim)));
-                if let (false, Some(list)) = (cov.is_empty(), &mut self.listing) {
-                    list.push(Listed { cov, lim, shader: sh.clone(), alpha: p.alpha });
-                }
-            }
-            return;
+        if self.puts_off(p) {
+            let cov = self.resolve_clip(clip, lim).unwrap_or_else(|| Arc::new(Cov::rect(lim)));
+            return self.put_off(cov, lim, p);
         }
         self.settle();
         match self.resolve_clip(clip, lim) {
@@ -1418,11 +1491,16 @@ impl Canvas {
 
     /// The page as 8-bit RGB, each pixel the mean of `k × k` of the canvas, and what its tape has
     /// to tell.
-    pub fn into_rgb8_of(mut self, k: usize) -> Painted {
+    pub fn into_rgb8_of(self, k: usize) -> Painted {
+        self.into_rgb8_as(k)
+    }
+
+    /// [`Canvas::into_rgb8_of`], with the page on the paper that is asked for.
+    pub fn into_rgb8_as<P: Paper>(mut self, k: usize) -> Painted<P> {
         self.settle();
         match self.tape.take() {
-            Some(t) => t.finish_of(k),
-            None => Painted { rgb: self.into_rgb8(), met: 0, work: 0, late: false },
+            Some(t) => t.finish_as(k),
+            None => Painted { rgb: P::whole(self.into_rgb8()), met: 0, work: 0, late: false },
         }
     }
 

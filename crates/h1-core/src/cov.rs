@@ -864,6 +864,28 @@ impl Cov {
         out
     }
 
+    /// [`Cov::intersect`] with every product kept as it is, however small: what painting `a`
+    /// through `b` row by row lays, to the last bit.
+    pub fn intersect_exact(a: &Cov, b: &Cov) -> Cov {
+        let y0 = a.y0.max(b.y0);
+        let y1 = a.y1().min(b.y1());
+        let mut out = Cov::new(y0);
+        let mut tmp = Vec::new();
+        for y in y0..y1 {
+            let (ra, rb) = (a.row(y), b.row(y));
+            if !ra.is_empty() && !rb.is_empty() {
+                let o = &mut out;
+                Cov::intersect_row(a, ra, b, rb, &mut tmp, &mut |x0, x1, s| match s {
+                    Span::Solid => o.push_solid(x0, x1),
+                    Span::Aa(v) => v.iter().enumerate().for_each(|(i, &v)| o.push_px(x0 + i as i32, v)),
+                });
+            }
+            out.end_row();
+        }
+        out.trim();
+        out
+    }
+
     /// The product of two masks over rows `y0..y1` alone, with every row kept, empty or not: what
     /// is made so of one stretch of rows after another goes together with [`Cov::append`].
     pub fn intersect_rows(a: &Cov, b: &Cov, y0: i32, y1: i32) -> Cov {

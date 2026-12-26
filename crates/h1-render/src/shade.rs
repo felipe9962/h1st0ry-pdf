@@ -173,11 +173,13 @@ impl Shading {
         match &self.kind {
             Kind::Axial { coords, extend } => {
                 let inv = m.invert()?;
-                Some(Arc::new(Gradient { sh: self.clone(), inv, lut: recent.lut(self), radial: None, axial: *coords, extend: *extend, background }))
+                let (lut, one) = recent.lut_told(self);
+                Some(Arc::new(Gradient { sh: self.clone(), inv, lut, one, radial: None, axial: *coords, extend: *extend, background }))
             }
             Kind::Radial { coords, extend } => {
                 let inv = m.invert()?;
-                Some(Arc::new(Gradient { sh: self.clone(), inv, lut: recent.lut(self), radial: Some(*coords), axial: [0.0; 4], extend: *extend, background }))
+                let (lut, one) = recent.lut_told(self);
+                Some(Arc::new(Gradient { sh: self.clone(), inv, lut, one, radial: Some(*coords), axial: [0.0; 4], extend: *extend, background }))
             }
             Kind::Function { domain, matrix } => {
                 let inv = matrix.then(m).invert()?;
@@ -313,7 +315,7 @@ impl Shading {
 /// Shadings painted a short while ago: the same one is often painted again, whole or in pieces.
 #[derive(Default)]
 pub struct Recent {
-    luts: VecDeque<(Arc<Shading>, Arc<[[f32; 3]]>)>,
+    luts: VecDeque<(Arc<Shading>, Arc<[[f32; 3]]>, bool)>,
     meshes: VecDeque<(Arc<Shading>, Matrix, Arc<Mesh>)>,
     shaders: VecDeque<(Arc<Shading>, Matrix, IRect, bool, Arc<dyn Shader>)>,
 }
@@ -349,13 +351,19 @@ impl Recent {
     }
 
     fn lut(&mut self, s: &Arc<Shading>) -> Arc<[[f32; 3]]> {
-        if let Some((_, lut)) = self.luts.iter().find(|(of, _)| Arc::ptr_eq(of, s)) {
-            return lut.clone();
+        self.lut_told(s).0
+    }
+
+    /// The table of colours of a shading, and whether they are all the one colour.
+    fn lut_told(&mut self, s: &Arc<Shading>) -> (Arc<[[f32; 3]]>, bool) {
+        if let Some((_, lut, one)) = self.luts.iter().find(|(of, ..)| Arc::ptr_eq(of, s)) {
+            return (lut.clone(), *one);
         }
         let lut = s.lut();
-        self.luts.push_back((s.clone(), lut.clone()));
-        keep_few(&mut self.luts, |(_, l)| std::mem::size_of_val(&**l));
-        lut
+        let one = lut.iter().all(|c| *c == lut[0] && c.iter().all(|v| v.is_finite()));
+        self.luts.push_back((s.clone(), lut.clone(), one));
+        keep_few(&mut self.luts, |(_, l, _)| std::mem::size_of_val(&**l));
+        (lut, one)
     }
 
     fn mesh(&mut self, s: &Arc<Shading>, m: &Matrix, decode: impl FnOnce() -> Option<Mesh>) -> Option<Arc<Mesh>> {
@@ -384,6 +392,8 @@ struct Gradient {
     /// Device space to shading space.
     inv: Matrix,
     lut: Arc<[[f32; 3]]>,
+    /// Whether the colours of the table are all the one colour.
+    one: bool,
     radial: Option<[f64; 6]>,
     axial: [f64; 4],
     extend: [bool; 2],
@@ -391,6 +401,28 @@ struct Gradient {
 }
 
 impl Gradient {
+    /// Whether it paints every point of the plane: one between two lines that goes on beyond both,
+    /// or one between two circles, one inside the other, that does.
+    fn everywhere(&self) -> bool {
+        if self.extend != [true, true] || self.sh.bbox.is_some() || !self.inv.is_finite() {
+            return false;
+        }
+        match &self.radial {
+            None => {
+                let [x0, y0, x1, y1] = self.axial;
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                dx * dx + dy * dy > 0.0 && [x0, y0, x1, y1].iter().all(|v| v.is_finite())
+            }
+            Some(c) => {
+                let [x0, y0, r0, x1, y1, r1] = *c;
+                let (dx, dy, dr) = (x1 - x0, y1 - y0, r1 - r0);
+                // Well inside: where the circles all but touch, the one through a point is found
+                // with too little to spare.
+                c.iter().all(|v| v.is_finite()) && r0 >= 0.0 && r1 >= 0.0 && dx * dx + dy * dy < 0.98 * dr * dr
+            }
+        }
+    }
+
     /// Position along the gradient (0 at the start, 1 at the end), or `None`
     /// where the shading does not paint.
     #[inline]
@@ -460,6 +492,15 @@ impl Shader for Gradient {
         let (dx, dy) = (x1 - x0, y1 - y0);
         let all = self.radial.is_none() && self.extend == [true, true] && self.sh.bbox.is_none() && dx * dx + dy * dy > 0.0 && [x0, y0, x1, y1].iter().all(|v| v.is_finite());
         (all || self.background.is_some()) && self.inv.is_finite()
+    }
+
+    /// The pixels are made as they are asked for, from a table of colours that it keeps.
+    fn light(&self) -> bool {
+        true
+    }
+
+    fn flat(&self) -> Option<[f32; 3]> {
+        (self.one && self.everywhere()).then(|| self.lut[0])
     }
 
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {

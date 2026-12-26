@@ -174,3 +174,62 @@ fn images() {
     assert_eq!(p.run(&["dibujar", "a.pdf", "-o", "w.gif"]).status.code(), Some(2));
     assert!(!p.0.join("w.gif").exists());
 }
+
+/// A zlib stream of stored blocks.
+fn stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let n = data.chunks(65535).len();
+    for (i, c) in data.chunks(65535).enumerate() {
+        out.push((i + 1 == n) as u8);
+        out.extend((c.len() as u16).to_le_bytes());
+        out.extend((!(c.len() as u16)).to_le_bytes());
+        out.extend(c);
+    }
+    out.extend([0; 4]);
+    out
+}
+
+/// A picture whose data went through its codec and then through Flate says nothing of how many bytes
+/// come out of the Flate, only that they cannot be more than 1032 times what goes in. Asking for that
+/// much room was asking for hundreds of megabytes for a picture of some hundreds of kilobytes.
+#[test]
+fn a_picture_packed_twice_asks_for_little() {
+    let p = Place::new("twice");
+    let mut inner = vec![0xff, 0xd8];
+    inner.extend((0..300_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8));
+    let data = stored(&inner);
+    let mut pdf = b"%PDF-1.6\n".to_vec();
+    let mut add = |n: usize, head: &str, body: &[u8]| {
+        pdf.extend(format!("{n} 0 obj{head}").bytes());
+        if !body.is_empty() {
+            pdf.extend(b"stream\n");
+            pdf.extend(body);
+            pdf.extend(b"\nendstream");
+        }
+        pdf.extend(b"endobj\n");
+    };
+    add(1, "<</Type/Catalog/Pages 2 0 R>>", b"");
+    add(2, "<</Type/Pages/Kids[3 0 R]/Count 1>>", b"");
+    add(3, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Resources<</XObject<</I 5 0 R>>>>/Contents 4 0 R>>", b"");
+    let content = b"q 180 0 0 180 10 10 cm /I Do Q 0 0 1 rg 20 20 50 50 re f";
+    add(4, &format!("<</Length {}>>", content.len()), content);
+    let head = format!("<</Type/XObject/Subtype/Image/Width 640/Height 480/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter[/FlateDecode/DCTDecode]/Length {}>>", data.len());
+    add(5, &head, &data);
+    pdf.extend(b"trailer<</Root 1 0 R>>\n%%EOF");
+    std::fs::write(p.0.join("twice.pdf"), pdf).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_h1st0ry"))
+        .args(["twice.pdf", "300", "t", "1"])
+        .env("H1ST0RY_TRAZA", "1")
+        .current_dir(&p.0)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    let mb: usize = said.split("memoria ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{said}"));
+    assert!(mb < 16, "{mb} MB of large blocks at once for a picture of 300 kB: {said}");
+    // The page is still drawn: the square that comes after the picture is there.
+    let ppm = p.file("t_p1.ppm");
+    let at = ppm.len() - 300 * 3 * 60 + 60 * 3;
+    assert_eq!(ppm[at..at + 3], [0, 0, 255]);
+}

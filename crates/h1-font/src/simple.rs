@@ -28,6 +28,9 @@ pub fn load(src: &Source, program: Option<&Program>, substitute: &Substitute) ->
     let mut out = Vec::with_capacity(256);
     if let Some(p) = program {
         let glyphs = embedded_glyphs(p, &encoding, src, to_unicode.as_ref());
+        // A TrueType font keeps its first glyph for the codes it has no glyph for, often a box, and that is
+        // what such a code draws: whoever reads the page is meant to see that something is missing there.
+        let lost = (matches!(p.outlines, Outlines::Glyf) && p.outline(0).is_some()).then_some(0);
         for (code, own) in (0..=255u8).zip(glyphs) {
             let width = match widths.values.get(usize::from(code)).copied().flatten() {
                 Some(w) => w / 1000.0,
@@ -38,7 +41,7 @@ pub fn load(src: &Source, program: Option<&Program>, substitute: &Substitute) ->
                     .or_else(|| p.advance(0))
                     .unwrap_or(0.0),
             };
-            out.push(glyph(code, own.map_or(NO_GLYPH, |g| faces::handle(OWN, g)), width, 1.0));
+            out.push(glyph(code, own.or(lost).map_or(NO_GLYPH, |g| faces::handle(OWN, g)), width, 1.0));
         }
         return out;
     }

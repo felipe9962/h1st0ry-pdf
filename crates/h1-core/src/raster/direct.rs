@@ -167,19 +167,26 @@ pub(super) fn glide(cx: &Ctx, ws: &mut Scratch, y: f64) -> Option<f64> {
     let mut brush = Brush::new(cx, acc, out);
     let mut wind = 0;
     let mut same = f64::INFINITY;
-    // The last cut.
-    let (mut xt, mut xb, mut lo, mut hi) = (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    // The last cut: none reaches further right than it does.
+    let mut last: Option<Cut> = None;
     live_tmp.clear();
     live_tmp.reserve(live.len());
     for l in live.iter() {
         let mut l = *l;
         let (s, vertical) = l.cut(pts, y, yn);
         same = lesser(same, vertical);
-        if s.lo < hi && !(xt <= s.xt + TOUCH && xb <= s.xb + TOUCH && lo <= s.lo + TOUCH && hi <= s.hi + TOUCH) {
-            brush.abandon();
-            return None;
+        if let Some(a) = &last
+            && s.lo < a.hi
+        {
+            // In order at both ends of the row, and reaching no less far either way. Two that
+            // bend in the row may be so and cross twice in between: those are looked at all along.
+            let ordered = a.xt <= s.xt + TOUCH && a.xb <= s.xb + TOUCH && a.lo <= s.lo + TOUCH && a.hi <= s.hi + TOUCH;
+            if !(ordered && (a.straight() && s.straight() || apart(pts, a, &s))) {
+                brush.abandon();
+                return None;
+            }
         }
-        (xt, xb, lo, hi) = (s.xt, s.xb, s.lo, s.hi);
+        last = Some(s);
         live_tmp.push(l);
         let i0 = wind & mask != 0;
         wind += s.dir();
@@ -261,8 +268,8 @@ impl Winds {
     }
 }
 
-/// x of a cut at height `y`.
-fn cut_x(pts: &[[f64; 2]], c: &Cut, y: f64) -> f64 {
+/// x of a cut where it comes down to the height `y`, which is below its top.
+fn x_above(pts: &[[f64; 2]], c: &Cut, y: f64) -> f64 {
     if c.straight() {
         return c.xt + (y - c.t) * c.slope;
     }
@@ -273,12 +280,27 @@ fn cut_x(pts: &[[f64; 2]], c: &Cut, y: f64) -> f64 {
     x_at(p, q, y)
 }
 
+/// x of a cut where it goes on down from the height `y`, which is above its bottom. That is not
+/// where it comes down to that height if it runs level there.
+fn x_below(pts: &[[f64; 2]], c: &Cut, y: f64) -> f64 {
+    if c.straight() {
+        return c.xt + (y - c.t) * c.slope;
+    }
+    let v = c.inner(pts);
+    let k = v.partition_point(|p| p[1] <= y);
+    let p = if k == 0 { [c.xt, c.t] } else { v[k - 1] };
+    let q = if k == v.len() { [c.xb, c.b] } else { v[k] };
+    x_at(p, q, y)
+}
+
 /// Whether `a` lies to the left of `c` wherever both exist.
 fn apart(pts: &[[f64; 2]], a: &Cut, c: &Cut) -> bool {
     let (t, b) = (greater(a.t, c.t), lesser(a.b, c.b));
-    let below = |y: f64| cut_x(pts, a, y) <= cut_x(pts, c, y) + TOUCH;
-    // Both are straight between consecutive vertices of either.
-    below(t) && below(b) && [a, c].iter().all(|s| s.inner(pts).iter().all(|v| v[1] <= t || v[1] >= b || below(v[1])))
+    let above = |y: f64| x_above(pts, a, y) <= x_above(pts, c, y) + TOUCH;
+    let below = |y: f64| x_below(pts, a, y) <= x_below(pts, c, y) + TOUCH;
+    // Both are straight between consecutive vertices of either, and at a vertex either may run
+    // level: there it is looked at on both sides.
+    below(t) && above(b) && [a, c].iter().all(|s| s.inner(pts).iter().all(|v| v[1] <= t || v[1] >= b || above(v[1]) && below(v[1])))
 }
 
 /// Paints the row from its cuts in one pass from left to right. That is exact when they do not

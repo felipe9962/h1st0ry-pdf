@@ -6,7 +6,7 @@
 //! ([`direct`]). Everything else goes through [`bands`], which sorts the chains in horizontal bands.
 
 use super::area::{greater, lesser};
-use super::bands::{DenseScratch, Heights, MAX_HEIGHTS, SSAA_CHUNK_ROWS, SSAA_HUGE_SHAPE, SSAA_MAX_W, SSAA_MIN_CHAINS, Strip, bands, ssaa_chunk};
+use super::bands::{DenseScratch, Heights, MAX_HEIGHTS, SSAA_CHUNK_ROWS, SSAA_HUGE_SHAPE, SSAA_MAX_W, SSAA_MIN_CHAINS, Strip, bands, lines_for, ssaa_chunk};
 use super::direct::{direct, glide, sort_cuts};
 use crate::cov::Cov;
 use crate::geom::IRect;
@@ -157,6 +157,13 @@ pub struct Scratch {
     pub(super) xt: Vec<f64>,
     pub(super) xb: Vec<f64>,
     pub(super) dense: DenseScratch,
+    /// The rows of a shape of letters being added up, one after another: what every pixel of each
+    /// has more than the one before it. Zero between calls.
+    pub(super) sheet: Vec<f64>,
+    /// One bit per cell of `sheet` that may not be zero.
+    pub(super) marks: Vec<u64>,
+    /// Set while letters are added up: a panic may leave `sheet` dirty.
+    pub(super) sheet_dirty: bool,
     /// The mask under construction.
     pub(super) out: Cov,
 }
@@ -357,6 +364,30 @@ pub(super) fn upright(cx: &Ctx, y: i32, y1: i32) -> i32 {
     end - y
 }
 
+/// Sample lines to a pixel row for the rows `y0..y1` of a shape with very many chains, by the
+/// chains that run through each of their pixels.
+fn lines(cx: &Ctx, y0: i32, y1: i32) -> usize {
+    let (a, b) = (y0 as f64, y1 as f64);
+    // Rows of pixels that the chains cross, between them all.
+    let mut crossed = 0.0;
+    for (i, block) in cx.chains.chunks(REACH).enumerate() {
+        if block[0].top >= b {
+            break;
+        }
+        if cx.reach.get(i).is_some_and(|&r| r <= a) {
+            continue;
+        }
+        for c in block {
+            let run = lesser(c.bot, b) - greater(c.top, a);
+            if run > 0.0 {
+                crossed += run;
+            }
+        }
+    }
+    let width = cx.clip.width().max(1) as usize;
+    lines_for(crossed / ((b - a) * width as f64), width)
+}
+
 /// Rows `y0..y1` of a shape with very many chains, a few at a time, into `ws.out`.
 fn chunks(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
     // Chunks that go without asking whether their rows are all the same, and how many the next
@@ -372,7 +403,7 @@ fn chunks(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
         if wait == 0 {
             let same = upright(cx, y, y1);
             if same >= 2 {
-                ssaa_chunk(cx, ws, y, y + 1);
+                ssaa_chunk(cx, ws, y, y + 1, lines(cx, y, y + 1));
                 ws.out.repeat_row(same - 1);
                 y += same;
                 pause = 1;
@@ -383,7 +414,7 @@ fn chunks(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
         }
         wait -= 1;
         let end = (y + SSAA_CHUNK_ROWS as i32).min(y1);
-        ssaa_chunk(cx, ws, y, end);
+        ssaa_chunk(cx, ws, y, end, lines(cx, y, end));
         y = end;
     }
 }

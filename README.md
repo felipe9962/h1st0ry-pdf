@@ -131,7 +131,10 @@ Algunas ideas del motor:
   sin el detalle que no se iba a ver, y una fracción del trabajo. Lo que queda por reducir se reduce
   con la media exacta por áreas, también cuando la imagen y su máscara van en rejillas distintas. Las
   imágenes giradas o en espejo las colocan entre todos los hilos, unas filas cada uno, y las máscaras
-  suaves se hacen igual.
+  suaves se hacen igual. Y la imagen que se dibuja no más pequeña de lo que es se hace por filas:
+  cada píxel toma, como mucho, de dos muestras a lo ancho y de dos a lo alto, lo que suma cada fila
+  de muestras se calcula una vez y cada fila de píxeles sale derecha a su sitio, con cada valor
+  multiplicado y sumado en el mismo orden que por el camino largo: los mismos píxeles, bit a bit.
 - **La página, en bloques de memoria aparte.** Una página grande no se pinta en un solo bloque que
   todos los hilos tocan: cada hilo escribe sus filas en bloques suyos, y la página se entrega en
   trozos que van uno detrás de otro y que juntos son, byte a byte, la página en un solo bloque. Cuando
@@ -143,6 +146,34 @@ Algunas ideas del motor:
   diccionarios, números escritos de formas raras) va por el lector general, que dice lo mismo.
 - **Cobertura exacta por área**, no por muestreo: el borde de cada figura aporta a cada píxel la
   fracción exacta que cubre.
+- **Las letras, por su carril.** El barrido da el área exacta de cualquier contorno, también del que
+  se cruza o pasa dos veces por el mismo sitio, y lo paga en cada fila: cadenas que cortar, que
+  ordenar y que distinguir. Una letra cuyo contorno da una sola vuelta a todo lo que encierra no
+  necesita nada de eso: el área que cada arista deja a su derecha, sumada píxel a píxel, ya es la
+  cobertura. Que un contorno sea así no depende de dónde se pinte, ni de su tamaño ni de su giro, así
+  que se averigua una vez, sobre el polígono que lo representa (uno por escalón de tamaño, cada uno
+  el doble de fino que el anterior y tan pegado a las curvas como el contorno que se corta para la
+  página), y ese mismo polígono, llevado a su sitio, es el que se rellena cada vez. Las letras que no
+  tienen nada en común se suman igual, de modo que una línea entera es una sola figura; las que se
+  pisan, o de las que no se sabe, van al barrido de siempre y lo suyo se suma a lo demás. De una
+  letra no se guarda más que su polígono, que comparten todas sus apariciones mientras dura el
+  proceso (también de una página a la siguiente), y la matriz que la coloca: las filas se hacen
+  cuando se piden.
+- **Bandas que no pasan por donde no cae nada.** Una banda se borraba, se pintaba y se pasaba a
+  bytes de punta a punta, aunque en una página de texto casi todo es papel: los márgenes, el hueco
+  entre líneas y, muchas veces, debajo de todo, un cuadro blanco del tamaño de la página que es
+  pintura como otra cualquiera. Ahora la banda empieza siendo lo que tendría después del papel, o de
+  la pintura opaca que la cubre entera antes que nada, y solo se prepara, se pinta y se pasa a bytes
+  el tramo de cada fila al que llega alguna figura; lo demás se rellena con lo que da el papel o ese
+  color, que son los mismos bytes de antes. Pintar con un color opaco donde no hay nada debajo es
+  poner el color, bit a bit, y la fila de una figura que cae entera en un tramo liso de su recorte
+  se deposita tramo a tramo.
+- **El texto, sin trabajo repetido.** Una fuente TrueType incrustada se recorre una vez: dónde
+  están sus tablas se apunta la primera vez que se pregunta, y sus programas se ejecutan una vez
+  por fuente, no por letra. Las muestras de texto que van seguidas con la misma pintura y el mismo
+  recorte, y que no tocan ningún píxel de las anteriores, son una sola figura que se deja para los
+  hilos que pintan las bandas, en lotes de más o menos los mismos contornos; también las letras
+  trazadas, o rellenas y trazadas.
 - **Recortes que no se calculan hasta que alguien pinta.** Un recorte solo (o cortado por un rectángulo)
   se aplica con su área exacta; cuando se encadenan varios, la cadena entera se resuelve sobre 8 × 8
   muestras por píxel, así que las figuras que comparten un borde no lo van comiendo una tras otra. Lo
@@ -171,6 +202,14 @@ Algunas ideas del motor:
   mientras dibuja y, si pasa, repite la página a 4 × 4 y la reduce, salvo que el trabajo que cuenta (no
   el reloj) diga que saldría demasiado cara. Como red de seguridad, si el segundo pase no acaba
   dentro del tiempo de la página (sin plazo, si los dos pasan de 40 s) se queda con el primero.
+- **Más fino solo donde hace falta.** Un sombreado definido por una función se calcula más fino en
+  los píxeles donde su color se tuerce, y el píxel cuyo color pende de la última cifra de los
+  números que se le dan a la función toma la media de lo que esta responde unas últimas cifras
+  alrededor. Una celda de patrón que se rellena con patrones propios recibe más texeles; un grupo
+  que solo coloca otros formularios, alguno más de una vez, se compone a cuatro muestras por píxel,
+  por tiras; un trozo de una figura muy apretada se muestrea en más líneas por fila de píxeles,
+  tantas más cuanto más apretada, y un trazo mucho más fino que el píxel es la misma tinta en la
+  textura de un grupo que en la página.
 - **Niveles de detalle**: lo que queda muy por debajo del píxel (trazos finísimos, glifos diminutos,
   mosaicos microscópicos) se integra como tinta en vez de dibujarse pieza a pieza, con el mismo
   resultado medio; también bajo un recorte, de una figura o de varias encadenadas, que deja pasar de
@@ -236,8 +275,9 @@ sorteo:
 | Conformidad | 99 de 99 |
 | Estabilidad | los 142 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
 | Páginas corrientes | 320 de 320 |
-| PDFs reales (pdf.js) | 790 de las 795 páginas que aquí juzgan MuPDF y Poppler, los dos jueces que hay en esta máquina (la arena, con sus cuatro, dio por buenas a la versión anterior todas menos una, que ahora se dibuja) |
-| PDFs de internet (2432 páginas con consenso) | las 2432 salen como en la versión anterior, sin un bloque distinto, y a esa la arena le dio todas por buenas |
+| PDFs reales (pdf.js) | 790 de las 795 páginas que aquí juzgan MuPDF y Poppler, los dos jueces que hay en esta máquina (la arena, con sus cuatro, dio por buenas a la 0.1.8 todas menos una, que desde la 0.1.9 se dibuja) |
+| PDFs de internet (2432 páginas con consenso) | las 2432 salen como en la 0.1.9, sin un bloque distinto, y esa como la 0.1.8, a la que la arena dio todas por buenas |
+| Pasar, abrir y ampliar esas páginas, como en las sesiones interactivas de la arena | la suma de los mejores tiempos de cada página baja de 8535 ms con la 0.1.9 a 7161 ms (un 16 % menos) |
 | ARM64 (binario estático bajo QEMU) | los mismos píxeles que en x86-64 en 19 páginas de los monstruos, la gigante entre ellas, sin el segundo pase |
 
 Las notas de verdad son las que mida la arena en su máquina y con su semilla.

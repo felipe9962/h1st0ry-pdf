@@ -1065,7 +1065,7 @@ fn ssaa_exact_on_simple_polygons_across_tiles() {
         let mut cy = b.y0;
         while cy < b.y1 {
             let cy1 = (cy + bands::SSAA_CHUNK_ROWS as i32).min(b.y1);
-            bands::ssaa_chunk(&cx, &mut ws, cy, cy1);
+            bands::ssaa_chunk(&cx, &mut ws, cy, cy1, bands::LINES[0]);
             cy = cy1;
         }
         ws.out.trim();
@@ -1222,7 +1222,7 @@ fn rows_of_upright_lines_are_the_first_of_them() {
         let mut y = b.y0;
         while y < b.y1 {
             let end = (y + bands::SSAA_CHUNK_ROWS as i32).min(b.y1);
-            bands::ssaa_chunk(&cx, &mut each, y, end);
+            bands::ssaa_chunk(&cx, &mut each, y, end, bands::LINES[0]);
             y = end;
         }
         let want = pixels_of(&each.out, clip, "chunks");
@@ -1234,7 +1234,7 @@ fn rows_of_upright_lines_are_the_first_of_them() {
         let mut one = Scratch::default();
         one.out.restart(b.y0);
         for y in b.y0..b.y1 {
-            bands::ssaa_chunk(&cx, &mut one, y, y + 1);
+            bands::ssaa_chunk(&cx, &mut one, y, y + 1, bands::LINES[0]);
         }
         let single = pixels_of(&one.out, clip, "single rows");
         for (i, (g, w)) in single.iter().zip(&want).enumerate() {

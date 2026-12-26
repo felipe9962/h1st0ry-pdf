@@ -497,6 +497,20 @@ mod tests {
     }
 
     #[test]
+    fn a_font_read_again_from_its_plan_is_the_same_font() {
+        let font: &[u8] = include_bytes!("../fonts/LiberationSans-BoldItalic.ttf");
+        let t = h1_ttf::Font::parse(font, 0).unwrap();
+        let again = h1_ttf::Font::again(font, &t.plan()).unwrap();
+        assert_eq!(format!("{t:?}"), format!("{again:?}"));
+        assert_eq!(again.table(b"name"), t.table(b"name"));
+        for ch in [0x41, 0x61, 0xf1, 0x20ac, 0x10ffff] {
+            assert_eq!(again.glyph_for_unicode(ch), t.glyph_for_unicode(ch));
+        }
+        // Other bytes are not read with it.
+        assert!(h1_ttf::Font::again(&font[1..], &t.plan()).is_none());
+    }
+
+    #[test]
     fn names_of_the_faces_of_a_collection() {
         let font = include_bytes!("../fonts/LiberationSans-BoldItalic.ttf");
         let t = h1_ttf::Font::parse(font, 0).unwrap();

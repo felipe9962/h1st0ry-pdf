@@ -304,13 +304,13 @@ impl<'a> Painter<'a> {
 }
 
 impl Linear {
-    fn scale(&self, div: f64) -> [f64; 3] {
+    pub(crate) fn scale(&self, div: f64) -> [f64; 3] {
         std::array::from_fn(|c| (self.hi[c] - self.lo[c]) / div)
     }
 }
 
 #[inline(always)]
-fn opaque(l: &Linear, k: [f64; 3], s: [f64; 3], cov: f64) -> [f32; 4] {
+pub(crate) fn opaque(l: &Linear, k: [f64; 3], s: [f64; 3], cov: f64) -> [f32; 4] {
     let c = |i: usize| (l.lo[i] * cov + k[i] * s[i]).clamp(0.0, cov) as f32;
     [c(0), c(1), c(2), cov as f32]
 }

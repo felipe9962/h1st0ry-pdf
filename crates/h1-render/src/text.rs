@@ -102,7 +102,8 @@ pub(super) struct Tiny {
     key: [f64; 13],
     /// Whether text is tiny under it.
     small: bool,
-    /// What each character lays, for a font with one byte for each: those with this stamp.
+    /// What each character lays, for a font with one byte for each: those with this stamp. Empty
+    /// until text is tiny.
     stamp: u32,
     codes: Vec<TinyCode>,
 }
@@ -584,11 +585,17 @@ impl<'a> Interp<'a> {
                     t.codes.fill(TinyCode::default());
                     t.stamp = 1;
                 }
+                if small && t.codes.is_empty() {
+                    t.codes = vec![TinyCode::default(); 256];
+                }
                 (t.font, t.key, t.small) = (font, key, small);
             }
-            None if small => self.tiny = Some(Box::new(Tiny { font, key, small, stamp: 1, codes: vec![TinyCode::default(); 256] })),
-            // Not worth the room yet.
-            None => {}
+            // What each character lays is not worth the room until text is tiny, but that it is not
+            // is worth knowing: every show of such text would find it out again.
+            None => {
+                let codes = if small { vec![TinyCode::default(); 256] } else { Vec::new() };
+                self.tiny = Some(Box::new(Tiny { font, key, small, stamp: 1, codes }));
+            }
         }
     }
 
@@ -678,18 +685,19 @@ impl<'a> Interp<'a> {
 
     fn paint_shown(&mut self, cx: Show) {
         let stroke = !cx.outline_path.is_empty();
+        // Letters filled and stroked are one object too, like a path.
+        let how = if cx.filling && stroke { self.together(&cx.ctm) } else { Together::Apart };
         let mut fill = None;
         if cx.filling {
-            if !stroke && self.leaves_for_later() {
-                // Nothing else is painted with them: their shape can wait.
-                self.paint_later(cx.later);
+            if how == Together::Apart && self.leaves_for_later(false) {
+                // They are painted on their own, before their stroke if they have one: their
+                // shape can wait.
+                self.paint_later(cx.later, false);
             } else {
                 cx.later.feed(&mut self.raster);
                 fill = Some(self.letters());
             }
         }
-        // Letters filled and stroked are one object too, like a path.
-        let how = if fill.is_some() && stroke { self.together(&cx.ctm) } else { Together::Apart };
         let both = if how == Together::Group { self.begin_both(self.inked(&cx.outline_path, &cx.ctm, cx.lim)) } else { None };
         let mut under = None;
         if let Some(cov) = fill {
@@ -705,6 +713,16 @@ impl<'a> Interp<'a> {
             let mut line = Self::line_for(&self.t.gs.line, &cx.ctm, self.os * self.dev);
             if finest > line.finest {
                 line.to_mut().finest = finest;
+            }
+            // All the pen can touch: the box of the outlines, grown by as far as its corners reach.
+            let grow = line.width * 0.5 * cx.ctm.max_scale() * line.miter_limit.max(1.5) + 2.0;
+            let hull = cx.ctm.transform_rect(&cx.outline_path.bounds()).expand(grow);
+            let known = hull.x0.is_finite() && hull.y0.is_finite() && hull.x1.is_finite() && hull.y1.is_finite();
+            if how == Together::Apart && line.dash.is_empty() && known && self.leaves_for_later(true) {
+                // A line without dashes painted on its own: its shape can wait too.
+                let bytes = cx.outline_path.pts.len().saturating_mul(STROKED_POINT);
+                let later = Later::stroke(lim, cx.outline_path, line.into_owned(), cx.ctm, &hull, bytes);
+                return self.paint_later(later, true);
             }
             let (cov, tint) = if dashes_many(&cx.outline_path, &line, &cx.ctm, lim) {
                 (Mask::Lone(stroke_parts(&cx.outline_path, &line, &cx.ctm, &mut self.raster, lim)), 1.0)

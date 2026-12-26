@@ -110,6 +110,59 @@ fn push_partial_vecs(runs: &mut Vec<Run>, row_start: usize, bx0: &mut i32, bx1: 
     *bx0 = (*bx0).min(x0);
 }
 
+/// Makes runs of the values from `start` on, the first for pixel `x0`, dropping the ones that are
+/// empty or solid.
+fn classify_vecs(runs: &mut Vec<Run>, aa: &mut Vec<f32>, row_start: usize, bx0: &mut i32, bx1: &mut i32, x0: i32, start: usize) {
+    let mut keep = start;
+    for i in start..aa.len() {
+        let (x, v) = (x0 + (i - start) as i32, aa[i]);
+        if v >= 1.0 - EPS {
+            push_solid_vecs(runs, row_start, bx0, bx1, x, x + 1);
+        } else if v > EPS {
+            aa[keep] = v;
+            push_partial_vecs(runs, row_start, bx0, bx1, x, x + 1, keep);
+            keep += 1;
+        }
+    }
+    aa.truncate(keep);
+}
+
+/// A sum of changes of coverage that is this near a whole number is that number.
+const NEAR: f64 = 1e-9;
+
+/// Calls `f` with every stretch `a..b` of set bits, and clears them.
+#[inline]
+fn stretches(bits: &mut [u64], mut f: impl FnMut(usize, usize)) {
+    // Where a stretch that reaches the end of the word before began.
+    let mut open: Option<usize> = None;
+    for (i, word) in bits.iter_mut().enumerate() {
+        let mut w = std::mem::take(word);
+        let base = i * 64;
+        if let Some(a) = open {
+            if w == !0 {
+                continue;
+            }
+            let ones = w.trailing_ones();
+            f(a, base + ones as usize);
+            open = None;
+            w &= !0u64 << ones;
+        }
+        while w != 0 {
+            let a = w.trailing_zeros();
+            let len = (w >> a).trailing_ones();
+            if a + len == 64 {
+                open = Some(base + a as usize);
+                break;
+            }
+            f(base + a as usize, base + (a + len) as usize);
+            w &= !(((1u64 << len) - 1) << a);
+        }
+    }
+    if let Some(a) = open {
+        f(a, bits.len() * 64);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Mark {
     runs: usize,
@@ -565,18 +618,68 @@ impl Cov {
     fn classify_heap(&mut self, x0: i32, start: usize) {
         let Store::Heap { rows, runs, aa } = &mut self.store else { unreachable!() };
         let row_start = *rows.last().unwrap() as usize;
-        let mut keep = start;
-        for i in start..aa.len() {
-            let (x, v) = (x0 + (i - start) as i32, aa[i]);
-            if v >= 1.0 - EPS {
-                push_solid_vecs(runs, row_start, &mut self.x0, &mut self.x1, x, x + 1);
-            } else if v > EPS {
-                aa[keep] = v;
-                push_partial_vecs(runs, row_start, &mut self.x0, &mut self.x1, x, x + 1, keep);
-                keep += 1;
-            }
+        classify_vecs(runs, aa, row_start, &mut self.x0, &mut self.x1, x0, start);
+    }
+
+    /// Appends a row, which is not ended, from what every pixel has more than the one before it:
+    /// `acc[i]` for pixel `x0 + i`. It is zero unless `marks` has the bit of the cell set, or of
+    /// the cell before it. Pixels from `w` on are left out. Both are cleared.
+    pub(crate) fn push_marked(&mut self, x0: i32, w: usize, acc: &mut [f64], marks: &mut [u64]) {
+        if matches!(self.store, Store::Inline { .. }) {
+            self.spill(0, 16, 24);
         }
-        aa.truncate(keep);
+        let Store::Heap { rows, runs, aa } = &mut self.store else { unreachable!() };
+        let row_start = *rows.last().unwrap() as usize;
+        let (mut bx0, mut bx1) = (self.x0, self.x1);
+        // Pixels before `x` are done, and `c` is the coverage there.
+        let (mut x, mut c) = (0usize, 0.0f64);
+        // Where no edge passes, the coverage is what the edges to the left leave: a whole number
+        // but for rounding, which is not let travel along the row.
+        let even = |runs: &mut Vec<Run>, aa: &mut Vec<f32>, bx0: &mut i32, bx1: &mut i32, c: &mut f64, from: usize, to: usize| {
+            let whole = (*c + 0.5) as i64 as f64;
+            if (*c - whole).abs() < NEAR {
+                *c = whole;
+            }
+            if to <= from {
+                return;
+            }
+            let v = c.clamp(0.0, 1.0) as f32;
+            if v >= 1.0 - EPS {
+                push_solid_vecs(runs, row_start, bx0, bx1, x0 + from as i32, x0 + to as i32);
+            } else if v > EPS {
+                let start = aa.len();
+                aa.resize(start + (to - from), v);
+                push_partial_vecs(runs, row_start, bx0, bx1, x0 + from as i32, x0 + to as i32, start);
+            }
+        };
+        stretches(marks, |a, b| {
+            even(runs, aa, &mut bx0, &mut bx1, &mut c, x, a.min(w));
+            let e = b.min(w);
+            if a < e {
+                let start = aa.len();
+                let (mut lo, mut hi) = (1.0f32, 0.0f32);
+                aa.extend(acc[a..e].iter_mut().map(|d| {
+                    c += std::mem::take(d);
+                    let v = c.clamp(0.0, 1.0) as f32;
+                    lo = if v < lo { v } else { lo };
+                    hi = if v > hi { v } else { hi };
+                    v
+                }));
+                if lo > EPS && hi < 1.0 - EPS {
+                    push_partial_vecs(runs, row_start, &mut bx0, &mut bx1, x0 + a as i32, x0 + e as i32, start);
+                } else {
+                    classify_vecs(runs, aa, row_start, &mut bx0, &mut bx1, x0 + a as i32, start);
+                }
+            }
+            // What lies beyond the right side, and what the last edge leaves for the pixel after it.
+            let end = (b + 1).min(acc.len());
+            for d in &mut acc[e.max(a).min(end)..end] {
+                c += std::mem::take(d);
+            }
+            x = b;
+        });
+        even(runs, aa, &mut bx0, &mut bx1, &mut c, x, w);
+        (self.x0, self.x1) = (bx0, bx1);
     }
 
     /// Where the row being built starts, for [`Cov::rewind`].
@@ -1006,6 +1109,86 @@ impl Cov {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_of_changes_is_the_row_of_what_they_add_up_to() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut gaps, mut cut) = (0, 0);
+        for case in 0..3000 {
+            let w = 1 + (next() * if case % 3 == 0 { 300.0 } else { 70.0 }) as usize;
+            // What every pixel is covered by, and two more that are beyond the right side:
+            // stretches of nothing, of all, of one value and of many.
+            let mut want = vec![0.0f64; w + 2];
+            let mut x = 0;
+            while x < w + 2 {
+                let n = 1 + (next() * 9.0) as usize;
+                let kind = (next() * 5.0) as usize;
+                let even = (1 + (next() * 255.0) as usize) as f64 / 256.0;
+                for v in want.iter_mut().skip(x).take(n) {
+                    *v = match kind {
+                        0 | 1 => 0.0,
+                        2 => 1.0,
+                        3 => even,
+                        _ => (next() * 257.0) as usize as f64 / 256.0,
+                    };
+                }
+                x += n;
+            }
+            let mut acc = vec![0.0f64; w + 2];
+            let mut marks = vec![0u64; (w + 2).div_ceil(64)];
+            let mut before = 0.0;
+            for i in 0..w + 2 {
+                acc[i] = want[i] - before;
+                before = want[i];
+                // The cell after one that is marked may hold a change and no mark.
+                let after = i > 0 && marks[(i - 1) >> 6] >> ((i - 1) & 63) & 1 != 0;
+                if acc[i] != 0.0 && !(after && next() < 0.5) {
+                    marks[i >> 6] |= 1 << (i & 63);
+                } else if acc[i] != 0.0 {
+                    gaps += 1;
+                }
+            }
+            cut += (want[w] != 0.0) as usize;
+            let x0 = (next() * 40.0) as i32 - 20;
+            let mut c = Cov::new(7);
+            if case % 2 == 0 {
+                // Rows before it, so that it is not the first of the store.
+                c.push_px(x0, 0.5);
+                c.end_row();
+                c.spill(0, 0, 0);
+                c.end_row();
+            }
+            let y = if case % 2 == 0 { 9 } else { 7 };
+            c.push_marked(x0, w, &mut acc, &mut marks);
+            c.end_row();
+            assert!(acc.iter().all(|&d| d == 0.0) && marks.iter().all(|&m| m == 0), "case {case}: not cleared");
+            for i in 0..w {
+                assert_eq!(c.at(x0 + i as i32, y), want[i] as f32, "case {case}: pixel {i} of {w}");
+            }
+            assert_eq!(c.at(x0 - 1, y), 0.0, "case {case}");
+            assert_eq!(c.at(x0 + w as i32, y), 0.0, "case {case}: beyond the right side");
+            assert_eq!(c.at(x0 + w as i32 + 1, y), 0.0, "case {case}: beyond the right side");
+            // No run is empty, none is of nothing, and they are in order and apart.
+            let mut end = i32::MIN;
+            for r in c.row(y) {
+                assert!(r.x0 < r.x1 && r.x0 >= end && r.x0 >= x0 && r.x1 <= x0 + w as i32, "case {case}");
+                end = r.x1;
+                if let Span::Aa(v) = c.span(r) {
+                    assert!(v.iter().all(|&v| v > EPS && v < 1.0 - EPS), "case {case}");
+                }
+            }
+            if let Some(first) = c.row(y).first() {
+                assert!(c.x0 <= first.x0 && c.x1 >= end, "case {case}: the bounds");
+            }
+        }
+        assert!(gaps > 1000 && cut > 300, "{gaps} changes with no mark, {cut} rows cut");
+    }
 
     #[test]
     fn rect_and_intersect() {

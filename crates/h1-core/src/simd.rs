@@ -84,6 +84,13 @@ pub fn over(dst: &mut [f32], src: &[f32], alpha: f32, cov: Option<&[f32]>) {
     over_scalar(dst, src, alpha, cov);
 }
 
+/// Whether a pixel has nothing at all on it: every bit of it at zero.
+#[inline(always)]
+#[allow(dead_code)]
+fn bare(d: &[f32; 4]) -> bool {
+    (d[0].to_bits() | d[1].to_bits() | d[2].to_bits() | d[3].to_bits()) == 0
+}
+
 /// Opacities under this are none at all, for a colour that was multiplied by them.
 const NO_OPACITY: f32 = 1e-6;
 
@@ -122,6 +129,116 @@ pub fn unpremultiply(px: &mut [f32]) {
     straight_scalar(px);
 }
 
+fn pairs3_scalar(row: &[u8], at: &[u32], w: &[[f64; 2]], out: &mut [f64]) {
+    for ((&at, w), o) in at.iter().zip(w).zip(out.as_chunks_mut::<3>().0) {
+        let p = &row[at as usize..at as usize + 6];
+        for c in 0..3 {
+            o[c] = w[0] * p[c] as f64 + w[1] * p[3 + c] as f64;
+        }
+    }
+}
+
+/// What two samples of three bytes each, one after the other in `row`, come to for each cell, each
+/// with its weight: value `c` of cell `i` is `w[i][0] * row[at[i] + c] + w[i][1] * row[at[i] + 3 + c]`,
+/// multiplied and added as written. As many cells as `at`, `w` and `out` all hold; `out` may have room
+/// for one value more, which is then left with anything.
+///
+/// # Panics
+/// If a cell begins less than six bytes before the end of `row`.
+pub fn pairs3(row: &[u8], at: &[u32], w: &[[f64; 2]], out: &mut [f64]) {
+    let n = at.len().min(w.len()).min(out.len() / 3);
+    let (at, w) = (&at[..n], &w[..n]);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was just detected.
+            unsafe { x86::pairs3_avx2(row, at, w, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of the AArch64 baseline.
+        unsafe { arm::pairs3_neon(row, at, w, out) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    pairs3_scalar(row, at, w, out);
+}
+
+/// A pixel that lets nothing through, from what its samples add up to: each colour is
+/// `lo + k * sum`, kept between nothing and one.
+#[inline(always)]
+fn shade_px(s: [f64; 3], lo: &[f64; 3], k: &[f64; 3]) -> [f32; 4] {
+    let c = |i: usize| (lo[i] + k[i] * s[i]).clamp(0.0, 1.0) as f32;
+    [c(0), c(1), c(2), 1.0]
+}
+
+fn shade3_scalar(a: &[f64], b: Option<&[f64]>, w: [f64; 2], lo: &[f64; 3], k: &[f64; 3], out: &mut [f32]) {
+    let px = out.as_chunks_mut::<4>().0.iter_mut().zip(a.as_chunks::<3>().0);
+    match b {
+        None => px.for_each(|(o, a)| *o = shade_px(a.map(|v| w[0] * v), lo, k)),
+        Some(b) => px
+            .zip(b.as_chunks::<3>().0)
+            .for_each(|((o, a), b)| *o = shade_px(std::array::from_fn(|c| w[0] * a[c] + w[1] * b[c]), lo, k)),
+    }
+}
+
+/// Pixels that let nothing through, four values each, from three sums each: those of `a` times
+/// `w[0]`, plus those of `b` times `w[1]` if there is a `b`; each colour is then `lo + k * sum`, kept
+/// between nothing and one, and the fourth value is one. As many pixels as all of them hold; `a` and
+/// `b` may have one value more than three for each pixel, which counts for nothing.
+pub fn shade3(a: &[f64], b: Option<&[f64]>, w: [f64; 2], lo: &[f64; 3], k: &[f64; 3], out: &mut [f32]) {
+    let n = (out.len() / 4).min(a.len() / 3).min(b.map_or(usize::MAX, |b| b.len() / 3));
+    let out = &mut out[..n * 4];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was just detected.
+            unsafe { x86::shade3_avx2(a, b, w, lo, k, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of the AArch64 baseline.
+        unsafe { arm::shade3_neon(a, b, w, lo, k, out) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    shade3_scalar(a, b, w, lo, k, out);
+}
+
+fn shade1_scalar(a: &[f64], b: Option<&[f64]>, w: [f64; 2], lo: &[f64; 3], k: &[f64; 3], out: &mut [f32]) {
+    let px = out.as_chunks_mut::<4>().0.iter_mut().zip(a);
+    match b {
+        None => px.for_each(|(o, a)| *o = shade_px([w[0] * a; 3], lo, k)),
+        Some(b) => px.zip(b).for_each(|((o, a), b)| *o = shade_px([w[0] * a + w[1] * b; 3], lo, k)),
+    }
+}
+
+/// [`shade3`] for pixels with one sum each, the same for their three colours.
+pub fn shade1(a: &[f64], b: Option<&[f64]>, w: [f64; 2], lo: &[f64; 3], k: &[f64; 3], out: &mut [f32]) {
+    let n = (out.len() / 4).min(a.len()).min(b.map_or(usize::MAX, |b| b.len()));
+    let out = &mut out[..n * 4];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was just detected.
+            unsafe { x86::shade1_avx2(a, b, w, lo, k, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of the AArch64 baseline.
+        unsafe { arm::shade1_neon(a, b, w, lo, k, out) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    shade1_scalar(a, b, w, lo, k, out);
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
@@ -151,21 +268,36 @@ mod x86 {
     /// None beyond SSE2, which every x86-64 has.
     #[target_feature(enable = "sse2")]
     pub unsafe fn over_sse2(dst: &mut [f32], src: &[f32], alpha: f32, cov: Option<&[f32]>) {
+        // A colour that lets nothing through, over nothing at all, is the pixel: `lay` would add to
+        // each of its values a zero and no more, which is what is added to them here.
+        let whole = alpha == 1.0;
         let alpha = _mm_set1_ps(alpha);
         let px = dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0);
         match cov {
             None => {
                 for (d, q) in px {
+                    let alone = whole && q[3] == 1.0 && super::bare(d);
                     // SAFETY: four values are read where there are four.
                     let q = unsafe { _mm_loadu_ps(q.as_ptr()) };
-                    lay(d, q, _mm_mul_ps(_mm_shuffle_ps(q, q, 0xff), alpha));
+                    if alone {
+                        // SAFETY: four values are written where there are four.
+                        unsafe { _mm_storeu_ps(d.as_mut_ptr(), _mm_add_ps(q, _mm_setzero_ps())) };
+                    } else {
+                        lay(d, q, _mm_mul_ps(_mm_shuffle_ps(q, q, 0xff), alpha));
+                    }
                 }
             }
             Some(cov) => {
                 for ((d, q), c) in px.zip(cov) {
+                    let alone = whole && q[3] == 1.0 && *c == 1.0 && super::bare(d);
                     // SAFETY: four values are read where there are four.
                     let q = unsafe { _mm_loadu_ps(q.as_ptr()) };
-                    lay(d, q, _mm_mul_ps(_mm_mul_ps(_mm_shuffle_ps(q, q, 0xff), alpha), _mm_set1_ps(*c)));
+                    if alone {
+                        // SAFETY: four values are written where there are four.
+                        unsafe { _mm_storeu_ps(d.as_mut_ptr(), _mm_add_ps(q, _mm_setzero_ps())) };
+                    } else {
+                        lay(d, q, _mm_mul_ps(_mm_mul_ps(_mm_shuffle_ps(q, q, 0xff), alpha), _mm_set1_ps(*c)));
+                    }
                 }
             }
         }
@@ -236,6 +368,98 @@ mod x86 {
         }
         super::rgb8_scalar(&px[i * 4..], &mut out[i * 3..]);
     }
+
+    /// # Safety
+    /// The CPU must support AVX2. `at` and `w` are as long as each other, and `out` has three values
+    /// for each of them.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn pairs3_avx2(row: &[u8], at: &[u32], w: &[[f64; 2]], out: &mut [f64]) {
+        for (i, (&a, w)) in at.iter().zip(w).enumerate() {
+            let a = a as usize;
+            // Eight bytes are read of which six count, and four values stored of which three do.
+            if a + 8 > row.len() || i * 3 + 4 > out.len() {
+                super::pairs3_scalar(row, &at[i..i + 1], std::slice::from_ref(w), &mut out[i * 3..]);
+                continue;
+            }
+            // SAFETY: the eight bytes read are inside `row` and the four values stored inside `out`,
+            // as just checked.
+            unsafe {
+                let v = _mm_loadl_epi64(row.as_ptr().add(a) as *const __m128i);
+                let p0 = _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(v));
+                let p1 = _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_srli_epi64(v, 24)));
+                let h = _mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(w[0]), p0), _mm256_mul_pd(_mm256_set1_pd(w[1]), p1));
+                _mm256_storeu_pd(out.as_mut_ptr().add(i * 3), h);
+            }
+        }
+    }
+
+    /// The colours of a pixel from its sums, three of them in the lower lanes, and one in the fourth.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn shade(s: __m256d, lo: __m256d, k: __m256d) -> __m128 {
+        let one = _mm256_set1_pd(1.0);
+        let v = _mm256_add_pd(lo, _mm256_mul_pd(k, s));
+        // Each gives its second operand unless the first is beyond it: what is not a number stays
+        // so, and a zero keeps its sign, as with the scalar one.
+        let v = _mm256_min_pd(one, _mm256_max_pd(_mm256_setzero_pd(), v));
+        _mm256_cvtpd_ps(_mm256_blend_pd(v, one, 0b1000))
+    }
+
+    /// # Safety
+    /// The CPU must support AVX2. `a`, and `b` if there, have three values for each pixel of `out`.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn shade3_avx2(a: &[f64], b: Option<&[f64]>, w: [f64; 2], lo: &[f64; 3], k: &[f64; 3], out: &mut [f32]) {
+        let n = out.len() / 4;
+        let (w0, w1) = (_mm256_set1_pd(w[0]), _mm256_set1_pd(w[1]));
+        let (lo4, k4) = (_mm256_setr_pd(lo[0], lo[1], lo[2], 1.0), _mm256_setr_pd(k[0], k[1], k[2], 0.0));
+        // Four values are read for each pixel, of which three count: those that have them.
+        let least = a.len().min(b.map_or(usize::MAX, |b| b.len()));
+        let whole = if least >= 4 { ((least - 4) / 3 + 1).min(n) } else { 0 };
+        match b {
+            None => {
+                for i in 0..whole {
+                    // SAFETY: `3 * i + 4 <= a.len()` and `4 * i + 4 <= out.len()`.
+                    unsafe {
+                        let s = _mm256_mul_pd(w0, _mm256_loadu_pd(a.as_ptr().add(3 * i)));
+                        _mm_storeu_ps(out.as_mut_ptr().add(4 * i), shade(s, lo4, k4));
+                    }
+                }
+            }
+            Some(b) => {
+                for i in 0..whole {
+                    // SAFETY: `3 * i + 4` is within `a` and `b`, and `4 * i + 4 <= out.len()`.
+                    unsafe {
+                        let s = _mm256_mul_pd(w0, _mm256_loadu_pd(a.as_ptr().add(3 * i)));
+                        let s = _mm256_add_pd(s, _mm256_mul_pd(w1, _mm256_loadu_pd(b.as_ptr().add(3 * i))));
+                        _mm_storeu_ps(out.as_mut_ptr().add(4 * i), shade(s, lo4, k4));
+                    }
+                }
+            }
+        }
+        super::shade3_scalar(&a[whole * 3..], b.map(|b| &b[whole * 3..]), w, lo, k, &mut out[whole * 4..]);
+    }
+
+    /// # Safety
+    /// The CPU must support AVX2. `a`, and `b` if there, have a value for each pixel of `out`.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn shade1_avx2(a: &[f64], b: Option<&[f64]>, w: [f64; 2], lo: &[f64; 3], k: &[f64; 3], out: &mut [f32]) {
+        let (lo4, k4) = (_mm256_setr_pd(lo[0], lo[1], lo[2], 1.0), _mm256_setr_pd(k[0], k[1], k[2], 0.0));
+        let px = out.as_chunks_mut::<4>().0.iter_mut().zip(a);
+        match b {
+            None => {
+                for (o, a) in px {
+                    // SAFETY: four values are written where there are four.
+                    unsafe { _mm_storeu_ps(o.as_mut_ptr(), shade(_mm256_set1_pd(w[0] * a), lo4, k4)) };
+                }
+            }
+            Some(b) => {
+                for ((o, a), b) in px.zip(b) {
+                    // SAFETY: four values are written where there are four.
+                    unsafe { _mm_storeu_ps(o.as_mut_ptr(), shade(_mm256_set1_pd(w[0] * a + w[1] * b), lo4, k4)) };
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -269,21 +493,36 @@ mod arm {
     /// None beyond NEON, which every AArch64 has.
     #[target_feature(enable = "neon")]
     pub unsafe fn over_neon(dst: &mut [f32], src: &[f32], alpha: f32, cov: Option<&[f32]>) {
+        // A colour that lets nothing through, over nothing at all, is the pixel: `lay` would add to
+        // each of its values a zero and no more, which is what is added to them here.
+        let whole = alpha == 1.0;
         let alpha = vdupq_n_f32(alpha);
         let px = dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0);
         match cov {
             None => {
                 for (d, q) in px {
+                    let alone = whole && q[3] == 1.0 && super::bare(d);
                     // SAFETY: four values are read where there are four.
                     let q = unsafe { vld1q_f32(q.as_ptr()) };
-                    lay(d, q, vmulq_f32(vdupq_laneq_f32::<3>(q), alpha));
+                    if alone {
+                        // SAFETY: four values are written where there are four.
+                        unsafe { vst1q_f32(d.as_mut_ptr(), vaddq_f32(q, vdupq_n_f32(0.0))) };
+                    } else {
+                        lay(d, q, vmulq_f32(vdupq_laneq_f32::<3>(q), alpha));
+                    }
                 }
             }
             Some(cov) => {
                 for ((d, q), c) in px.zip(cov) {
+                    let alone = whole && q[3] == 1.0 && *c == 1.0 && super::bare(d);
                     // SAFETY: four values are read where there are four.
                     let q = unsafe { vld1q_f32(q.as_ptr()) };
-                    lay(d, q, vmulq_f32(vmulq_f32(vdupq_laneq_f32::<3>(q), alpha), vdupq_n_f32(*c)));
+                    if alone {
+                        // SAFETY: four values are written where there are four.
+                        unsafe { vst1q_f32(d.as_mut_ptr(), vaddq_f32(q, vdupq_n_f32(0.0))) };
+                    } else {
+                        lay(d, q, vmulq_f32(vmulq_f32(vdupq_laneq_f32::<3>(q), alpha), vdupq_n_f32(*c)));
+                    }
                 }
             }
         }
@@ -346,6 +585,120 @@ mod arm {
         }
         super::rgb8_scalar(&px[i * 4..], &mut out[i * 3..]);
     }
+
+    /// # Safety
+    /// `at` and `w` are as long as each other, and `out` has three values for each of them.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn pairs3_neon(row: &[u8], at: &[u32], w: &[[f64; 2]], out: &mut [f64]) {
+        for (i, (&a, w)) in at.iter().zip(w).enumerate() {
+            let a = a as usize;
+            // Eight bytes are read of which six count, and four values stored of which three do.
+            if a + 8 > row.len() || i * 3 + 4 > out.len() {
+                super::pairs3_scalar(row, &at[i..i + 1], std::slice::from_ref(w), &mut out[i * 3..]);
+                continue;
+            }
+            // SAFETY: the eight bytes read are inside `row` and the four values stored inside `out`,
+            // as just checked.
+            unsafe {
+                let v = vld1_u8(row.as_ptr().add(a));
+                // The second sample begins three bytes on: the first byte is the lowest of the eight.
+                let next = vreinterpret_u8_u64(vshr_n_u64::<24>(vreinterpret_u64_u8(v)));
+                let wide = |v: uint8x8_t| {
+                    let v = vmovl_u16(vget_low_u16(vmovl_u8(v)));
+                    (vcvtq_f64_u64(vmovl_u32(vget_low_u32(v))), vcvtq_f64_u64(vmovl_u32(vget_high_u32(v))))
+                };
+                let ((p0, p1), (q0, q1)) = (wide(v), wide(next));
+                let (w0, w1) = (vdupq_n_f64(w[0]), vdupq_n_f64(w[1]));
+                let o = out.as_mut_ptr().add(i * 3);
+                vst1q_f64(o, vaddq_f64(vmulq_f64(w0, p0), vmulq_f64(w1, q0)));
+                vst1q_f64(o.add(2), vaddq_f64(vmulq_f64(w0, p1), vmulq_f64(w1, q1)));
+            }
+        }
+    }
+
+    /// `lo` and `k` for the three colours of a pixel, two lanes and two; the fourth of them gives one.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn terms(lo: &[f64; 3], k: &[f64; 3]) -> [float64x2_t; 4] {
+        let t = [lo[0], lo[1], lo[2], 1.0, k[0], k[1], k[2], 0.0];
+        // SAFETY: two values are read each time from an array of eight, none past its end.
+        unsafe { [vld1q_f64(t.as_ptr()), vld1q_f64(t.as_ptr().add(2)), vld1q_f64(t.as_ptr().add(4)), vld1q_f64(t.as_ptr().add(6))] }
+    }
+
+    /// The colours of a pixel from its sums, two lanes and two, with one in the fourth.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn shade(s0: float64x2_t, s1: float64x2_t, t: &[float64x2_t; 4]) -> float32x4_t {
+        let (zero, one) = (vdupq_n_f64(0.0), vdupq_n_f64(1.0));
+        // What is not a number stays so, and a zero keeps its sign, as with the scalar one.
+        let fit = |v: float64x2_t| {
+            let v = vbslq_f64(vcltq_f64(v, zero), zero, v);
+            vbslq_f64(vcgtq_f64(v, one), one, v)
+        };
+        let v0 = fit(vaddq_f64(t[0], vmulq_f64(t[2], s0)));
+        let v1 = fit(vaddq_f64(t[1], vmulq_f64(t[3], s1)));
+        vsetq_lane_f32::<3>(1.0, vcombine_f32(vcvt_f32_f64(v0), vcvt_f32_f64(v1)))
+    }
+
+    /// # Safety
+    /// `a`, and `b` if there, have three values for each pixel of `out`.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn shade3_neon(a: &[f64], b: Option<&[f64]>, w: [f64; 2], lo: &[f64; 3], k: &[f64; 3], out: &mut [f32]) {
+        let n = out.len() / 4;
+        let (w0, w1) = (vdupq_n_f64(w[0]), vdupq_n_f64(w[1]));
+        let t = terms(lo, k);
+        // Four values are read for each pixel, of which three count: those that have them.
+        let least = a.len().min(b.map_or(usize::MAX, |b| b.len()));
+        let whole = if least >= 4 { ((least - 4) / 3 + 1).min(n) } else { 0 };
+        match b {
+            None => {
+                for i in 0..whole {
+                    // SAFETY: `3 * i + 4 <= a.len()` and `4 * i + 4 <= out.len()`.
+                    unsafe {
+                        let p = a.as_ptr().add(3 * i);
+                        let px = shade(vmulq_f64(w0, vld1q_f64(p)), vmulq_f64(w0, vld1q_f64(p.add(2))), &t);
+                        vst1q_f32(out.as_mut_ptr().add(4 * i), px);
+                    }
+                }
+            }
+            Some(b) => {
+                for i in 0..whole {
+                    // SAFETY: `3 * i + 4` is within `a` and `b`, and `4 * i + 4 <= out.len()`.
+                    unsafe {
+                        let (p, q) = (a.as_ptr().add(3 * i), b.as_ptr().add(3 * i));
+                        let s0 = vaddq_f64(vmulq_f64(w0, vld1q_f64(p)), vmulq_f64(w1, vld1q_f64(q)));
+                        let s1 = vaddq_f64(vmulq_f64(w0, vld1q_f64(p.add(2))), vmulq_f64(w1, vld1q_f64(q.add(2))));
+                        vst1q_f32(out.as_mut_ptr().add(4 * i), shade(s0, s1, &t));
+                    }
+                }
+            }
+        }
+        super::shade3_scalar(&a[whole * 3..], b.map(|b| &b[whole * 3..]), w, lo, k, &mut out[whole * 4..]);
+    }
+
+    /// # Safety
+    /// `a`, and `b` if there, have a value for each pixel of `out`.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn shade1_neon(a: &[f64], b: Option<&[f64]>, w: [f64; 2], lo: &[f64; 3], k: &[f64; 3], out: &mut [f32]) {
+        let t = terms(lo, k);
+        let px = out.as_chunks_mut::<4>().0.iter_mut().zip(a);
+        match b {
+            None => {
+                for (o, a) in px {
+                    let s = vdupq_n_f64(w[0] * a);
+                    // SAFETY: four values are written where there are four.
+                    unsafe { vst1q_f32(o.as_mut_ptr(), shade(s, s, &t)) };
+                }
+            }
+            Some(b) => {
+                for ((o, a), b) in px.zip(b) {
+                    let s = vdupq_n_f64(w[0] * a + w[1] * b);
+                    // SAFETY: four values are written where there are four.
+                    unsafe { vst1q_f32(o.as_mut_ptr(), shade(s, s, &t)) };
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -403,6 +756,47 @@ mod tests {
         }
     }
 
+    /// Over pixels with nothing on them, and next to them some with next to nothing, colours that
+    /// let nothing through and others that do.
+    #[test]
+    fn over_nothing_matches_scalar() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        for n in [1usize, 2, 3, 4, 5, 8, 17, 100, 2713] {
+            for alpha in [1.0f32, 0.999_999_94, 0.5] {
+                let pick = values(n * 4, &mut seed);
+                let mut under = values(n * 4, &mut seed);
+                let mut src = values(n * 4, &mut seed);
+                let mut cov = values(n, &mut seed);
+                for i in 0..n {
+                    let r = pick[i * 4].to_bits();
+                    // Most have nothing under them; a few a zero with the other sign, or a speck.
+                    match r % 8 {
+                        0 => {}
+                        1 => under[i * 4..i * 4 + 4].copy_from_slice(&[0.0, -0.0, 0.0, 0.0]),
+                        2 => under[i * 4..i * 4 + 4].copy_from_slice(&[0.0, 0.0, 0.0, f32::MIN_POSITIVE]),
+                        _ => under[i * 4..i * 4 + 4].fill(0.0),
+                    }
+                    if r / 8 % 4 != 0 {
+                        src[i * 4 + 3] = 1.0;
+                    }
+                    if r / 32 % 4 != 0 {
+                        cov[i] = 1.0;
+                    }
+                }
+                for cov in [None, Some(&cov[..])] {
+                    let (mut a, mut b) = (under.clone(), under.clone());
+                    over_scalar(&mut a, &src, alpha, cov);
+                    over(&mut b, &src, alpha, cov);
+                    assert!(same(&a, &b), "n = {n}, alpha = {alpha}, cov = {}", cov.is_some());
+                }
+            }
+        }
+        // A zero with the other sign comes out as the long way leaves it.
+        let mut px = [0.0f32; 4];
+        over(&mut px, &[-0.0, 0.25, 1.0, 1.0], 1.0, None);
+        assert_eq!(px.map(f32::to_bits), [0.0f32, 0.25, 1.0, 1.0].map(f32::to_bits));
+    }
+
     #[test]
     fn over_goes_no_further_than_the_shortest() {
         let src = [0.25f32, 0.5, 0.75, 1.0].repeat(5);
@@ -425,6 +819,97 @@ mod tests {
         let mut px = [0.25f32, 0.5, 0.125, 0.5, 0.3, 0.2, 0.1, 1.0, 0.5, 0.5, 0.5, 5e-7, 2.0, 0.5, 0.25, 1.0];
         unpremultiply(&mut px);
         assert_eq!(px, [0.5, 1.0, 0.25, 0.5, 0.3, 0.2, 0.1, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.5, 0.25, 1.0]);
+    }
+
+    /// Numbers of every kind, from a seed.
+    fn doubles(n: usize, seed: &mut u64) -> Vec<f64> {
+        let mut next = move || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        (0..n)
+            .map(|_| {
+                let r = next();
+                match r % 31 {
+                    0 => f64::NAN,
+                    1 => f64::INFINITY,
+                    2 => f64::NEG_INFINITY,
+                    3 => -0.25,
+                    4 => 1.75,
+                    5 => 1.0,
+                    6 | 7 => 0.0,
+                    8 => -0.0,
+                    9 => 1e300,
+                    10 => -1e-300,
+                    11 => (r >> 16) as f64 / 65536.0 % 256.0,
+                    12 => (r >> 16) as f64 / 65536.0 % 256.0 / 255.0,
+                    _ => (r >> 11) as f64 / (1u64 << 53) as f64,
+                }
+            })
+            .collect()
+    }
+
+    fn same64(a: &[f64], b: &[f64]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits() || x.is_nan() && y.is_nan())
+    }
+
+    #[test]
+    fn pairs3_matches_scalar() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for n in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 33, 100, 2713] {
+            for len in [6usize, 7, 8, 9, 11, 12, 30, 301] {
+                let row: Vec<u8> = doubles(len, &mut seed).iter().map(|v| v.to_bits() as u8).collect();
+                // Cells anywhere, the last ones right at the end of the row.
+                let at: Vec<u32> = (0..n).map(|i| if i % 3 == 2 { len - 6 } else { doubles(1, &mut seed)[0].to_bits() as usize % (len - 5) } as u32).collect();
+                let w: Vec<[f64; 2]> = doubles(2 * n, &mut seed).as_chunks::<2>().0.to_vec();
+                for room in [0, 1] {
+                    let (mut a, mut b) = (vec![7.0f64; n * 3 + room], vec![7.0f64; n * 3 + room]);
+                    pairs3_scalar(&row, &at, &w, &mut a);
+                    pairs3(&row, &at, &w, &mut b);
+                    assert!(same64(&a[..n * 3], &b[..n * 3]), "n = {n}, len = {len}, room = {room}");
+                }
+            }
+        }
+        // As many cells as all of them hold, and no value past the last.
+        let mut out = [7.0f64; 7];
+        pairs3(&[1, 2, 3, 10, 20, 30, 0, 0], &[0, 0, 0], &[[1.0, 0.5], [0.0, 2.0]], &mut out);
+        assert_eq!(out[..6], [6.0, 12.0, 18.0, 20.0, 40.0, 60.0]);
+    }
+
+    #[test]
+    fn shade_matches_scalar() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for n in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 33, 100, 2713] {
+            for case in 0..6 {
+                let room = case % 2;
+                let (a, b) = (doubles(n * 3 + room, &mut seed), doubles(n * 3 + room, &mut seed));
+                let t = doubles(8, &mut seed);
+                // Now and then terms like those of an image: colours from nothing to one.
+                let (w, lo, k) = match case {
+                    0 | 1 => ([0.75, 0.25], [0.0, 0.0, 0.0], [1.0 / 255.0; 3]),
+                    2 => ([1.0, 0.5], [1.0, 0.5, -0.0], [-1.0 / 255.0, 0.001, -0.0]),
+                    _ => ([t[0], t[1]], [t[2], t[3], t[4]], [t[5], t[6], t[7]]),
+                };
+                for b in [None, Some(&b[..])] {
+                    let (mut p, mut q) = (vec![7.0f32; n * 4], vec![9.0f32; n * 4]);
+                    shade3_scalar(&a, b, w, &lo, &k, &mut p);
+                    shade3(&a, b, w, &lo, &k, &mut q);
+                    assert!(same(&p, &q), "three: n = {n}, case = {case}, two = {}", b.is_some());
+                    let (mut p, mut q) = (vec![7.0f32; n * 4], vec![9.0f32; n * 4]);
+                    shade1_scalar(&a, b, w, &lo, &k, &mut p);
+                    shade1(&a, b, w, &lo, &k, &mut q);
+                    assert!(same(&p, &q), "one: n = {n}, case = {case}, two = {}", b.is_some());
+                }
+            }
+        }
+        let mut px = [7.0f32; 9];
+        shade3(&[256.0, 512.0, 0.0, 64.0, 64.0, 1024.0, 9.0], Some(&[0.0, 0.0, 256.0, 0.0, 64.0, 0.0, 9.0]), [0.5, 1.0], &[0.0, 0.25, 0.0], &[1.0 / 256.0; 3], &mut px);
+        assert_eq!(px, [0.5, 1.0, 1.0, 1.0, 0.125, 0.625, 1.0, 1.0, 7.0]);
+        let mut px = [7.0f32; 8];
+        shade1(&[128.0, 64.0], None, [0.5, 0.0], &[0.0, 0.25, 0.5], &[1.0 / 256.0, 1.0 / 256.0, -1.0 / 256.0], &mut px);
+        assert_eq!(px, [0.25, 0.5, 0.25, 1.0, 0.125, 0.375, 0.375, 1.0]);
     }
 
     #[test]

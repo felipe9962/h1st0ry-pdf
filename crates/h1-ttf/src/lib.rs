@@ -18,7 +18,7 @@ mod post;
 mod reader;
 
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use cmap::CmapCache;
 use glyf::LocaFormat;
@@ -98,8 +98,36 @@ pub struct Font<'a> {
     post: Option<&'a [u8]>,
     post_index: PostIndex<'a>,
     /// The font's programs, run the first time a glyph needs them. `None` inside if they cannot be run.
-    programs: OnceLock<Option<hint::Programs<'a>>>,
+    programs: OnceLock<Option<Arc<hint::Programs>>>,
 }
+
+/// Where a font's tables lie in its bytes and what its header says ([`Font::plan`]). With it the
+/// same bytes are read again ([`Font::again`]) without going through the table directory or
+/// looking into any table.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    len: usize,
+    records: (usize, usize),
+    num_tables: usize,
+    records_sorted: bool,
+    units_per_em: u16,
+    num_glyphs: u16,
+    ascender: i16,
+    descender: i16,
+    num_hmetrics: usize,
+    loca: Option<(usize, usize)>,
+    loca_format: LocaFormat,
+    glyf: Option<(usize, usize)>,
+    hmtx: Option<(usize, usize)>,
+    cmap: Option<(usize, usize)>,
+    cmap_cache: CmapCache,
+    post: Option<(usize, usize)>,
+}
+
+/// What running a font's programs left ([`Font::ran`]), to hand to the same font read again
+/// ([`Font::resume`]): it has them run then, and need not run them once more.
+#[derive(Clone)]
+pub struct Ran(Option<Arc<hint::Programs>>);
 
 impl fmt::Debug for Font<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -267,6 +295,65 @@ impl<'a> Font<'a> {
         })
     }
 
+    /// Where everything lies, to read these same bytes again with [`Font::again`].
+    pub fn plan(&self) -> Plan {
+        // Every table is a piece of `data`.
+        let at = |part: &[u8]| {
+            let from = (part.as_ptr() as usize).wrapping_sub(self.data.as_ptr() as usize);
+            (from, from.wrapping_add(part.len()))
+        };
+        Plan {
+            len: self.data.len(),
+            records: at(self.records),
+            num_tables: self.num_tables,
+            records_sorted: self.records_sorted,
+            units_per_em: self.units_per_em,
+            num_glyphs: self.num_glyphs,
+            ascender: self.ascender,
+            descender: self.descender,
+            num_hmetrics: self.num_hmetrics,
+            loca: self.loca.map(at),
+            loca_format: self.loca_format,
+            glyf: self.glyf.map(at),
+            hmtx: self.hmtx.map(at),
+            cmap: self.cmap.map(at),
+            cmap_cache: self.cmap_cache,
+            post: self.post.map(at),
+        }
+    }
+
+    /// Reads again the bytes that `plan` was made from: the font [`Font::parse`] gave for them,
+    /// with nothing looked for. `None` if these cannot be those bytes.
+    pub fn again(data: &'a [u8], plan: &Plan) -> Option<Font<'a>> {
+        if data.len() != plan.len {
+            return None;
+        }
+        let part = |at: Option<(usize, usize)>| match at {
+            Some((a, b)) => data.get(a..b).map(Some),
+            None => Some(None),
+        };
+        Some(Font {
+            data,
+            records: data.get(plan.records.0..plan.records.1)?,
+            num_tables: plan.num_tables,
+            records_sorted: plan.records_sorted,
+            units_per_em: plan.units_per_em,
+            num_glyphs: plan.num_glyphs,
+            ascender: plan.ascender,
+            descender: plan.descender,
+            num_hmetrics: plan.num_hmetrics,
+            loca: part(plan.loca)?,
+            loca_format: plan.loca_format,
+            glyf: part(plan.glyf)?,
+            hmtx: part(plan.hmtx)?,
+            cmap: part(plan.cmap)?,
+            cmap_cache: plan.cmap_cache,
+            post: part(plan.post)?,
+            post_index: PostIndex::new(),
+            programs: OnceLock::new(),
+        })
+    }
+
     /// Units per em from `head`, falling back to `1000` only if `head` is missing/truncated or zero.
     #[inline]
     pub fn units_per_em(&self) -> u16 {
@@ -380,12 +467,22 @@ impl<'a> Font<'a> {
     }
 
     /// The font's programs, after the two that run before any glyph's.
-    fn programs(&self) -> Option<&hint::Programs<'a>> {
+    fn programs(&self) -> Option<&hint::Programs> {
         let run = || {
             let table = |tag| self.table(tag).unwrap_or(&[]);
-            hint::Programs::new(table(b"fpgm"), table(b"prep"), table(b"cvt "), self.table(b"maxp")?, self.units_per_em)
+            hint::Programs::new(table(b"fpgm"), table(b"prep"), table(b"cvt "), self.table(b"maxp")?, self.units_per_em).map(Arc::new)
         };
-        self.programs.get_or_init(run).as_ref()
+        self.programs.get_or_init(run).as_deref()
+    }
+
+    /// What the font's programs left, if they have been run: see [`Ran`].
+    pub fn ran(&self) -> Option<Ran> {
+        self.programs.get().map(|p| Ran(p.clone()))
+    }
+
+    /// Takes the font's programs as run already: `ran` must come from these same bytes read before.
+    pub fn resume(&self, ran: &Ran) {
+        let _ = self.programs.set(ran.0.clone());
     }
 
     /// How far up a glyph's column starts and how far down it ends, for a glyph whose outline reaches up to

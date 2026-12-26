@@ -23,6 +23,7 @@ use crate::geom::IRect;
 mod area;
 mod bands;
 mod direct;
+mod letters;
 mod small;
 mod sweep;
 
@@ -31,6 +32,7 @@ mod reference;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use letters::{Letter, sort_out};
 pub use sweep::Scratch;
 use sweep::{Chain, Ctx, REACH};
 
@@ -736,6 +738,9 @@ enum Body {
     Rect([f64; 4]),
     /// The coverage of every pixel of the box.
     Cells([f32; SHAPE_CELLS]),
+    /// Letters that add up, and the shape of what was left for the sweep, which has nothing in
+    /// common with them.
+    Letters(Box<(Box<[Letter]>, Option<Shape>)>),
 }
 
 impl std::fmt::Debug for Shape {
@@ -745,7 +750,32 @@ impl std::fmt::Debug for Shape {
 }
 
 impl Shape {
+    /// The shape of `letters`, which have nothing in common with one another nor with `rest`, and
+    /// of `rest` with them, within the pixels of `lim`. `None` when nothing would be painted.
+    pub(crate) fn of_letters(letters: Vec<Letter>, rest: Option<Shape>, lim: IRect) -> Option<Shape> {
+        if letters.is_empty() {
+            return rest;
+        }
+        let mut clip = rest.as_ref().map_or(IRect::EMPTY, |s| s.clip);
+        for l in &letters {
+            let b = l.b.intersect(&lim);
+            if !b.is_empty() {
+                clip = if clip.is_empty() { b } else { IRect { x0: clip.x0.min(b.x0), y0: clip.y0.min(b.y0), x1: clip.x1.max(b.x1), y1: clip.y1.max(b.y1) } };
+            }
+        }
+        if clip.is_empty() {
+            return None;
+        }
+        Some(Shape { clip, body: Body::Letters(Box::new((letters.into_boxed_slice(), rest))), lone: false })
+    }
+
     /// The pixels the shape can touch.
+    /// Whether it is letters that are each painted by itself.
+    #[cfg(test)]
+    pub(crate) fn is_letters(&self) -> bool {
+        matches!(self.body, Body::Letters(_))
+    }
+
     pub fn bounds(&self) -> IRect {
         self.clip
     }
@@ -755,6 +785,7 @@ impl Shape {
         size_of::<Shape>()
             + match &self.body {
                 Body::Outline { pts, chains, reach, .. } => size_of_val(&pts[..]) + size_of_val(&chains[..]) + size_of_val(&reach[..]),
+                Body::Letters(l) => size_of_val(&**l) + size_of_val(&l.0[..]) + l.1.as_ref().map_or(0, |s| s.bytes() - size_of::<Shape>()),
                 _ => 0,
             }
     }
@@ -818,6 +849,11 @@ impl Shape {
             Body::Outline { pts, chains, reach, even_odd, bands, scale } => {
                 let cx = Ctx { pts, chains, reach, clip: b, even_odd: *even_odd, bands: *bands, scale: *scale };
                 sweep::rows(&cx, ws, y0, y1);
+                ws.take()
+            }
+            Body::Letters(l) => {
+                let rest = l.1.as_ref().map(|s| s.rows(ws, y0, y1));
+                letters::rows(&l.0, rest.as_ref(), b, ws, y0, y1);
                 ws.take()
             }
             Body::Rect(r) => small::rect_cov(r, b, y0, y1),

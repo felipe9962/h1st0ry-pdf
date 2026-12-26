@@ -32,6 +32,29 @@ const INNER_MOST: u32 = 64;
 pub(super) const SSAA_HUGE_SHAPE: usize = 65536;
 /// Rows processed per dense chunk (keeps fixed-point active edges and tile buffers in L2 cache).
 pub(super) const SSAA_CHUNK_ROWS: usize = 16;
+/// Sample lines to a pixel row in [`ssaa_chunk`], from the fewest to the most: even counts, and
+/// none a multiple of five (see [`phases`]).
+pub(super) const LINES: [usize; 6] = [14, 16, 24, 32, 48, 64];
+const MOST_LINES: usize = 64;
+/// Chains through a pixel that one sample line is for.
+const CHAINS_A_LINE: f64 = 5.0;
+/// Steps along chains, to a pixel row, past which lines are spared.
+const LINE_STEPS: f64 = (1u64 << 25) as f64;
+
+/// Sample lines to a pixel row for rows `width` wide whose pixels have each `crowd` chains running
+/// through them. What a row covers is exact along a line and guessed between two, and between two
+/// it turns wherever chains start, end or cross: the more chains, the more turns, and the more
+/// lines it takes to follow them. The work grows with the lines, so the most crowded rows of all
+/// get fewer again.
+pub(super) fn lines_for(crowd: f64, width: usize) -> usize {
+    let want = crowd / CHAINS_A_LINE;
+    let most = LINE_STEPS / (crowd * width as f64).max(1.0);
+    let mut k = LINES.iter().position(|&n| n as f64 >= want).unwrap_or(LINES.len() - 1);
+    while k > 0 && LINES[k] as f64 > most {
+        k -= 1;
+    }
+    LINES[k]
+}
 
 /// A chain that takes part in the current row.
 #[derive(Clone, Copy)]
@@ -92,7 +115,7 @@ impl Heights {
 struct SsaaShort {
     xq: u32,
     dxq: i32,
-    /// Exclusive end sub-row inside the chunk (`1..=SY * SSAA_CHUNK_ROWS`).
+    /// Exclusive end sub-row inside the chunk (`1..=MOST_LINES * SSAA_CHUNK_ROWS`).
     end_sub: u16,
     dir: i8,
 }
@@ -380,23 +403,19 @@ fn combine_nz(u_sum: u32, w_sum: i64, w2_sum: f64, area: f64, full: u32, inv_ful
     us as f32
 }
 
-const fn make_phases<const N: usize, const Q_BITS: u32>() -> ([u32; N], [f64; N]) {
-    let mut pq = [0u32; N];
-    let mut pf = [0.0f64; N];
-    let q_scale = (1u64 << Q_BITS) as f64;
-    let is_pow2 = N.is_power_of_two();
-    let bits = N.trailing_zeros();
-    let mut i = 0;
-    while i < N {
-        let perm = if is_pow2 {
-            ((i as u32).reverse_bits() >> (32 - bits)) as usize
-        } else {
-            (i * 5 + 3) % N
-        };
-        let f = (2 * perm + 1) as f64 / (2 * N) as f64;
+/// Where in a sub-column each of `n` sample lines of a row rounds its crossings, in fixed point and
+/// as a fraction: all different, and far apart from one line to the next, so that what the rounding
+/// adds on one line it takes away on another. `n` is a power of two or shares no factor with five.
+fn phases(n: usize, q_bits: u32) -> ([u32; MOST_LINES], [f64; MOST_LINES]) {
+    let mut pq = [0u32; MOST_LINES];
+    let mut pf = [0.0f64; MOST_LINES];
+    let q_scale = (1u64 << q_bits) as f64;
+    let bits = n.trailing_zeros();
+    for i in 0..n {
+        let perm = if n.is_power_of_two() { ((i as u32).reverse_bits() >> (32 - bits)) as usize } else { (i * 5 + 3) % n };
+        let f = (2 * perm + 1) as f64 / (2 * n) as f64;
         pf[i] = f;
         pq[i] = (f * q_scale) as u32;
-        i += 1;
     }
     (pq, pf)
 }
@@ -532,30 +551,34 @@ fn acc_spanning_area_blk(
 
 /// Rasterises a chunk of `y0..y1` (`y1 - y0 <= SSAA_CHUNK_ROWS`) directly from `cx.chains` into
 /// `ws.out` using horizontally tiled subpixel winding buffers paired with exact signed-area
-/// accumulation as a control variate for the NonZero rule.
-pub(super) fn ssaa_chunk(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
-    const SY: usize = 14;
+/// accumulation as a control variate for the NonZero rule. `sy`, one of [`LINES`], is how many
+/// lines sample each pixel row (see [`lines_for`]).
+pub(super) fn ssaa_chunk(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32, sy: usize) {
     const SX: usize = 256;
     const TILE_SHIFT: usize = 8;
     const TILE_W: usize = 1 << TILE_SHIFT; // 256 px -> 256 * 256 * 1 B = 64 KB (fits in L2)
     const Q_BITS: u32 = 15; // (256 * 256) << 15 = 2^31; with phase < 2^15 fits in u32
     const Q_ONE: i64 = 1 << Q_BITS;
-    const MAX_SUB: usize = SY * SSAA_CHUNK_ROWS;
-    const FULL: u16 = (SY * SX) as u16;
-    const INV_FULL: f64 = 1.0 / FULL as f64;
+    const MAX_SUB: usize = MOST_LINES * SSAA_CHUNK_ROWS;
     const SX_F: f64 = SX as f64;
-    const H: f64 = 1.0 / SY as f64;
     const Q_PX: f64 = (Q_ONE as f64) * SX_F;
-    const PHASES: ([u32; SY], [f64; SY]) = make_phases::<SY, Q_BITS>();
-    const PHASE: [u32; SY] = PHASES.0;
-    const PHASE_F: [f64; SY] = PHASES.1;
+    debug_assert!(LINES.contains(&sy));
+    let full = (sy * SX) as u16;
+    let inv_full = 1.0 / full as f64;
+    let sub_h = 1.0 / sy as f64;
+    let (phase, row_phase) = phases(sy, Q_BITS);
 
     if y1 <= y0 || cx.clip.width() <= 0 {
         return;
     }
     let rows = (y1 - y0) as usize;
-    let n_sub = rows * SY;
+    let n_sub = rows * sy;
     debug_assert!(rows > 0 && n_sub <= MAX_SUB);
+    // The phase of every sample line of the chunk.
+    let mut phase_f = [0.0f64; MAX_SUB];
+    for (s, f) in phase_f[..n_sub].iter_mut().enumerate() {
+        *f = row_phase[s % sy];
+    }
 
     let w = cx.clip.width() as usize;
     let wf = w as f64;
@@ -613,7 +636,7 @@ pub(super) fn ssaa_chunk(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
         let tsw_hi = (tsw as i64) << Q_BITS;
         let len = s1 - s0;
         if len == 1 {
-            let xf = (lx0 * SX_F + PHASE_F[s0 % SY]).clamp(0.0, tsw as f64);
+            let xf = (lx0 * SX_F + phase_f[s0]).clamp(0.0, tsw as f64);
             dense.tile_hits[t].push((s0 as u16, xf as u32, dir));
             return;
         }
@@ -641,7 +664,7 @@ pub(super) fn ssaa_chunk(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
         }
         for s in s0..s1 {
             let xm = lx0 + (s - s0) as f64 * step_x;
-            let xf = (xm * SX_F + PHASE_F[s % SY]).clamp(0.0, tsw as f64);
+            let xf = (xm * SX_F + phase_f[s]).clamp(0.0, tsw as f64);
             dense.tile_hits[t].push((s as u16, xf as u32, dir));
         }
     };
@@ -700,7 +723,7 @@ pub(super) fn ssaa_chunk(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
                     }
                 }
             }
-            let step_x = sl * H;
+            let step_x = sl * sub_h;
             let xm0 = xa_all + 0.5 * step_x;
             let xm1 = xb_all - 0.5 * step_x;
             let (x_lo, x_hi) = (lesser(xm0, xm1), greater(xm0, xm1));
@@ -713,7 +736,7 @@ pub(super) fn ssaa_chunk(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
                 }
             }
             let n_sub_f = n_sub as f64;
-            let inv_step = inv_asl * SY as f64;
+            let inv_step = inv_asl * sy as f64;
             if step_x > 0.0 {
                 let mut s_cur = 0usize;
                 if xm0 <= 0.0 {
@@ -851,25 +874,25 @@ pub(super) fn ssaa_chunk(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
         let mut s0 = if p[1] <= y0f {
             0usize
         } else {
-            (((p[1] - y0f) * SY as f64 + 0.5) as usize).min(n_sub)
+            (((p[1] - y0f) * sy as f64 + 0.5) as usize).min(n_sub)
         };
-        if s0 < n_sub && y0f + (s0 as f64 + 0.5) * H <= p[1] {
+        if s0 < n_sub && y0f + (s0 as f64 + 0.5) * sub_h <= p[1] {
             s0 += 1;
         }
         let mut s1 = if q[1] >= y1f {
             n_sub
         } else {
-            (((q[1] - y0f) * SY as f64 + 0.5) as usize).min(n_sub)
+            (((q[1] - y0f) * sy as f64 + 0.5) as usize).min(n_sub)
         };
-        if s1 > s0 && y0f + ((s1 - 1) as f64 + 0.5) * H >= q[1] {
+        if s1 > s0 && y0f + ((s1 - 1) as f64 + 0.5) * sub_h >= q[1] {
             s1 -= 1;
         }
         if s0 >= s1 {
             return;
         }
-        let ym0 = y0f + (s0 as f64 + 0.5) * H;
+        let ym0 = y0f + (s0 as f64 + 0.5) * sub_h;
         let xm0 = (p[0] + (ym0 - p[1]) * sl) - cx0;
-        let step_x = sl * H;
+        let step_x = sl * sub_h;
         if !xm0.is_finite() || !step_x.is_finite() {
             return;
         }
@@ -1121,8 +1144,8 @@ pub(super) fn ssaa_chunk(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
                 let mut u_cnt = 0u16;
                 let mut w_sum = 0i64;
                 let mut w2_sum = 0.0f64;
-                for sb in 0..SY {
-                    let wind = carry_wind[r * SY + sb];
+                for sb in 0..sy {
+                    let wind = carry_wind[r * sy + sb];
                     if even_odd {
                         if (wind & 1) != 0 {
                             u_cnt += SX as u16;
@@ -1136,11 +1159,11 @@ pub(super) fn ssaa_chunk(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
                 }
                 let dst = &mut dense.cov[r * w + tx0..r * w + tx0 + tw];
                 if even_odd {
-                    dst.fill((u_cnt as f64 * INV_FULL) as f32);
+                    dst.fill((u_cnt as f64 * inv_full) as f32);
                 } else {
                     let a_row = &dense.area[r * w + tx0..r * w + tx0 + tw];
                     for lx in 0..tw {
-                        dst[lx] = combine_nz(u_cnt as u32, w_sum, w2_sum, a_row[lx], FULL as u32, INV_FULL);
+                        dst[lx] = combine_nz(u_cnt as u32, w_sum, w2_sum, a_row[lx], full as u32, inv_full);
                     }
                 }
             }
@@ -1200,10 +1223,10 @@ pub(super) fn ssaa_chunk(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
                 px_w[..tw].fill(0);
                 px_w2[..tw].fill(0.0);
             }
-            for pair in 0..(SY / 2) {
+            for pair in 0..(sy / 2) {
                 let sb0 = pair * 2;
                 let sb1 = sb0 + 1;
-                let s0 = r * SY + sb0;
+                let s0 = r * sy + sb0;
                 let s1 = s0 + 1;
                 let enter_end0 = dense.counts[s0] as usize;
                 if enter_end0 > enter_start {
@@ -1220,8 +1243,8 @@ pub(super) fn ssaa_chunk(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
                 let hits1 = &dense.hit_sorted[hit_end0..hit_end1];
                 hit_start = hit_end1;
 
-                let p0 = PHASE[sb0];
-                let p1 = PHASE[sb1];
+                let p0 = phase[sb0];
+                let p1 = phase[sb1];
                 let s0_next = (s0 + 1) as u16;
                 let s1_next = (s1 + 1) as u16;
                 dense.overflow.clear();
@@ -1381,12 +1404,12 @@ pub(super) fn ssaa_chunk(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
             let dst = &mut dense.cov[r * w + tx0..r * w + tx0 + tw];
             if even_odd {
                 for lx in 0..tw {
-                    dst[lx] = (px_cov[lx] as f64 * INV_FULL) as f32;
+                    dst[lx] = (px_cov[lx] as f64 * inv_full) as f32;
                 }
             } else {
                 let a_row = &dense.area[r * w + tx0..r * w + tx0 + tw];
                 for lx in 0..tw {
-                    dst[lx] = combine_nz(px_cov[lx] as u32, px_w[lx], px_w2[lx], a_row[lx], FULL as u32, INV_FULL);
+                    dst[lx] = combine_nz(px_cov[lx] as u32, px_w[lx], px_w2[lx], a_row[lx], full as u32, inv_full);
                 }
             }
         }
@@ -2206,7 +2229,12 @@ fn knots(cx: &Ctx, ws: &mut Scratch, a: usize, b: usize, from: usize, ya: f64, y
         while q < end && ws.keys[q] & LOT == 0 {
             q += 1;
         }
-        if q > p + 1 && tangled(&ws.keys[p..q], &ws.xt, &ws.xb, eps) {
+        if q > p + 1 && tangled(&ws.keys[p..q], &ws.xt, &ws.xb, eps) && idle(cx, &ws.keys[p..q], wind) {
+            // However these cross, nothing starts or ends at any of them.
+            for j in p..q {
+                wind += 1 - 2 * (ws.keys[j] & 1) as i32;
+            }
+        } else if q > p + 1 && tangled(&ws.keys[p..q], &ws.xt, &ws.xb, eps) {
             for (ta, tb) in [(ya, ym), (ym, yb)] {
                 let tm = 0.5 * (ta + tb);
                 let check = levels > 1 && tb - ta > 1e-6;
@@ -2240,6 +2268,17 @@ fn knots(cx: &Ctx, ws: &mut Scratch, a: usize, b: usize, from: usize, ya: f64, y
         }
         p = q;
     }
+}
+
+/// Whether the chains of `keys`, to the left of which the winding number is `wind`, bound nothing
+/// in whatever order they come: every winding number that some of them can add up to is on the
+/// same side of the fill rule.
+#[inline]
+fn idle(cx: &Ctx, keys: &[u64], wind: i32) -> bool {
+    let up = keys.iter().filter(|&&k| k & 1 == 1).count() as i32;
+    let down = keys.len() as i32 - up;
+    let first = cx.inside(wind - up);
+    (wind - up + 1..=wind + down).all(|w| cx.inside(w) == first)
 }
 
 /// Sorts the keys of a few chains.

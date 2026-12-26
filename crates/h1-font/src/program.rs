@@ -25,29 +25,47 @@ impl Bytes {
 }
 
 /// An sfnt file. The parsed form borrows the bytes, so it can only be kept for static data; for
-/// embedded fonts it is made again when needed, which only reads the table directory.
+/// embedded fonts it is made again when needed, from where its tables were found to lie the first
+/// time: a glyph asks for it more than once, and a page has thousands. What the font's programs
+/// left the first time they were run is kept, and handed to it each time.
 pub struct Sfnt {
     data: Bytes,
     index: u32,
     parsed: Option<h1_ttf::Font<'static>>,
+    plan: Option<h1_ttf::Plan>,
+    ran: OnceLock<h1_ttf::Ran>,
 }
 
 impl Sfnt {
     fn new(data: Bytes, index: u32) -> Option<Sfnt> {
-        let parsed = match &data {
-            Bytes::Static(b) => Some(h1_ttf::Font::parse(b, index).ok()?),
-            Bytes::Shared(b) => {
-                h1_ttf::Font::parse(b, index).ok()?;
-                None
-            }
+        let (parsed, plan) = match &data {
+            Bytes::Static(b) => (Some(h1_ttf::Font::parse(b, index).ok()?), None),
+            Bytes::Shared(b) => (None, Some(h1_ttf::Font::parse(b, index).ok()?.plan())),
         };
-        Some(Sfnt { data, index, parsed })
+        Some(Sfnt { data, index, parsed, plan, ran: OnceLock::new() })
     }
 
     pub fn with<R>(&self, f: impl FnOnce(&h1_ttf::Font) -> R) -> Option<R> {
         match &self.parsed {
             Some(p) => Some(f(p)),
-            None => Some(f(&h1_ttf::Font::parse(self.data.get(), self.index).ok()?)),
+            None => {
+                let again = self.plan.as_ref().and_then(|p| h1_ttf::Font::again(self.data.get(), p));
+                let font = match again {
+                    Some(font) => font,
+                    None => h1_ttf::Font::parse(self.data.get(), self.index).ok()?,
+                };
+                let known = self.ran.get();
+                if let Some(ran) = known {
+                    font.resume(ran);
+                }
+                let r = f(&font);
+                if known.is_none()
+                    && let Some(ran) = font.ran()
+                {
+                    let _ = self.ran.set(ran);
+                }
+                Some(r)
+            }
         }
     }
 }

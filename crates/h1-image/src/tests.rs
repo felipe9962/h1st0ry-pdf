@@ -1485,3 +1485,78 @@ fn the_room_of_a_flate_stage() {
         assert!(room >= coded && room <= coded.saturating_add(coded / 4).saturating_add(4096), "{coded}: {room}");
     }
 }
+
+/// An image drawn no smaller than it is takes the short way to its pixels when they are asked for by
+/// rows, and they are those of the long way, value for value: all of it or a part, across its borders,
+/// with one value in a sample or three, of any depth up to eight bits, and whatever its colours
+/// run between.
+#[test]
+fn enlarged_images_take_the_short_way() {
+    let mut rng = Rng(0x1019);
+    let fill = [0.2, 0.4, 0.9];
+    let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let (mut short, mut long, mut edges) = (0, 0, 0);
+    for case in 0..500 {
+        let (iw, ih) = (1 + rng.below(24), 1 + rng.below(24));
+        let (nc, cs) = [(1, "DeviceGray"), (3, "DeviceRGB")][rng.below(2)];
+        let bpc = [8, 8, 8, 4, 2, 1][rng.below(6)];
+        let decode = match (rng.below(4), nc) {
+            (0, 1) => "/Decode[1 0]",
+            (1, 1) => "/Decode[0.25 0.875]",
+            (0, _) => "/Decode[1 0 0 1 0.5 0.25]",
+            _ => "",
+        };
+        let stride = (iw * nc * bpc).div_ceil(8);
+        let dict = format!("/Width {iw}/Height {ih}/BitsPerComponent {bpc}/ColorSpace/{cs}{decode}");
+        let doc = document(&[(dict, rng.bytes(stride * ih))]);
+        let img = load(&doc, 0).unwrap();
+        // A stretch of the image, or one that goes beyond it, and at least a pixel for each sample
+        // of it: but now and then fewer.
+        let mut side = |n: usize| {
+            let n = n as f64;
+            let (a, b) = match rng.below(4) {
+                0 => (0.0, n),
+                1 => (rng.below(n as usize) as f64, n),
+                _ => {
+                    let (a, b) = ((1.3 * rng.unit() - 0.15) * n, (1.3 * rng.unit() - 0.15) * n);
+                    (a.min(b), a.max(b) + 0.05)
+                }
+            };
+            let grow = match rng.below(10) {
+                0 => 0.4,
+                1 | 2 => 1.0,
+                _ => 1.0 + rng.unit() * rng.below(9) as f64,
+            };
+            (a, b, (((b - a) * grow).ceil() as usize).max(1))
+        };
+        let ((x0, x1, w), (y0, y1, h)) = (side(iw), side(ih));
+        let src = [x0, y0, x1, y1];
+        let what = format!("{case}: {iw}x{ih} of {nc} at {bpc} bits {decode}, {src:?} as {w}x{h}");
+        let Some(Straight::Pixels(whole)) = img.render_straight(&doc, src, w as u32, h as u32, fill, false, None) else { panic!("{what}") };
+        let Some(Straight::Rows(rows)) = img.render_straight(&doc, src, w as u32, h as u32, fill, true, None) else { continue };
+        match rows.near() {
+            Some(_) => short += 1,
+            None => long += 1,
+        }
+        let (across, down) = rows.covers();
+        edges += (rows.near().is_some() && across.iter().chain(down).any(|c| *c != 1.0 && *c != 0.0)) as usize;
+        let draw = |a: usize, b: usize| {
+            let mut out = vec![7.0f32; (b - a) * w * 4];
+            rows.draw(a..b, &mut out);
+            assert!(same(&out, &whole.data[a * w * 4..b * w * 4]), "{what}: rows {a}..{b}");
+        };
+        draw(0, h);
+        for y in (0..h).rev().step_by(1 + h / 16) {
+            draw(y, y + 1);
+        }
+        for _ in 0..6 {
+            let a = rng.below(h);
+            draw(a, a + 1 + rng.below(h - a));
+        }
+        // More rows than it has: those that it has not are left with nothing.
+        let mut out = vec![7.0f32; 3 * w * 4];
+        rows.draw(h - 1..h + 2, &mut out);
+        assert!(same(&out[..w * 4], &whole.data[(h - 1) * w * 4..]) && out[w * 4..].iter().all(|v| v.to_bits() == 0), "{what}: past the end");
+    }
+    assert!(short > 200 && long > 10 && edges > 60, "{short} the short way, {long} the long one, {edges} with edges");
+}

@@ -27,7 +27,8 @@ use h1_core::sys::pool;
 use h1_font::Font;
 
 use super::Interp;
-use crate::canvas::{Blend, Clip, SoftMask};
+use crate::canvas::{Blend, Clip, Mask, SoftMask};
+use h1_core::cov::Cov;
 use crate::code::{NUMERIC, op};
 use crate::speck::Speck;
 use crate::tape::{Dab, Tape};
@@ -1331,6 +1332,60 @@ impl HairJob {
     }
 }
 
+/// Pixels in the box of a thin stroke up to which its ink is worked out for a canvas that takes no
+/// dabs.
+const COVER_AREA: usize = 1 << 22;
+
+impl HairJob {
+    /// How much of each pixel the stroke of the subpaths `verbs`, whose points are `p`, covers:
+    /// the ink [`HairJob::lay`] lays as dabs, for a canvas that takes none. Nothing when the box
+    /// of the path within the limits is too large to keep a length for every pixel of it.
+    fn cover(&self, verbs: &[Verb], p: &[Point]) -> Option<Cov> {
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        let dev: Vec<Point> = p
+            .iter()
+            .map(|q| {
+                let q = self.m.apply(q.x, q.y);
+                let d = [q.x, q.y];
+                for k in 0..2 {
+                    lo[k] = if d[k] < lo[k] { d[k] } else { lo[k] };
+                    hi[k] = if d[k] > hi[k] { d[k] } else { hi[k] };
+                }
+                q
+            })
+            .collect();
+        let at = |i: usize| dev[i];
+        let mut keys = Vec::new();
+        keys_of(verbs, at, &self.guard(), &self.edge(), |key, _, _| keys.push(key));
+        let mut table = vec![0u64; keys.len() * 2];
+        sift_own(&mut table, &mut keys);
+        let lim = self.lim;
+        let clamp = |v: f64, lo: i32, hi: i32| v.clamp(lo as f64, hi as f64) as i32;
+        let (x0, y0) = (clamp(lo[0].floor(), lim.x0, lim.x1), clamp(lo[1].floor(), lim.y0, lim.y1));
+        let (x1, y1) = (clamp(hi[0].floor() + 1.0, lim.x0, lim.x1), clamp(hi[1].floor() + 1.0, lim.y0, lim.y1));
+        let (w, h) = ((x1 - x0).max(0), (y1 - y0).max(0));
+        let area = w as usize * h as usize;
+        if area > COVER_AREA {
+            return None;
+        }
+        let mut cov = Cov::new(y0);
+        if area == 0 {
+            return Some(cov);
+        }
+        let mut grid = Grid { x0, y0, w, h, len: vec![0; area] };
+        self.trace(&mut grid, verbs, at, Some(&keys));
+        self.cap(&mut grid, verbs, at);
+        let mut vals: Vec<f32> = Vec::with_capacity(w as usize);
+        for row in grid.len.chunks_exact(w as usize) {
+            vals.clear();
+            vals.extend(row.iter().map(|&len| (len as f64 * (1.0 / STEPS) * self.weight).min(1.0) as f32));
+            cov.push_values(x0, &vals);
+            cov.end_row();
+        }
+        Some(cov)
+    }
+}
+
 impl HairInk {
     /// Adds what the caps add, once all the path is in: the ends are then forgotten.
     fn cap(&self) {
@@ -1775,15 +1830,22 @@ impl Interp<'_> {
         Some((sides + 1, used))
     }
 
-    /// How to lay the stroke of the path as ink, if its line is far thinner than a pixel: in every
-    /// pixel, the length of line in it times its width.
-    pub(super) fn hair_job(&mut self, lim: IRect) -> Option<HairJob> {
+    /// The width in pixels of the line of the path, if it is far thinner than a pixel and its
+    /// stroke can be laid as ink: in every pixel, the length of line in it times its width.
+    fn hair_width(&self) -> Option<f64> {
         let m = self.t.gs.ctm;
         let line = &self.t.gs.line;
         let (scale, max) = (m.mean_scale(), m.max_scale());
         let width = line.width * max;
         // Zero is the thinnest line of the device, not a thin one; dashes are for the stroker.
-        if !(line.width > 0.0 && width <= HAIR && scale > 0.0 && max <= scale * 1.02) || !line.dash.is_empty() || !self.lod_ok(true) {
+        (line.width > 0.0 && width <= HAIR && scale > 0.0 && max <= scale * 1.02 && line.dash.is_empty()).then_some(width)
+    }
+
+    /// How to lay the stroke of the path as ink, if [`Interp::hair_width`] says it can be.
+    pub(super) fn hair_job(&mut self, lim: IRect) -> Option<HairJob> {
+        let m = self.t.gs.ctm;
+        let width = self.hair_width()?;
+        if !self.lod_ok(true) {
             return None;
         }
         let smask = self.dab_mask();
@@ -1791,9 +1853,27 @@ impl Interp<'_> {
         Some(HairJob { m, lim, weight: width, alpha: gs.stroke_alpha, rgb: gs.stroke.rgb, cap: gs.line.cap, clip: gs.clip.clone(), blend: gs.blend, smask })
     }
 
+    /// [`Interp::stroke_hair`] on a canvas that takes no dabs, as the texture of a group is: the
+    /// same ink, as how much of each pixel the stroke covers, so that a line is the same line
+    /// wherever it is drawn.
+    fn stroke_hair_cover(&mut self, lim: IRect) -> bool {
+        let Some(width) = self.hair_width() else { return false };
+        if self.t.hidden != 0 {
+            return false;
+        }
+        let gs = &self.t.gs;
+        let job = HairJob { m: gs.ctm, lim, weight: width, alpha: 1.0, rgb: [0.0; 3], cap: gs.line.cap, clip: gs.clip.clone(), blend: gs.blend, smask: None };
+        let Some(cov) = job.cover(&self.t.path.verbs, &self.t.path.pts) else { return false };
+        self.paint(Mask::Cov(cov), true, 1.0);
+        true
+    }
+
     /// Lays the stroke of the path as ink if [`Interp::hair_job`] says it can be. Says whether it did.
     pub(super) fn stroke_hair(&mut self, lim: IRect) -> bool {
         let _p = h1_core::prof!("lod.hair");
+        if !self.t.canvas.can_dab() {
+            return self.stroke_hair_cover(lim);
+        }
         let Some(job) = self.hair_job(lim) else { return false };
         let path = &self.t.path;
         let Some(tape) = self.t.canvas.dabbing(&self.t.gs.clip, job.blend, job.smask.as_ref()) else { return false };

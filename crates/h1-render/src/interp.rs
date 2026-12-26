@@ -507,6 +507,8 @@ pub struct Interp<'a> {
     os: f64,
     /// Pixels of the page's target per pixel of the device (above 1 when drawn finer to be reduced).
     dev: f64,
+    /// Texels of the pattern texture being drawn per pixel of the target its pattern is laid on.
+    tiled: f64,
     deadline: Option<Instant>,
     /// Bytes of large blocks alive past which room is made (see `crowded`), and those past which
     /// the page is left as it is.
@@ -628,6 +630,7 @@ impl<'a> Interp<'a> {
             glyph_depth: 0,
             os: 1.0,
             dev: 1.0,
+            tiled: 1.0,
             deadline,
             roomy: live.saturating_add(room),
             most: live.saturating_add(room.saturating_mul(2)),
@@ -1545,16 +1548,19 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// Whether what is filled with the fill colour of the state can be left for the canvas to work
-    /// out: it records, and the colour is a plain one, which needs not know where the shape is.
-    pub(crate) fn leaves_for_later(&self) -> bool {
-        self.t.canvas.taping() && self.t.gs.fill.pattern.is_none()
+    /// Whether what is painted with the fill colour of the state, or with that for strokes, can be
+    /// left for the canvas to work out: it records, and the colour is a plain one, which needs not
+    /// know where the shape is.
+    pub(crate) fn leaves_for_later(&self, stroke: bool) -> bool {
+        let gs = &self.t.gs;
+        self.t.canvas.taping() && if stroke { &gs.stroke } else { &gs.fill }.pattern.is_none()
     }
 
-    /// Paints with the fill colour of the state letters whose shape is still to be worked out. Only
-    /// while [`Interp::leaves_for_later`].
-    pub(crate) fn paint_later(&mut self, later: h1_core::later::Later) {
-        let (rgb, alpha) = (self.t.gs.fill.rgb, self.t.gs.fill_alpha);
+    /// Paints with the fill colour of the state, or with that for strokes, letters whose shape is
+    /// still to be worked out. Only while [`Interp::leaves_for_later`].
+    pub(crate) fn paint_later(&mut self, later: h1_core::later::Later, stroke: bool) {
+        let gs = &self.t.gs;
+        let (rgb, alpha) = if stroke { (gs.stroke.rgb, gs.stroke_alpha) } else { (gs.fill.rgb, gs.fill_alpha) };
         let mask = self.current_mask();
         let p = Paint { src: Source::Solid(rgb), alpha, blend: self.t.gs.blend, smask: mask.as_ref() };
         self.t.canvas.fill_later(later, &self.t.gs.clip, &p);
@@ -1602,7 +1608,7 @@ impl<'a> Interp<'a> {
         let region = self.reach();
         if !region.is_empty() {
             let ctm = self.t.gs.ctm;
-            if let Some(sh) = self.shades.shader(s, &ctm, region, false) {
+            if let Some(sh) = self.shades.shader(s, &ctm, region, false, self.os > 1.0) {
                 let mask = self.current_mask();
                 let p = Paint { src: Source::of(&sh), alpha: self.t.gs.fill_alpha, blend: self.t.gs.blend, smask: mask.as_ref() };
                 self.t.canvas.fill_clip(&self.t.gs.clip, &p);
@@ -1712,7 +1718,7 @@ impl<'a> Interp<'a> {
             self.t.gs = saved;
             return;
         }
-        if !force_group && form.group.as_ref().is_some_and(|g| g.isolated && !g.knockout) && self.draw_cached(form, &saved) {
+        if !force_group && form.group.as_ref().is_some_and(|g| g.isolated && !g.knockout) && (self.draw_cached(form, &saved) || self.draw_fine(form, &saved)) {
             self.t.gs = saved;
             return;
         }
@@ -1876,7 +1882,7 @@ impl<'a> Interp<'a> {
 
     fn pattern_shader(&mut self, pat: &Arc<Pattern>, rgb: [f32; 3], region: IRect) -> Option<Arc<dyn Shader>> {
         match &**pat {
-            Pattern::Shading { shading, matrix } => self.shades.shader(shading, &matrix.then(&self.base), region, true),
+            Pattern::Shading { shading, matrix } => self.shades.shader(shading, &matrix.then(&self.base), region, true, self.os > 1.0),
             Pattern::Tiling(t) => self.tiling_shader(t, rgb, region),
         }
     }
@@ -1927,9 +1933,15 @@ impl<'a> Interp<'a> {
             let tiles = (i0 as i64, i1 as i64, j0 as i64, j1 as i64);
             return self.tiles_direct(form, &pm, xs, ys, tiles, color, region);
         }
-        // A texture of one period, finer than the device.
+        // A texture of one period, finer than the device. A pixel takes whole the texels inside it
+        // and of those at its rim the part it covers, as if each were the same all over. A cell
+        // that fills with patterns of its own is not: it has detail finer than any texel
+        // everywhere, so on its way to the page it is given more of them. One laid inside another
+        // texture keeps the usual count, since the texels above it average what it gets wrong.
+        let nested = form.resources.as_ref().and_then(|r| self.doc.key_dict(r, b"Pattern")).is_some_and(|d| !d.is_empty());
+        let finer = if nested { (NESTED_TEXELS / (self.tiled * self.os * self.dev)).max(4.0) } else { 4.0 };
         let size = |d: f64| -> u32 {
-            let want = (4.0 * d).min(d.max(1024.0)).clamp(128.0, MOST_TEXELS);
+            let want = (finer * d).min(d.max(1024.0)).clamp(128.0, MOST_TEXELS);
             (want.ceil() as u32).next_power_of_two()
         };
         let (tw, th) = (size(dx), size(dy));
@@ -1944,6 +1956,8 @@ impl<'a> Interp<'a> {
                 let kx = ((bbox.width() / xs).ceil() as i64 - 1).clamp(0, 4096);
                 let ky = ((bbox.height() / ys).ceil() as i64 - 1).clamp(0, 4096 / (kx + 1));
                 let form = form.clone();
+                let inner = self.tiled * ((tw as f64 / dx) * (th as f64 / dy)).sqrt();
+                let tiled = std::mem::replace(&mut self.tiled, inner);
                 let canvas = self.aside(Canvas::transparent(rect), gs, color.is_some(), |me| {
                     for j in -ky..=0 {
                         for i in -kx..=0 {
@@ -1952,6 +1966,7 @@ impl<'a> Interp<'a> {
                         }
                     }
                 });
+                self.tiled = tiled;
                 let tex = Arc::new(Tex::new(&canvas.layers[0].px, tw as usize, th as usize, true));
                 if !self.stopped {
                     self.cache.bytes += tex.bytes();
@@ -2044,6 +2059,9 @@ impl<'a> Interp<'a> {
 
 /// The longest side, in texels, of the texture of a pattern.
 const MOST_TEXELS: f64 = 4096.0;
+
+/// Texels to a pixel of the device, each way, in the texture of a cell that fills with patterns.
+const NESTED_TEXELS: f64 = 16.0;
 
 /// The longest side, in texels, of the texture that stands in for cells askew to the pixels.
 const ASKEW_SIDE: f64 = 2048.0;

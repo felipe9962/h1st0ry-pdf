@@ -128,6 +128,12 @@ impl Converter {
         }
     }
 
+    /// Whether `row` gives bytes, one for each value of a sample as it is written: values that map
+    /// linearly, of eight bits at the most.
+    pub fn narrow(&self) -> bool {
+        matches!(self.kind, Kind::Linear(_)) && self.packing.bpc <= 8
+    }
+
     fn linear_max(&self) -> f64 {
         match self.packing.bpc {
             16 => 65535.0,

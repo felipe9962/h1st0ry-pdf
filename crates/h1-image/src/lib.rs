@@ -5,6 +5,7 @@
 //! memory are decompressed, filtered and added up in pieces, by several threads, and never held whole.
 
 mod convert;
+mod near;
 mod paint;
 mod reduce;
 mod resident;
@@ -16,11 +17,12 @@ use convert::Blend;
 use h1_core::doc::Document;
 use h1_core::object::{Dict, ObjRef, Object, Stream, StreamData};
 use h1_core::sys::pool;
+use near::Near;
 use paint::{Alpha, Canvas, Painter};
 use reduce::Grid;
 use source::{Access, Body, Layer, Role, Samples, expired};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -64,9 +66,15 @@ pub struct Rows {
     samples: Arc<Samples<'static>>,
     grid: Arc<Grid>,
     fill: [f32; 3],
+    /// The short way to its pixels, if it has one: looked for the first time that they are drawn.
+    near: OnceLock<Option<Near>>,
 }
 
 impl Rows {
+    fn near(&self) -> Option<&Near> {
+        self.near.get_or_init(|| Near::new(&self.samples, &self.grid)).as_ref()
+    }
+
     /// Pixels across and down.
     pub fn size(&self) -> (usize, usize) {
         (self.grid.x.spans.len(), self.grid.y.spans.len())
@@ -92,6 +100,11 @@ impl Rows {
     pub fn draw(&self, rows: Range<usize>, out: &mut [f32]) {
         let rows = rows.start.min(self.size().1)..rows.end.min(self.size().1);
         let p = Painter::laid(&self.samples, self.grid.clone(), self.fill);
+        if let Some(near) = self.near()
+            && near.draw(&p, &self.samples, &self.grid, rows.clone(), out)
+        {
+            return;
+        }
         let canvas = Canvas::part(&p, rows.start, out).straight(true);
         if !rows.is_empty() {
             let mut worker = p.worker(rows.clone());
@@ -266,7 +279,7 @@ impl Image {
             && matches!(&kept.body, Body::Bytes(b) if b.len() < len * std::mem::size_of::<f32>())
         {
             let grid = Painter::new(kept, rect, w, h, fill).grid();
-            return Some(Straight::Rows(Rows { samples: kept.clone(), grid, fill }));
+            return Some(Straight::Rows(Rows { samples: kept.clone(), grid, fill, near: OnceLock::new() }));
         }
         let mut out = Pixmap { width: w, height: h, data: zeros(len)? };
         let painter = Painter::new(base, rect, w, h, fill);

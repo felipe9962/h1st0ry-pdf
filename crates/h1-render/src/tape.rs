@@ -19,7 +19,7 @@ use h1_core::later::Later;
 use h1_core::raster::{Raster, Scratch, Shape};
 use h1_core::sys::{Fresh, SharedMut, limit, pool};
 
-use crate::canvas::{Blend, Canvas, Chain, Clip, Coat, Paint, Shader, SoftMask, Source, dabs, dabs_in, rgb8};
+use crate::canvas::{Blend, Canvas, Chain, Clip, Coat, Paint, Rest, Shader, SoftMask, Source, dabs, dabs_in, rgb8};
 use crate::clip::{
     ClipNode, ClipWork, Cover, MARK_DEPTH, SampleScan, SpanGrid, clip_samples, collect_step_nodes, commit_span, commit_veil, each_px, intersect_chain_leaf_to_root, intersect_clip_shape,
     intersect_raster_shape, is_descendant,
@@ -37,9 +37,12 @@ const MAX_CMDS: usize = 1 << 17;
 const MAX_BYTES: usize = 384 << 20;
 /// Bytes of images, shadings and masks kept before the tape is played ahead of time.
 const MAX_HELD: usize = 512 << 20;
-/// Shapes left for later that a thread makes at a time (see [`Tape::ripen`]): a handful, since
-/// one may be a line of letters and the next a single one.
-const RIPEN: usize = 8;
+/// Outlines of the shapes left for later that a thread makes at a time, or a few more (see
+/// [`Tape::ripen`]): what they take is as the outlines they are of, one a line of letters and the
+/// next a single one.
+const RIPEN: usize = 32;
+/// What a line to stroke counts for among them.
+const RIPEN_LINE: usize = 8;
 /// Values (pixels × 4) of a band canvas: about what fits in a second-level cache.
 pub(crate) const BAND_VALUES: i32 = 1 << 17;
 /// Parts of that size below which work is not shared out among the threads: waking them costs
@@ -163,7 +166,15 @@ struct Unripe {
     bytes: usize,
     /// Its paint is a plain colour laid the usual way.
     plain: bool,
+    /// Which way the shapes that have joined it lie from each other (see [`Later::clear_of`]).
+    way: Option<bool>,
+    /// The first and the last of the bands it is filed under.
+    span: (u32, u32),
 }
+
+/// Most outlines of a shape left for later that others have joined (see [`Tape::join_later`]): a
+/// shape is swept row by row with all that crosses the row at hand.
+const JOINED: usize = 64;
 
 pub struct Tape {
     w: i32,
@@ -173,6 +184,9 @@ pub struct Tape {
     cmds: Vec<Cmd>,
     /// The operations whose shape is still to be made, in order.
     laters: Vec<u32>,
+    /// One more than the index of the last operation recorded, when its shape is still to be made
+    /// and nothing has been recorded after it: neither an operation nor a dab. Nought otherwise.
+    tail: u32,
     /// Indices into `cmds` for every band, in order, and its runs of dabs (see `DABS`).
     bins: Vec<Vec<u32>>,
     /// The dabs of every band.
@@ -521,6 +535,8 @@ struct Work {
     raster: Raster,
     clip: ClipWork,
     seams: Seams,
+    /// What has been made ready of each row of a light band (see `Tape::replay_light`).
+    rest: Rest,
 }
 
 thread_local! {
@@ -530,7 +546,26 @@ thread_local! {
         raster: Raster::new(),
         clip: ClipWork::default(),
         seams: Seams::default(),
+        rest: Rest::default(),
     });
+}
+
+/// Fills 8-bit RGB pixels with one colour.
+#[inline]
+fn flat(out: &mut [u8], rgb: [u8; 3]) {
+    if rgb[0] == rgb[1] && rgb[1] == rgb[2] {
+        out.fill(rgb[0]);
+    } else {
+        for p in out.chunks_exact_mut(3) {
+            p.copy_from_slice(&rgb);
+        }
+    }
+}
+
+/// Whether the coverage `cov` is all of the pixels of `band`, whole.
+#[inline]
+fn all_of(cov: &Cov, band: IRect) -> bool {
+    cov.as_rect().is_some_and(|r| r.x0 <= band.x0 && r.y0 <= band.y0 && r.x1 >= band.x1 && r.y1 >= band.y1)
 }
 
 impl Tape {
@@ -545,6 +580,7 @@ impl Tape {
             rows,
             cmds: Vec::new(),
             laters: Vec::new(),
+            tail: 0,
             bins: (0..n).map(|_| Vec::new()).collect(),
             dabs: (0..n).map(|_| Vec::new()).collect(),
             stores: Vec::new(),
@@ -745,6 +781,8 @@ impl Tape {
     /// Lays the marks gathered so far: something else comes after them.
     #[inline]
     fn settle(&mut self) {
+        // Whatever asks for this records something after the last operation.
+        self.tail = 0;
         if !self.specks.is_empty() {
             self.lay_specks();
         }
@@ -1124,6 +1162,7 @@ impl Tape {
             // No band would have it, but what it counts for is told by the shape.
             return self.ripe(later, clip, p);
         }
+        let Some(later) = self.join_later(later, b, clip, p) else { return self.ahead() };
         if !clip.is_rect() {
             Self::warn(p);
         }
@@ -1132,15 +1171,77 @@ impl Tape {
         self.bytes += bytes;
         self.effort(b, Some(p), bytes);
         let plain = matches!(p.src, Source::Solid(_)) && p.blend == Blend::Normal && p.smask.is_none();
-        let unripe = Unripe { later, rect: r, work: self.work - before, bytes, plain };
+        let span = ((b.y0.max(r.y0) / self.rows) as u32, ((b.y1.min(r.y1) - 1) / self.rows) as u32);
+        let unripe = Unripe { later, rect: r, work: self.work - before, bytes, plain, way: None, span };
         let filed = self.file(b.y0, b.y1, Cmd::Later { later: Box::new(unripe), clip: clip.clone(), pen: Pen::of(p) });
         debug_assert!(filed, "a shape left for later that no band has");
         if filed {
+            self.tail = self.cmds.len() as u32;
             self.laters.push(self.cmds.len() as u32 - 1);
             self.hold(clip);
             self.hold_paint(p);
         }
         self.ahead();
+    }
+
+    /// Has a shape left for later, which paints within `b`, be part of the one recorded last
+    /// instead of an operation of its own, and gives it back if that cannot be. It can when nothing
+    /// has been recorded since, both are painted with the same colour the same way under the same
+    /// clip, and no pixel is touched by both (see [`Later::clear_of`]): the letters of a line that
+    /// are shown one by one. Every pixel is then painted once with what the one shape leaves on it,
+    /// which is what the two would have left, and there is one shape to make, to keep and to let go
+    /// of in place of many.
+    fn join_later(&mut self, later: Later, b: IRect, clip: &Clip, p: &Paint<'_>) -> Option<Later> {
+        if self.tail == 0 || !self.specks.is_empty() {
+            return Some(later);
+        }
+        let k = self.tail as usize - 1;
+        let r = self.rect();
+        let way = match self.cmds.get(k) {
+            Some(Cmd::Later { later: last, clip: c, pen }) => {
+                let same_clip = c.rect == clip.rect
+                    && match (&c.mask, &clip.mask) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        _ => false,
+                    };
+                let same_pen = matches!((&pen.ink, &p.src), (Ink::Solid(a), Source::Solid(b)) if a == b)
+                    && pen.alpha == p.alpha
+                    && pen.blend == p.blend
+                    && pen.smask.is_none()
+                    && p.smask.is_none();
+                if same_clip && same_pen && last.rect == r && last.later.len() < JOINED { last.later.clear_of(&later, last.way) } else { None }
+            }
+            _ => None,
+        };
+        let Some(way) = way else { return Some(later) };
+        // It counts for what it would have by itself.
+        let bytes = later.bytes();
+        let before = self.work;
+        self.bytes += bytes;
+        self.effort(b, Some(p), bytes);
+        let work = self.work - before;
+        // The rows of the two together are those of one and those of the other: `b` is what the
+        // box of the newcomer rounds out to under the same limits as the box of the one it joins,
+        // and the box of both is the smallest that holds the two.
+        let span = ((b.y0.max(r.y0) / self.rows) as u32, ((b.y1.min(r.y1) - 1) / self.rows) as u32);
+        let Some(Cmd::Later { later: last, .. }) = self.cmds.get_mut(k) else { return None };
+        let old = last.span;
+        let new = (old.0.min(span.0), old.1.max(span.1));
+        last.later.absorb(later);
+        last.work += work;
+        last.bytes += bytes;
+        last.way = Some(way);
+        last.span = new;
+        debug_assert!({
+            let all = last.later.bounds().intersect(&clip.rect);
+            new == ((all.y0.max(r.y0) / self.rows) as u32, ((all.y1.min(r.y1) - 1) / self.rows) as u32)
+        });
+        // The bands it has come to touch have nothing after it either.
+        for band in (new.0..old.0).chain(old.1 + 1..=new.1) {
+            self.bins[band as usize].push(k as u32);
+        }
+        None
     }
 
     /// [`Tape::later`] with the shape made here and now.
@@ -1185,16 +1286,34 @@ impl Tape {
         let mut made: Vec<Option<Shape>> = Vec::new();
         made.resize_with(laters.len(), || None);
         {
+            // Where each lot begins among them, and where the last ends.
+            let mut lots: Vec<u32> = vec![0];
+            let mut held = 0;
+            for (i, &k) in laters.iter().enumerate() {
+                if held >= RIPEN {
+                    lots.push(i as u32);
+                    held = 0;
+                }
+                held += match &self.cmds[k as usize] {
+                    // A line has no outlines to fill.
+                    Cmd::Later { later, .. } => match later.later.len() {
+                        0 => RIPEN_LINE,
+                        n => n,
+                    },
+                    _ => 1,
+                };
+            }
+            lots.push(laters.len() as u32);
             let shared = SharedMut::new(&mut made[..]);
             let me = &*self;
-            let laters = &laters[..];
+            let (laters, lots) = (&laters[..], &lots[..]);
             me.in_time(|| {
-                pool().run(laters.len().div_ceil(RIPEN), |j| {
+                pool().run(lots.len() - 1, |j| {
                     if me.out_of_time() {
                         return;
                     }
                     let make = |raster: &mut Raster| {
-                        for i in j * RIPEN..((j + 1) * RIPEN).min(laters.len()) {
+                        for i in lots[j] as usize..lots[j + 1] as usize {
                             if let Cmd::Later { later, .. } = &me.cmds[laters[i] as usize] {
                                 // SAFETY: every `j` is handed out once, so nobody else writes these.
                                 unsafe { shared.get()[i] = later.later.make(raster) };
@@ -1213,7 +1332,7 @@ impl Tape {
         let mut gone: Vec<(u32, u32)> = Vec::new();
         for (&k, shape) in laters.iter().zip(made) {
             let Cmd::Later { later, clip, pen } = std::mem::replace(&mut self.cmds[k as usize], Cmd::Gone) else { continue };
-            let Unripe { later, rect: r, work, bytes, plain } = *later;
+            let Unripe { later, rect: r, work, bytes, plain, .. } = *later;
             self.work = self.work.saturating_sub(work);
             self.bytes = self.bytes.saturating_sub(bytes);
             let told = later.bounds().intersect(&clip.rect);
@@ -2001,6 +2120,135 @@ impl Tape {
         }
     }
 
+    /// Whether band `i` is nothing but shapes in plain colour laid the usual way, one after the
+    /// other: one that [`Tape::replay_light`] paints.
+    fn light(&self, i: usize) -> bool {
+        if self.nested {
+            return false;
+        }
+        let bin = &self.bins[i];
+        let plain = bin.iter().all(|&k| {
+            k & DABS == 0
+                && match &self.cmds[k as usize] {
+                    Cmd::Fill { pen, .. } | Cmd::Shape { pen, .. } => {
+                        matches!(pen.ink, Ink::Solid(_)) && pen.blend == Blend::Normal && pen.smask.is_none() && pen.alpha > 0.0
+                    }
+                    _ => false,
+                }
+        });
+        // What would be laid from the front (see `coats`) is left to be laid so.
+        let mut seen = 0;
+        plain && self.coats(i, 0, &mut seen, 0) == 0 && seen >= bin.len()
+    }
+
+    /// Paints band `i`, which is [`Tape::light`], and turns it into the 8-bit rows `dst`, without
+    /// going over the pixels that nothing falls on. The band begins as what it would hold after
+    /// the paper, or after the opaque paint that covers all of it before anything else, and only
+    /// the stretches of each row that a shape reaches are made ready, painted on as [`Tape::one`]
+    /// would and turned into bytes; the rest is filled with what its beginning comes to. Nor is
+    /// what the first opaque paint covers whole painted, when it does not cover all the band: the
+    /// white box under a clip that so many pages begin with, whose borders fall inside pixels. Its
+    /// borders are painted, and the rest of it is told like the paper. Pixel for pixel it is what
+    /// [`Tape::replay`] and [`rgb8`] leave.
+    fn replay_light(&self, i: usize, w: &mut Work, dst: &mut [u8]) {
+        let band = self.band_rect(i);
+        let Work { canvas, ws, raster, clip: cw, seams, rest } = w;
+        {
+            let _p = h1_core::prof!("band.reset");
+            canvas.reset_unready(band);
+            if self.watch {
+                canvas.watch();
+            }
+            rest.begin(band.y0, band.y1);
+        }
+        cw.clear_cache();
+        seams.begin(band);
+        let mut asked = 0;
+        for &k in &self.bins[i] {
+            if self.over(&mut asked) {
+                break;
+            }
+            let made;
+            let (cov, clip, pen, beside) = match &self.cmds[k as usize] {
+                Cmd::Fill { cov, clip, pen } => (&**cov, clip, pen, None),
+                Cmd::Shape { shape, clip, pen } => {
+                    let b = shape.bounds();
+                    let (y0, y1) = (band.y0.max(clip.rect.y0).max(b.y0), band.y1.min(clip.rect.y1).min(b.y1));
+                    if y0 >= y1 {
+                        continue;
+                    }
+                    let _p = h1_core::prof!("band.raster");
+                    made = shape.rows(ws, y0, y1);
+                    (&made, clip, pen, if shape.lone { None } else { Some(b) })
+                }
+                _ => continue,
+            };
+            let Ink::Solid(rgb) = pen.ink else { continue };
+            let _p = h1_core::prof!("band.fill");
+            let lim = band.intersect(&clip.rect);
+            let c = clip.cov_in(lim, band, raster, cw);
+            // Opaque paint all over a band with nothing on it: the band begins with it.
+            if rest.bare() && pen.alpha >= 1.0 && lim == band && all_of(cov, band) && c.is_none_or(|c| all_of(c, band)) {
+                rest.ground = [rgb[0], rgb[1], rgb[2], 1.0];
+                continue;
+            }
+            // The first paint to fall on the band, and opaque: what it covers whole holds its
+            // colour without being painted, and the canvas makes ready the rest of what it paints.
+            let first = rest.bare() && pen.alpha >= 1.0;
+            if first {
+                rest.over = [rgb[0], rgb[1], rgb[2], 1.0];
+                canvas.rest = Some(std::mem::take(rest));
+            } else {
+                let layer = &mut canvas.layers[0];
+                for y in cov.y0.max(lim.y0)..cov.y1().min(lim.y1) {
+                    let runs = cov.row(y);
+                    let (Some(first), Some(last)) = (runs.first(), runs.last()) else { continue };
+                    let (x0, x1) = (first.x0.max(lim.x0), last.x1.min(lim.x1));
+                    if x0 < x1 {
+                        rest.reach(layer, y, x0, x1);
+                    }
+                }
+            }
+            match beside {
+                None => canvas.fill_with_cov(cov, clip.rect, c, &pen.paint()),
+                Some(b) => canvas.fill_beside(cov, clip.rect, c, &pen.paint(), seams, b),
+            }
+            if let Some(r) = canvas.rest.take() {
+                *rest = r;
+            }
+        }
+        self.met.fetch_add(canvas.met(), Ordering::Relaxed);
+        let _p = h1_core::prof!("band.rgb8");
+        let (mut paper, mut over) = ([0u8; 3], [0u8; 3]);
+        rgb8(&rest.ground, &mut paper);
+        rgb8(&rest.over, &mut over);
+        let wide = band.width().max(0) as usize;
+        let at = |x: i32| (x - band.x0) as usize;
+        let rows = dst.chunks_exact_mut(wide * 3).zip(canvas.layers[0].px.chunks_exact(wide * 4));
+        for ((row, px), r) in rows.zip(rest.rows()) {
+            // The pixels `a..b`, which are not ready: those of the stretch laid over the ground,
+            // and the ground before it and after it.
+            let (g0, g1) = r.inner;
+            let idle = |row: &mut [u8], a: i32, b: i32| {
+                let mut part = |a: i32, b: i32, rgb: [u8; 3]| {
+                    if a < b {
+                        flat(&mut row[at(a) * 3..at(b) * 3], rgb);
+                    }
+                };
+                part(a, b.min(g0), paper);
+                part(a.max(g0), b.min(g1), over);
+                part(a.max(g1), b, paper);
+            };
+            let mut x = band.x0;
+            for &(x0, x1) in r.ready() {
+                idle(row, x, x0);
+                rgb8(&px[at(x0) * 4..at(x1) * 4], &mut row[at(x0) * 3..at(x1) * 3]);
+                x = x1;
+            }
+            idle(row, x, band.x1);
+        }
+    }
+
     /// Paints operation `k` on the canvas of a band.
     #[inline]
     fn one(&self, k: u32, canvas: &mut Canvas, ws: &mut Scratch, raster: &mut Raster, cw: &mut ClipWork, seams: &mut Seams) {
@@ -2106,6 +2354,7 @@ impl Tape {
         }
         self.kept = kept;
         self.cmds.clear();
+        self.tail = 0;
         for b in &mut self.bins {
             b.clear();
         }
@@ -2175,6 +2424,9 @@ impl Tape {
                 } else {
                     WORK.with(|w| {
                         let w = &mut *w.borrow_mut();
+                        if k == 1 && w.canvas.plain_bottom() && me.light(i) {
+                            return me.replay_light(i, w, dst);
+                        }
                         {
                             let _p = h1_core::prof!("band.reset");
                             w.canvas.reset(me.band_rect(i));

@@ -67,9 +67,15 @@ pub(super) fn acc_piece(acc: &mut [f64], xa: f64, xb: f64, d: f64) {
 /// [`acc_piece`] for a segment that crosses pixel columns.
 #[inline]
 fn spread(acc: &mut [f64], c0: f64, c1: f64, i0: usize, i1: usize, d: f64) {
+    spread_by(acc, c0, c1, i0, i1, d / (c1 - c0));
+}
+
+/// [`acc_piece`] for a segment that crosses pixel columns, from `c0` in cell `i0` to `c1` in cell
+/// `i1`, by its signed height for every pixel it goes across.
+#[inline]
+pub(super) fn spread_by(acc: &mut [f64], c0: f64, c1: f64, i0: usize, i1: usize, dydx: f64) {
     let acc = &mut acc[i0..i1 + 2];
     let n = i1 - i0;
-    let dydx = d / (c1 - c0);
     let a = (i0 + 1) as f64 - c0;
     let h0 = a * dydx;
     acc[0] += h0 * a * 0.5;

@@ -30,7 +30,7 @@ const ROUNDING: f64 = 1.0;
 
 struct Fitter<'f, 'a> {
     font: &'f Font<'a>,
-    programs: &'f Programs<'a>,
+    programs: &'f Programs,
     glyf: &'f [u8],
     loca: &'f [u8],
     budget: OutlineBudget,

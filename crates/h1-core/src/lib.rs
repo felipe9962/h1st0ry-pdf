@@ -4,6 +4,7 @@ pub mod cov;
 pub mod doc;
 pub mod error;
 pub mod filters;
+mod flat;
 pub mod geom;
 pub mod inflate;
 pub mod later;

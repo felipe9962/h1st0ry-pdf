@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use h1_core::cov::{Cov, Span};
+use h1_core::cov::{Cov, Run, SOLID, Span};
 use h1_core::geom::IRect;
 use h1_core::raster::{Raster, Shape};
 use h1_core::sys::{SharedMut, pool};
@@ -533,11 +533,154 @@ pub(crate) struct Behind {
     left: usize,
 }
 
+/// Most stretches of a row of a band that are ready for paint, apart from each other.
+const STRETCHES: usize = 6;
+/// Stretches of a row nearer than this many pixels are one: what lies between them costs less to
+/// make ready than one more stretch to go through.
+const NEAR: i32 = 16;
+/// The fewest pixels of a stretch covered whole that is left as it is (see [`Rest::solid`]).
+const WIDE: i32 = 64;
+
+/// A row of a band painted without making all of it ready (see [`Rest`]).
+#[derive(Clone, Copy)]
+pub(crate) struct RestRow {
+    /// How many stretches are ready, and which: from left to right, apart from each other.
+    n: u8,
+    at: [(i32, i32); STRETCHES],
+    /// The stretch whose pixels hold the colour laid over the ground until they are made ready;
+    /// empty if there is none.
+    pub(crate) inner: (i32, i32),
+}
+
+impl RestRow {
+    const BARE: RestRow = RestRow { n: 0, at: [(0, 0); STRETCHES], inner: (i32::MAX, i32::MAX) };
+
+    /// The stretches that are ready, from left to right.
+    #[inline]
+    pub(crate) fn ready(&self) -> &[(i32, i32)] {
+        &self.at[..self.n as usize]
+    }
+}
+
+/// What the pixels of a band that have not been made ready for paint hold: `ground`, or `over`
+/// in one stretch of each row. A band of a page is mostly paper, or the plain colour laid on it
+/// first, and only what something else falls on is given pixels to paint on: the rest is told
+/// from here when the band is turned into bytes.
+#[derive(Default)]
+pub(crate) struct Rest {
+    rows: Vec<RestRow>,
+    y0: i32,
+    pub(crate) ground: [f32; 4],
+    pub(crate) over: [f32; 4],
+    /// Nothing has been made ready, and no row has a stretch of `over`.
+    bare: bool,
+}
+
+impl Rest {
+    /// Begins a band whose rows are `y0..y1`: none of it ready, all of it holding nothing.
+    pub(crate) fn begin(&mut self, y0: i32, y1: i32) {
+        self.rows.clear();
+        self.rows.resize((y1 - y0).max(0) as usize, RestRow::BARE);
+        (self.y0, self.ground, self.over, self.bare) = (y0, [0.0; 4], [0.0; 4], true);
+    }
+
+    #[inline]
+    pub(crate) fn bare(&self) -> bool {
+        self.bare
+    }
+
+    pub(crate) fn rows(&self) -> &[RestRow] {
+        &self.rows
+    }
+
+    /// Makes the pixels `x0..x1` of row `y` of `layer` ready for paint: those that are not are
+    /// given what they hold, and so are the ones between them and a stretch that is ready a few
+    /// pixels away, or the nearest one when the row has as many stretches as it can keep.
+    #[inline]
+    pub(crate) fn reach(&mut self, layer: &mut Layer, y: i32, x0: i32, x1: i32) {
+        self.bare = false;
+        let (ground, over) = (self.ground, self.over);
+        let row = &mut self.rows[(y - self.y0) as usize];
+        let n = row.n as usize;
+        // Most paint falls where other paint has.
+        if row.at[..n].iter().any(|s| s.0 <= x0 && x1 <= s.1) {
+            return;
+        }
+        // The stretches `i..j` are the ones it touches or comes near: one with it from now on.
+        let mut i = 0;
+        while i < n && row.at[i].1 + NEAR < x0 {
+            i += 1;
+        }
+        let mut j = i;
+        while j < n && row.at[j].0 - NEAR <= x1 {
+            j += 1;
+        }
+        if i == j && n == STRETCHES {
+            if i == n || (i > 0 && x0 - row.at[i - 1].1 <= row.at[i].0 - x1) {
+                i -= 1;
+            } else {
+                j += 1;
+            }
+        }
+        let (lo, hi) = if i < j { (x0.min(row.at[i].0), x1.max(row.at[j - 1].1)) } else { (x0, x1) };
+        let base = (y - layer.rect.y0) as usize * layer.w;
+        let left = layer.rect.x0;
+        let inner = row.inner;
+        let px = &mut layer.px;
+        let mut put = |a: i32, b: i32, v: &[f32; 4]| {
+            if a >= b {
+                return;
+            }
+            let px = &mut px[(base + (a - left) as usize) * 4..(base + (b - left) as usize) * 4];
+            if v.iter().all(|c| c.to_bits() == 0) {
+                px.fill(0.0);
+            } else {
+                for p in px.chunks_exact_mut(4) {
+                    p.copy_from_slice(v);
+                }
+            }
+        };
+        let mut lay = |a: i32, b: i32| {
+            put(a, b.min(inner.0), &ground);
+            put(a.max(inner.0), b.min(inner.1), &over);
+            put(a.max(inner.1), b, &ground);
+        };
+        let mut x = lo;
+        for s in &row.at[i..j] {
+            lay(x, s.0);
+            x = s.1;
+        }
+        lay(x, hi);
+        row.at.copy_within(j..n, i + 1);
+        row.at[i] = (lo, hi);
+        row.n = (n + 1 - (j - i)) as u8;
+    }
+
+    /// The pixels `x0..x1` of row `y` are covered whole by the first paint to fall on the band,
+    /// which is opaque and of the colour `over`. True if they are left as they are, holding `over`
+    /// from now on without being made ready: the first such stretch of the row, if it is a wide
+    /// one. Any other is made ready to be painted.
+    #[inline]
+    pub(crate) fn solid(&mut self, layer: &mut Layer, y: i32, x0: i32, x1: i32) -> bool {
+        let row = &mut self.rows[(y - self.y0) as usize];
+        if row.inner.0 >= row.inner.1 && x1 - x0 >= WIDE && !row.ready().iter().any(|s| s.0 < x1 && x0 < s.1) {
+            row.inner = (x0, x1);
+            self.bare = false;
+            return true;
+        }
+        self.reach(layer, y, x0, x1);
+        false
+    }
+}
+
 pub struct Canvas {
     pub layers: Vec<Layer>,
     scratch: Scratch,
     probe: Option<Probe>,
     behind: Option<Behind>,
+    /// When set, the pixels of the bottom layer are made ready as paint falls on them, and what
+    /// the first opaque paint covers whole is only noted (see [`Rest`]).
+    pub(crate) rest: Option<Rest>,
     /// Last evaluated clip mask on a direct (non-taping) canvas, to avoid re-rasterising it.
     clip_cache: Option<(Arc<ClipNode>, IRect, Arc<Cov>)>,
     clip_marks: Marks,
@@ -559,13 +702,13 @@ impl Canvas {
     pub fn new(w: i32, h: i32) -> Canvas {
         let mut base = Layer::new(IRect { x0: 0, y0: 0, x1: w, y1: h });
         base.px.fill(1.0);
-        Canvas { layers: vec![base], scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: None, listing: None }
+        Canvas { layers: vec![base], scratch: Scratch::default(), probe: None, behind: None, rest: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: None, listing: None }
     }
 
     /// A white page of `w × h` pixels whose paint is recorded and rendered by
     /// [`Canvas::into_rgb8`], in bands and on every thread.
     pub fn recording(w: i32, h: i32) -> Canvas {
-        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: Some(Box::new(Tape::new(w, h))), listing: None }
+        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, rest: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: Some(Box::new(Tape::new(w, h))), listing: None }
     }
 
     /// True when paint is being recorded instead of applied.
@@ -591,7 +734,7 @@ impl Canvas {
 
     /// A canvas that records what is painted on it.
     pub fn taped(tape: Tape) -> Canvas {
-        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: Some(Box::new(tape)), listing: None }
+        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, rest: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: Some(Box::new(tape)), listing: None }
     }
 
     /// Whether [`Canvas::dabbing`] gives a tape.
@@ -615,6 +758,21 @@ impl Canvas {
     /// is a group of its own that begins with nothing, and the paper is what shows in the end
     /// where nothing covers it ([`rgb8`]). What blends with what is under it finds no paper there.
     pub fn reset(&mut self, rect: IRect) {
+        self.reset_as(rect, true);
+    }
+
+    /// [`Canvas::reset`] for who makes every pixel ready before painting on it or reading it (see
+    /// `Tape::replay_light`): they are left holding whatever they held.
+    pub(crate) fn reset_unready(&mut self, rect: IRect) {
+        self.reset_as(rect, false);
+    }
+
+    /// Whether the bottom layer is laid on the plain way: no knockout, nothing kept beside it.
+    pub(crate) fn plain_bottom(&self) -> bool {
+        self.layers.first().is_some_and(|l| !l.knockout && l.ga.is_none() && l.backdrop.is_none())
+    }
+
+    fn reset_as(&mut self, rect: IRect, ready: bool) {
         self.listing = None;
         self.layers.truncate(1);
         if self.layers.is_empty() {
@@ -623,8 +781,11 @@ impl Canvas {
         let l = &mut self.layers[0];
         l.rect = rect;
         l.w = rect.width().max(0) as usize;
-        l.px.clear();
-        l.px.resize(l.w * rect.height().max(0) as usize * 4, 0.0);
+        let n = l.w * rect.height().max(0) as usize * 4;
+        if ready {
+            l.px.clear();
+        }
+        l.px.resize(n, 0.0);
         self.probe = None;
         self.behind = None;
         self.clip_cache = None;
@@ -682,7 +843,7 @@ impl Canvas {
 
     /// A canvas whose bottom layer is transparent (pattern cells, masks).
     pub fn transparent(rect: IRect) -> Canvas {
-        Canvas { layers: vec![Layer::new(rect)], scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: None, listing: None }
+        Canvas { layers: vec![Layer::new(rect)], scratch: Scratch::default(), probe: None, behind: None, rest: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: None, listing: None }
     }
 
     /// A canvas like [`Canvas::transparent`] that puts off the fills of paint that can wait, for
@@ -1068,7 +1229,7 @@ impl Canvas {
         if cov.is_empty() || p.alpha <= 0.0 && !self.top().knockout {
             return;
         }
-        let Canvas { layers, scratch, probe, behind, .. } = self;
+        let Canvas { layers, scratch, probe, behind, rest, .. } = self;
         let layer = layers.last_mut().unwrap();
         let lim = layer.rect.intersect(&clip_rect);
         let y0 = cov.y0.max(lim.y0);
@@ -1136,6 +1297,13 @@ impl Canvas {
                     }
                     return;
                 }
+                if let Some(rest) = rest.as_mut() {
+                    match s {
+                        Span::Solid if rest.solid(layer, y, cx0, cx1) => return,
+                        Span::Solid => {}
+                        Span::Aa(_) => rest.reach(layer, y, cx0, cx1),
+                    }
+                }
                 if let Some(pr) = &mut probe {
                     pr.note(y, cx0, cx1, &s, covers);
                 }
@@ -1147,18 +1315,15 @@ impl Canvas {
                     span_general(layer, scratch, y, cx0, cx1, s, p);
                 }
             };
-            match clip_cov {
-                None => {
-                    for r in runs {
-                        emit(r.x0, r.x1, cov.span(r));
-                    }
+            let rb = clip_cov.map(|c| c.row(y));
+            if rb.is_none_or(|rb| within(runs, rb)) {
+                for r in runs {
+                    emit(r.x0, r.x1, cov.span(r));
                 }
-                Some(c) => {
-                    let rb = c.row(y);
-                    if !rb.is_empty() {
-                        Cov::intersect_row(cov, runs, c, rb, &mut tmp, &mut emit);
-                    }
-                }
+            } else if let (Some(c), Some(rb)) = (clip_cov, rb)
+                && !rb.is_empty()
+            {
+                Cov::intersect_row(cov, runs, c, rb, &mut tmp, &mut emit);
             }
         }
     }
@@ -1175,7 +1340,7 @@ impl Canvas {
             Source::Solid(c) if plain && p.alpha > 0.0 && !top.knockout && top.ga.is_none() => c,
             _ => return self.fill_with_cov(cov, clip_rect, clip_cov, p),
         };
-        let Canvas { layers, probe, behind, .. } = self;
+        let Canvas { layers, probe, behind, rest, .. } = self;
         let layer = layers.last_mut().unwrap();
         let lim = layer.rect.intersect(&clip_rect);
         let covers = p.alpha >= 1.0;
@@ -1209,11 +1374,19 @@ impl Canvas {
                         }
                         return;
                     }
+                    if let Some(rest) = rest.as_mut()
+                        && rest.solid(layer, y, cx0, cx1)
+                    {
+                        return;
+                    }
                     if let Some(pr) = &mut probe {
                         pr.note(y, cx0, cx1, &s, covers);
                     }
                     return span_solid_normal(layer, y, cx0, cx1, s, rgb, p.alpha);
                 };
+                if let Some(rest) = rest.as_mut() {
+                    rest.reach(layer, y, cx0, cx1);
+                }
                 // What lies outside the clip is not known.
                 let before = if whole == cx0 { Some(1.0) } else { (cx0 > lim.x0).then_some(0.0) };
                 let e = Edge { y, x0: cx0, cov: &v[(cx0 - x0) as usize..(cx1 - x0) as usize], before, coat };
@@ -1233,6 +1406,7 @@ impl Canvas {
             let runs = cov.row(y);
             match clip_cov {
                 None => runs.iter().for_each(|r| emit(r.x0, r.x1, cov.span(r))),
+                Some(c) if within(runs, c.row(y)) => runs.iter().for_each(|r| emit(r.x0, r.x1, cov.span(r))),
                 Some(c) if !runs.is_empty() && !c.row(y).is_empty() => Cov::intersect_row(cov, runs, c, c.row(y), &mut tmp, &mut emit),
                 Some(_) => {}
             }
@@ -1515,6 +1689,16 @@ impl Canvas {
         rgb8(&base.px, &mut out);
         out
     }
+}
+
+/// Whether the runs `clip` of a row of a clip let through whole all that the runs `shape` of a
+/// shape cover of it: they lie in one stretch of the clip that is solid. Laid through such a clip
+/// the row is what it is under none, run for run (see [`Cov::intersect_row`]).
+#[inline]
+fn within(shape: &[Run], clip: &[Run]) -> bool {
+    let (Some(first), Some(last)) = (shape.first(), shape.last()) else { return false };
+    let at = clip.partition_point(|q| q.x1 <= first.x0);
+    clip.get(at).is_some_and(|q| q.a == SOLID && q.x0 <= first.x0 && last.x1 <= q.x1)
 }
 
 #[inline]

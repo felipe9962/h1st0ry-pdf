@@ -1149,9 +1149,10 @@ fn between(first: &[[i32; 2]], now: &mut [[i32; 2]], axis: usize, points: std::o
     }
 }
 
-/// A font's programs, with what the first two leave for every glyph's to start from.
-pub(crate) struct Programs<'a> {
-    code: [&'a [u8]; 2],
+/// A font's programs, with what the first two leave for every glyph's to start from. It keeps its own
+/// copy of the two, so it outlives the reading of the font it was made from.
+pub(crate) struct Programs {
+    code: [Vec<u8>; 2],
     known: Known,
     values: Vec<i32>,
     store: Vec<i32>,
@@ -1161,11 +1162,11 @@ pub(crate) struct Programs<'a> {
     ppem: i32,
 }
 
-impl<'a> Programs<'a> {
+impl Programs {
     /// Runs the font's program and the one for the size. `None` if either cannot be run to its end.
     ///
     /// `limits` is the table where the font says how much room its programs need.
-    pub(crate) fn new(font: &'a [u8], size: &'a [u8], values: &[u8], limits: &[u8], ppem: u16) -> Option<Programs<'a>> {
+    pub(crate) fn new(font: &[u8], size: &[u8], values: &[u8], limits: &[u8], ppem: u16) -> Option<Programs> {
         let limit = |at: usize| read_u16(limits, at).unwrap_or(0) as usize;
         let values: Vec<i32> =
             (0..values.len() / 2).filter_map(|i| read_i16(values, 2 * i)).map(|v| v as i32 * PIXEL).collect();
@@ -1194,7 +1195,7 @@ impl<'a> Programs<'a> {
             return None;
         }
         Some(Programs {
-            code: [font, size],
+            code: [font.to_vec(), size.to_vec()],
             known: machine.known.into_owned(),
             values: machine.values.into_owned(),
             store: machine.store.into_owned(),
@@ -1215,7 +1216,7 @@ impl<'a> Programs<'a> {
         let mut gs = if self.gs.control & 2 != 0 { State::new() } else { self.gs.clone() };
         gs.fresh();
         let mut machine = Machine {
-            code: [self.code[FONT], self.code[SIZE], code],
+            code: [&self.code[FONT], &self.code[SIZE], code],
             began: GLYPH,
             which: GLYPH,
             ip: 0,
@@ -1242,7 +1243,7 @@ mod tests {
     use super::*;
 
     /// A font's programs, with room for sixteen kept values, sixteen points of its own and a stack of 64.
-    fn programs<'a>(font: &'a [u8], size: &'a [u8], values: &[i16]) -> Option<Programs<'a>> {
+    fn programs(font: &[u8], size: &[u8], values: &[i16]) -> Option<Programs> {
         let mut limits = [0u8; 32];
         limits[16..18].copy_from_slice(&16u16.to_be_bytes());
         limits[18..20].copy_from_slice(&16u16.to_be_bytes());

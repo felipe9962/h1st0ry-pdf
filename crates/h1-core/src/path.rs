@@ -1,5 +1,8 @@
 //! Paths in user space and their flattening into device-space outlines.
 
+use std::sync::Arc;
+
+use crate::flat::{Flat, Flats};
 use crate::geom::{Matrix, Point, Rect};
 use crate::raster::{FillRule, Raster};
 
@@ -21,6 +24,9 @@ pub struct Path {
     has_cur: bool,
     /// Whether a contour is being built: there is a current point and nothing has been closed since.
     open: bool,
+    /// The path as polygons, for a path that is shared and so never changes: the outline of a
+    /// letter, which is filled again and again (see [`crate::flat`]).
+    flats: Flats,
 }
 
 /// Flattening tolerance in device pixels.
@@ -36,6 +42,16 @@ impl Path {
         self.pts.clear();
         self.has_cur = false;
         self.open = false;
+        if !self.flats.is_empty() {
+            self.flats = Flats::default();
+        }
+    }
+
+    /// The polygon of a shared path that is fine enough for the scales of `level` (see
+    /// [`crate::flat`]), made the first time it is asked for. `None` for a path that goes twice
+    /// over some place, which only the sweep fills as it should.
+    pub(crate) fn flat(self: &Arc<Path>, level: usize) -> Option<&Arc<Flat>> {
+        self.flats.get(self, level)
     }
 
     pub fn is_empty(&self) -> bool {

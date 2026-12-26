@@ -8,18 +8,24 @@
 //! as the group: it saves drawing the group again within a page, but a page that
 //! shows the group once draws it directly, whatever other pages left. A group whose
 //! content depends on the graphics state it inherits is kept once per state.
+//!
+//! A group that does nothing but place other forms, one of them more than once, is a picture
+//! made of copies, and copies laid over each other are not what they are when each is first
+//! brought down to the pixels of the page and laid then: one such group drawn directly on the
+//! page is put together at the samples of a texture, a strip at a time, and brought down after.
 
 use std::sync::Arc;
 
 use h1_core::geom::{IRect, Matrix};
-use h1_core::object::Dict;
+use h1_core::object::{Dict, Name, Object};
 use h1_core::stroke::StrokeStyle;
 
 use super::text::TextState;
-use super::{Form, GState, Interp, PaintState};
+use super::{Cat, Form, GState, Interp, PaintState, Res};
 use crate::canvas::{Blend, Canvas, Clip, Paint, Shader, Source};
 use crate::color::ColorSpace;
-use crate::tex::{Tex, TexShader};
+use crate::content::ContentLexer;
+use crate::tex::{LayerShader, Tex, TexShader};
 
 /// Texels per device pixel a texture aims for.
 const OVERSAMPLE: f64 = 4.0;
@@ -29,6 +35,12 @@ const MIN_SIDE: u32 = 64;
 const MAX_SIDE: u32 = 2048;
 /// Variants (inherited states) kept per form and size.
 const MAX_VARIANTS: usize = 8;
+/// The most content of a form that is read to see whether it only places others.
+const ARRANGED_BYTES: usize = 4096;
+/// Pixels of the page past which a group is not put together finer than the page.
+const FINE_AREA: usize = 1 << 21;
+/// Samples in a strip of a group put together finer than the page.
+const FINE_STRIP: usize = 1 << 20;
 
 /// The inherited graphics state a form can see.
 pub(super) struct Inherit {
@@ -103,7 +115,122 @@ fn side(d: f64) -> Option<u32> {
     }
 }
 
+/// The name of a form placed more than once by a content that does nothing but place forms.
+fn arranged(content: &[u8]) -> Option<Name> {
+    if content.len() > ARRANGED_BYTES {
+        return None;
+    }
+    let mut lx = ContentLexer::new(content);
+    let mut st: Vec<Object> = Vec::new();
+    let mut placed: Vec<Name> = Vec::new();
+    let mut twice = None;
+    while let Some(op) = lx.next_op(&mut st) {
+        match op {
+            b"q" | b"Q" | b"cm" | b"gs" => {}
+            b"Do" => {
+                let Some(Object::Name(n)) = st.last() else { return None };
+                if placed.contains(n) {
+                    twice = Some(n.clone());
+                } else {
+                    placed.push(n.clone());
+                }
+            }
+            _ => return None,
+        }
+        st.clear();
+    }
+    twice
+}
+
+/// Adds to `out`, rows of `w` pixels, the mean of each `k` by `k` samples of `px`, rows of `w * k`.
+fn reduce(px: &[f32], w: usize, k: usize, out: &mut [f32]) {
+    let each = 1.0 / (k * k) as f32;
+    for (o, rows) in out.chunks_exact_mut(w * 4).zip(px.chunks_exact(w * k * k * 4)) {
+        for row in rows.chunks_exact(w * k * 4) {
+            for (o, s) in o.chunks_exact_mut(4).zip(row.chunks_exact(k * 4)) {
+                for s in s.chunks_exact(4) {
+                    o[0] += s[0];
+                    o[1] += s[1];
+                    o[2] += s[2];
+                    o[3] += s[3];
+                }
+            }
+        }
+        for v in o.iter_mut() {
+            *v *= each;
+        }
+    }
+}
+
 impl<'a> Interp<'a> {
+    /// Draws an isolated group that only places other forms, one of them more than once, at the
+    /// samples of a texture, and paints what they come to. `saved` and the matrix are those of
+    /// [`Interp::draw_cached`], which is asked first. Returns false when the form is not such a
+    /// group, or is not drawn on the page, or covers too much of it.
+    pub(super) fn draw_fine(&mut self, form: &Arc<Form>, saved: &GState) -> bool {
+        let k = (OVERSAMPLE / (self.os * self.dev)).floor();
+        let b = form.bbox;
+        if !(k >= 2.0) || form.heavy.is_some() || self.t.canvas.in_knockout() || self.hidden() {
+            return false;
+        }
+        if !(b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite()) || b.width() <= 0.0 || b.height() <= 0.0 {
+            return false;
+        }
+        let Some(name) = arranged(&form.content) else { return false };
+        let res = match &form.resources {
+            Some(r) => std::mem::replace(&mut self.res, Some(r.clone())),
+            None => self.res.clone(),
+        };
+        let copies = matches!(self.lookup(Cat::XObject, &name), Res::Form(_));
+        self.res = res;
+        if !copies {
+            return false;
+        }
+        let m = self.t.gs.ctm;
+        let dev = IRect::covering(&m.transform_rect(&b));
+        let clip = saved.clip.intersect_rect(dev.intersect(&self.t.canvas.rect()));
+        if clip.is_empty() {
+            return true;
+        }
+        let rect = clip.rect;
+        let (w, h) = (rect.width() as usize, rect.height() as usize);
+        if w * h > FINE_AREA {
+            return false;
+        }
+        let k = k as usize;
+        let rows = (FINE_STRIP / (w * k * k)).max(1);
+        let mut acc = vec![0.0f32; w * h * 4];
+        let no_color = self.t.no_color;
+        for (i, out) in acc.chunks_mut(rows * w * 4).enumerate() {
+            let y0 = rect.y0 + (i * rows) as i32;
+            let y1 = y0 + (out.len() / (w * 4)) as i32;
+            let fine = IRect::new(rect.x0 * k as i32, y0 * k as i32, rect.x1 * k as i32, y1 * k as i32);
+            let mut gs = saved.clone();
+            gs.ctm = m.then(&Matrix::scale(k as f64, k as f64));
+            gs.clip = Clip::rect(fine);
+            gs.fill_alpha = 1.0;
+            gs.stroke_alpha = 1.0;
+            gs.blend = Blend::Normal;
+            gs.smask = None;
+            let finer = self.os * k as f64;
+            let os = std::mem::replace(&mut self.os, finer);
+            let canvas = self.aside(Canvas::transparent(fine), gs, no_color, |me| {
+                me.clip_user_rect(&b);
+                me.run_form(form);
+            });
+            self.os = os;
+            if self.stopped {
+                return true;
+            }
+            reduce(&canvas.layers[0].px, w, k, out);
+        }
+        let mask = self.current_mask();
+        let sh: Arc<dyn Shader> = Arc::new(LayerShader::from_premul(rect, acc));
+        let p = Paint { src: Source::Shader(&sh), alpha: saved.fill_alpha, blend: saved.blend, smask: mask.as_ref() };
+        self.t.canvas.fill_clip(&clip, &p);
+        true
+    }
+
     /// Draws an isolated group through its texture when it has one or deserves one. `saved` is
     /// the state at the `Do`; the current matrix already includes the form's. Returns false
     /// when the form has to be drawn directly.

@@ -15,6 +15,7 @@ use crate::cov::{Cov, Span};
 use crate::geom::{IRect, Matrix, Point, Rect};
 use crate::path::{Path, TOLERANCE, Verb};
 use crate::raster::{FillRule, Raster};
+use crate::sys::give_up;
 
 #[cfg(test)]
 mod reference;
@@ -60,6 +61,13 @@ impl StrokeStyle {
         let once: f64 = self.dash.iter().sum();
         if self.dash.len() % 2 == 1 { 2.0 * once } else { once }
     }
+
+    /// How far apart the dashes of the pattern come on average, in user space: its period shared
+    /// out among the dashes it has.
+    pub fn dash_pitch(&self) -> f64 {
+        let dashes = if self.dash.len() % 2 == 1 { self.dash.len() } else { self.dash.len() / 2 };
+        self.dash_period() / dashes.max(1) as f64
+    }
 }
 
 /// Dash patterns whose period is below this many device pixels are not
@@ -79,6 +87,9 @@ const FLAT_JOIN: f64 = 1.0 / 1024.0;
 /// Most dashes that are made at once. A path that takes more is stroked in parts of the page (see
 /// [`stroke_parts`]); those of one pixel that still take more have the gaps after them filled in.
 const MOST_DASHES: usize = 1 << 20;
+
+/// Lines or dashes made between one look at the clock and the next (see [`give_up`]).
+const ASK_LINES: u32 = 256;
 
 #[derive(Default)]
 struct Poly {
@@ -902,7 +913,8 @@ fn stroke_part(lines: &[Poly], style: &StrokeStyle, m: &Matrix, r: &mut Raster, 
             out.append(part);
         }
     }
-    if clip.is_empty() {
+    // Out of time, the parts that are left stay bare.
+    if clip.is_empty() || give_up() {
         return;
     }
     let (wide, high) = (clip.width(), clip.height());
@@ -1087,19 +1099,29 @@ fn stroke_lines(polys: &[Poly], style: &StrokeStyle, m: &Matrix, clip: IRect, wa
         right: Vec::new(),
         dev: Vec::new(),
     };
+    // The time is asked every so many lines or dashes: out of it, the ones that are left are not made.
+    let (mut since, mut out_of_time) = (0u32, false);
+    let mut late = || {
+        since += 1;
+        since % ASK_LINES == 0 && give_up()
+    };
     match &dashes {
         Some(dashes) => {
             for p in polys {
                 dashes.split(p, &mut told.made, &mut |dash| {
                     cx.polyline(dash);
-                    !cx.covered
+                    out_of_time = late();
+                    !cx.covered && !out_of_time
                 });
+                if out_of_time {
+                    break;
+                }
             }
         }
         None => {
             for p in polys {
                 cx.polyline(p);
-                if cx.covered {
+                if cx.covered || late() {
                     break;
                 }
             }
@@ -1408,6 +1430,57 @@ mod tests {
         assert!((250.0..=650.0).contains(&a), "anisotropic 1e13: {a}");
 
         assert!(t.elapsed() < Duration::from_secs(1), "huge dash tests took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_stroke_out_of_time_is_cut_short() {
+        use crate::sys::limit;
+        use std::time::{Duration, Instant};
+        // Thousands of lines, plain or dashed: with the time of the page out none of them is made
+        // to the end, and whoever set the time knows. With time to spare they are all there.
+        let clip = IRect { x0: 0, y0: 0, x1: 200, y1: 200 };
+        let mut path = Path::new();
+        for i in 0..3000 {
+            let y = 0.5 + 0.066 * i as f64;
+            path.move_to(-5.0, y);
+            path.line_to(205.0, y + 0.3);
+        }
+        let m = Matrix::IDENTITY;
+        for dash in [vec![], vec![3.0, 2.0]] {
+            let dashed = !dash.is_empty();
+            let style = StrokeStyle { width: 0.05, dash: dash.into(), ..StrokeStyle::default() };
+            let whole = |parts: bool| {
+                let mut r = Raster::new();
+                r.begin(clip);
+                if parts {
+                    let lines = lines_of(&path, &style, &m, clip);
+                    let mut out = Cov::new(clip.y0);
+                    stroke_part(&lines, &style, &m, &mut r, clip, 5000, &mut out);
+                    out.area()
+                } else {
+                    stroke_into(&path, &style, &m, &mut r);
+                    r.finish(FillRule::NonZero).area()
+                }
+            };
+            let want = whole(false);
+            assert!(want > if dashed { 15_000.0 } else { 25_000.0 }, "{want}");
+            {
+                let far = limit(Some(Instant::now() + Duration::from_secs(3600)));
+                assert_eq!(whole(false), want);
+                assert!((whole(true) - want).abs() < 0.03 * want);
+                assert!(!far.passed());
+            }
+            for parts in [false, true] {
+                if parts && !dashed {
+                    continue;
+                }
+                let over = limit(Some(Instant::now()));
+                let got = whole(parts);
+                assert!(over.passed());
+                assert!(got < 0.2 * want, "{got} of {want}");
+            }
+            assert_eq!(whole(false), want);
+        }
     }
 
     #[test]

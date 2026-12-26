@@ -115,6 +115,14 @@ impl Matrix {
         ((s1 + s2) * 0.5).max(0.0).sqrt()
     }
 
+    /// The smallest factor by which a length is scaled, in whatever direction that is.
+    pub fn min_scale(&self) -> f64 {
+        let (a, b, c, d) = (self.a, self.b, self.c, self.d);
+        let s1 = a * a + b * b + c * c + d * d;
+        let s2 = ((a * a + b * b - c * c - d * d).powi(2) + 4.0 * (a * c + b * d).powi(2)).sqrt();
+        ((s1 - s2) * 0.5).max(0.0).sqrt()
+    }
+
     /// Geometric mean scale (sqrt of |det|): the linear size factor for areas.
     pub fn mean_scale(&self) -> f64 {
         self.det().abs().sqrt()

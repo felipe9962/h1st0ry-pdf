@@ -153,6 +153,8 @@ fn only_for_whoever_has_the_address() {
     assert_eq!(page.status, 200);
     assert!(page.head.contains("Content-Security-Policy: default-src 'none'"));
     assert!(page.text().contains("visor.js"));
+    // Whose the program is, as `NOTICE` says it.
+    assert!(page.text().contains("H1st0ry PDF, de felipe9962"));
 
     let port = s.host.rsplit(':').next().unwrap();
     let ask = |path: &str, headers: &str| exchange(&mut s.connect(), &format!("GET {path} HTTP/1.1\r\n{headers}\r\n")).status;

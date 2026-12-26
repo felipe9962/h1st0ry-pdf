@@ -9,7 +9,7 @@ use h1_core::geom::{Matrix, Rect};
 use h1_core::sys::abreast;
 
 use crate::canvas::Canvas;
-use crate::interp::{Cache, Feed, Fleet, Interp, Layers, heavy};
+use crate::interp::{Cache, Feed, Fleet, Interp, Layers, WHOLE_MOST, heavy};
 use crate::tape::Painted;
 
 /// Largest image side the renderer accepts.
@@ -29,6 +29,8 @@ const FINE_WORK: u64 = 1 << 30;
 /// Where [`Fine::Auto`] gives up a second drawing all the same, for pages whose work says nothing of
 /// the time they take.
 const FINE_TOTAL: Duration = Duration::from_secs(40);
+/// The longest that what was read in time is still painted for once the time to read is up.
+pub const AFTER: Duration = Duration::from_secs(6);
 
 /// How [`Renderer::draw`] goes about it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,11 @@ pub struct Renderer {
     /// Reads and runs the content in order, on one thread, however much of it there is: what the
     /// other way, with every core at it, is held against.
     pub in_order: bool,
+    /// Bytes of memory that drawing a page may take, counted in large blocks, before what can be
+    /// made again is let go so that only what is in use stays; a page that takes twice as many is
+    /// left as it is, partial. Only where [`h1_core::sys::Counted`] is the allocator of the
+    /// program: nothing is counted otherwise.
+    pub room: usize,
 }
 
 pub struct Rendered {
@@ -69,7 +76,7 @@ pub struct Rendered {
     pub rgb: Vec<u8>,
     /// Page size in points, with /Rotate and /UserUnit applied.
     pub pt: [f64; 2],
-    /// The time budget ran out before the page was finished.
+    /// The time budget, or the room in memory, ran out before the page was finished.
     pub partial: bool,
     /// Edges that met in a thousand watched pixels of the first drawing (0 if nothing watched).
     pub met: u32,
@@ -94,7 +101,7 @@ impl Renderer {
     /// A renderer over a document other renderers use too, each on its own thread.
     pub fn shared(doc: Arc<Document>) -> Renderer {
         let layers = Layers::load(&doc);
-        Renderer { doc, cache: Cache::default(), layers, fine: Fine::Auto, in_order: false }
+        Renderer { doc, cache: Cache::default(), layers, fine: Fine::Auto, in_order: false, room: crate::interp::ROOM }
     }
 
     /// Forgets everything kept between pages (after a failure in the middle of one).
@@ -142,9 +149,9 @@ impl Renderer {
         let (again, until) = match self.fine {
             Fine::Never => (false, deadline),
             Fine::Auto => {
-                // The time there is to read the page is there again to paint it, and this is painting.
+                // What there is to paint the page after the time to read it, and this is painting.
                 let end = begun + FINE_TOTAL;
-                let last = deadline.and_then(|d| d.checked_add(d.saturating_duration_since(begun))).map_or(end, |d| d.min(end));
+                let last = deadline.and_then(|d| d.checked_add(d.saturating_duration_since(begun).min(AFTER))).map_or(end, |d| d.min(end));
                 (met >= MET && work <= FINE_WORK, Some(last))
             }
             Fine::Always => (true, deadline),
@@ -173,17 +180,24 @@ impl Renderer {
         // Content that is megabytes long is decoded and read on every core while it runs.
         let threads = if self.in_order { 1 } else { abreast() };
         let streams = self.doc.page_content_streams(&page);
-        let piecewise = threads > 1 && heavy(&self.doc, &streams);
+        let mut piecewise = threads > 1 && heavy(&self.doc, &streams);
         let content = if piecewise {
             Vec::new()
         } else {
             let _p = h1_core::prof!("page.content");
-            self.doc.page_content(&page)
+            // Little in the file may be much once decoded: that is read stream by stream too.
+            self.doc.page_content_within(page, WHOLE_MOST).unwrap_or_else(|| {
+                piecewise = true;
+                Vec::new()
+            })
         };
-        // What was read in time is still painted, for as long again: a small file may ask for hours of it.
-        let painted = deadline.and_then(|d| d.checked_add(d.saturating_duration_since(Instant::now())));
+        // What was read in time is still painted, for as long again and no longer than `AFTER`: a small
+        // file may ask for hours of it.
+        let painted = deadline.and_then(|d| d.checked_add(d.saturating_duration_since(Instant::now()).min(AFTER)));
         // Out of order first, where the content allows it; in order if that came to nothing.
         let mut fleet_on = threads > 1;
+        self.cache.room = Some(self.room);
+        let live = self.cache.air();
         loop {
             let mut canvas = Canvas::recording(w as i32, h as i32);
             if let Some(t) = canvas.tape() {
@@ -196,6 +210,7 @@ impl Renderer {
             self.cache.drawing += 1;
             let mut it = Interp::new(&self.doc, &mut self.cache, &self.layers, canvas, ctm, deadline);
             it.set_device(dev);
+            it.set_room(live);
             it.set_resources(page.resources.clone());
             it.set_beside(fleet_on);
             if piecewise {

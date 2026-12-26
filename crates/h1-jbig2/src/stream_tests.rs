@@ -1,6 +1,7 @@
 //! Tests of whole streams, made with the encoders of [`crate::test_support`], through [`decode`].
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use crate::bitmap::CombineOp;
 use crate::huffman::tests::CodeBook;
@@ -46,6 +47,7 @@ fn check_damaged(stream: &[u8], globals: Option<&[u8]>) {
     let limits = Limits {
         max_pixels: 1 << 18,
         max_alloc_bytes: 1 << 22,
+        until: None,
     };
     let mut rng = XorShift::new(stream.len() as u64);
     for i in 0..30 {
@@ -1183,6 +1185,7 @@ fn limits_are_enforced() {
     let limits = |max_pixels, max_alloc_bytes| Limits {
         max_pixels,
         max_alloc_bytes,
+        until: None,
     };
     let page = decode(&stream.bytes, None, &limits(1200, 200_000)).unwrap();
     assert!(page.data == image.to_bytes());
@@ -1193,4 +1196,25 @@ fn limits_are_enforced() {
     // Enough for the page, but not for the contexts of the region.
     let page = decode(&stream.bytes, None, &limits(1200, 10_000)).unwrap();
     assert!(page.data.iter().all(|&byte| byte == 0));
+}
+
+#[test]
+fn a_page_is_given_up_when_its_time_is_over() {
+    let mut rng = XorShift::new(31);
+    let mut stream = Stream::default();
+    // Enough rows for the clock to be looked at before the last.
+    stream.add_page(1200, 1000, 0, 0);
+    let image = Image::random(1200, 1000, &mut rng);
+    let data = generic_region(&image, (0, 0), CombineOp::Or, Some(0), false, &mut rng);
+    stream.add(kind::IMMEDIATE_GENERIC, &[], &data);
+    let limits = |until| Limits {
+        max_pixels: 1 << 22,
+        max_alloc_bytes: 1 << 26,
+        until,
+    };
+    let late = decode(&stream.bytes, None, &limits(Some(Instant::now())));
+    assert_eq!(late.err(), Some(Error::LimitExceeded("time")));
+    let soon = Instant::now() + Duration::from_secs(3600);
+    let page = decode(&stream.bytes, None, &limits(Some(soon))).unwrap();
+    assert!(page.data == image.to_bytes());
 }

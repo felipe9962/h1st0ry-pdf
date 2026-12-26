@@ -206,6 +206,7 @@ fn limits_apply_to_the_reduced_image() {
     let limits = |max_pixels, max_alloc_bytes| Limits {
         max_pixels,
         max_alloc_bytes,
+        until: None,
     };
     assert!(decode(&data, 0, &limits(113 * 89, 1 << 24)).is_ok());
     assert!(decode(&data, 0, &limits(113 * 89 - 1, 1 << 24)).is_err());

@@ -1,8 +1,120 @@
 //! Operating-system glue: read-only file mapping and a persistent worker pool.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
+
+// ---------------------------------------------------------------------------------------------
+// Memory
+// ---------------------------------------------------------------------------------------------
+
+/// The allocator of the system, counting the bytes of the large blocks that are alive. A program
+/// that wants a page to keep within bounds whatever its file asks for names this as its global
+/// allocator; in one that does not, [`large`] says that nothing is alive and nothing is held back.
+pub struct Counted;
+
+/// Blocks from this size on are counted: few enough that counting them costs nothing, and all
+/// that matters when memory runs short.
+const LARGE: usize = 64 << 10;
+
+static ALIVE: AtomicUsize = AtomicUsize::new(0);
+static MOST_ALIVE: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn taken(bytes: usize) {
+    if bytes >= LARGE {
+        let now = ALIVE.fetch_add(bytes, Ordering::Relaxed).wrapping_add(bytes);
+        MOST_ALIVE.fetch_max(now, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn given_back(bytes: usize) {
+    if bytes >= LARGE {
+        ALIVE.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: every call goes to the allocator of the system as it came; only the sizes are counted.
+unsafe impl GlobalAlloc for Counted {
+    #[inline]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract is that of the system allocator.
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            taken(layout.size());
+        }
+        p
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: as above.
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            taken(layout.size());
+        }
+        p
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: as above.
+        unsafe { System.dealloc(ptr, layout) };
+        given_back(layout.size());
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: as above.
+        let p = unsafe { System.realloc(ptr, layout, size) };
+        if !p.is_null() {
+            given_back(layout.size());
+            taken(size);
+        }
+        p
+    }
+}
+
+/// Bytes of the large blocks alive now, where [`Counted`] is the allocator of the program.
+#[inline]
+pub fn large() -> usize {
+    ALIVE.load(Ordering::Relaxed)
+}
+
+/// The most of them that were alive at once, since [`most_large_anew`] was last called if it was.
+pub fn most_large() -> usize {
+    MOST_ALIVE.load(Ordering::Relaxed)
+}
+
+/// Starts [`most_large`] again from what is alive now.
+pub fn most_large_anew() {
+    MOST_ALIVE.store(ALIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+/// The most memory that the program has had in use at once, in bytes, as the system counts it:
+/// blocks of every size, and the pages of the files it has mapped that it has read. `None` where
+/// the system does not tell.
+pub fn most_resident() -> Option<usize> {
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    {
+        unsafe extern "C" {
+            fn getrusage(who: i32, usage: *mut i64) -> i32;
+        }
+        // `struct rusage`: two times of sixteen bytes each, then fourteen numbers of eight, of
+        // which the first is the one asked for.
+        let mut usage = [0i64; 18];
+        // SAFETY: `usage` is as long as the structure the call fills in, and aligned like it.
+        if unsafe { getrusage(0, usage.as_mut_ptr()) } == 0 {
+            let most = usize::try_from(usage[4]).unwrap_or(0);
+            // In kilobytes, but for one system that says bytes.
+            return Some(if cfg!(target_os = "macos") { most } else { most.saturating_mul(1024) });
+        }
+    }
+    None
+}
 
 // ---------------------------------------------------------------------------------------------
 // File data
@@ -101,6 +213,9 @@ struct Job {
     next: Arc<AtomicUsize>,
     total: usize,
     panicked: Arc<AtomicBool>,
+    /// What the caller's long work is to be over by, and whether some of the job's was let go for it.
+    by: Option<Instant>,
+    let_go: Arc<AtomicBool>,
 }
 
 // SAFETY: the closure is Sync and outlives the job (see `Pool::run`).
@@ -129,6 +244,54 @@ pub struct Pool {
 
 thread_local! {
     static IN_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When the long work of this thread is to be over, and whether some was let go because it was not.
+    static BY: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static LET_GO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A time that the long work of a thread is to be over by, for as long as this lives (see [`limit`]).
+pub struct Limit {
+    was: (Option<Instant>, bool),
+    /// Of the thread that made it alone.
+    here: std::marker::PhantomData<*const ()>,
+}
+
+/// From here until what this returns is dropped, work of this thread that may take very long alone
+/// stops short once `by` has come, and so does what the thread shares out through the pool: such
+/// work asks [`give_up`] as it goes. With `None` it goes on to its end. One inside another holds
+/// until it is dropped, and then the outer one is as it was.
+pub fn limit(by: Option<Instant>) -> Limit {
+    Limit { was: (BY.with(|b| b.replace(by)), LET_GO.with(|l| l.replace(false))), here: std::marker::PhantomData }
+}
+
+impl Limit {
+    /// Whether work was let go under this limit: what it made is not whole.
+    pub fn passed(&self) -> bool {
+        LET_GO.with(|l| l.get())
+    }
+}
+
+impl Drop for Limit {
+    fn drop(&mut self) {
+        BY.with(|b| b.set(self.was.0));
+        LET_GO.with(|l| l.set(self.was.1));
+    }
+}
+
+/// Whether the time that this thread's work is to be over by has come (see [`limit`]): what asks
+/// leaves the rest of its work undone, and whoever set the limit is told that it was passed. Asked
+/// every so much work, not at every step: it reads the clock.
+pub fn give_up() -> bool {
+    if LET_GO.with(|l| l.get()) {
+        return true;
+    }
+    match BY.with(|b| b.get()) {
+        Some(by) if Instant::now() >= by => {
+            LET_GO.with(|l| l.set(true));
+            true
+        }
+        _ => false,
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -149,7 +312,7 @@ impl Pool {
                 IN_POOL.with(|c| c.set(true));
                 let mut seen = 0u64;
                 loop {
-                    let (f, next, total, panicked);
+                    let (f, next, total, panicked, by, let_go);
                     {
                         let mut st = lock(&sh.state);
                         loop {
@@ -163,6 +326,8 @@ impl Pool {
                                     next = j.next.clone();
                                     total = j.total;
                                     panicked = j.panicked.clone();
+                                    by = j.by;
+                                    let_go = j.let_go.clone();
                                     st.active += 1;
                                     break;
                                 }
@@ -170,6 +335,9 @@ impl Pool {
                             st = sh.wake.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
                     }
+                    // The caller's limit is this thread's while it works for it.
+                    BY.with(|b| b.set(by));
+                    LET_GO.with(|l| l.set(false));
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // SAFETY: `active` was incremented under the lock while the job was installed, and
                         // `Pool::run` does not return before `active` drops back to zero.
@@ -186,6 +354,10 @@ impl Pool {
                         panicked.store(true, Ordering::Relaxed);
                         next.store(usize::MAX / 2, Ordering::Relaxed);
                     }
+                    if LET_GO.with(|l| l.replace(false)) {
+                        let_go.store(true, Ordering::Relaxed);
+                    }
+                    BY.with(|b| b.set(None));
                     let mut st = lock(&sh.state);
                     st.active -= 1;
                     if st.active == 0 {
@@ -205,6 +377,12 @@ impl Pool {
         self.threads
     }
 
+    /// How many threads a call to [`Pool::run`] made here would share its work among: one when this
+    /// is already inside such a call, which runs the ones made within it by itself.
+    pub fn width(&self) -> usize {
+        if IN_POOL.with(|c| c.get()) { 1 } else { self.threads }
+    }
+
     /// Runs `f(i)` for every `i in 0..total`, distributing indices over the pool. The calling thread
     /// takes part. Calls from inside a worker (or re-entrant calls) run inline.
     pub fn run<F: Fn(usize) + Sync>(&self, total: usize, f: F) {
@@ -221,6 +399,7 @@ impl Pool {
         let was = IN_POOL.with(|c| c.replace(true));
         let next = Arc::new(AtomicUsize::new(0));
         let panicked = Arc::new(AtomicBool::new(false));
+        let let_go = Arc::new(AtomicBool::new(false));
         {
             let fref: &(dyn Fn(usize) + Sync + '_) = &f;
             // SAFETY: lifetime erasure only; the job is removed and all workers have left it before `f`
@@ -228,7 +407,7 @@ impl Pool {
             let fptr: *const JobFn =
                 unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync + '_), &'static JobFn>(fref) };
             let mut st = lock(&self.shared.state);
-            st.job = Some(Job { f: fptr, next: next.clone(), total, panicked: panicked.clone() });
+            st.job = Some(Job { f: fptr, next: next.clone(), total, panicked: panicked.clone(), by: BY.with(|b| b.get()), let_go: let_go.clone() });
             st.epoch += 1;
             drop(st);
             self.shared.wake.notify_all();
@@ -254,6 +433,10 @@ impl Pool {
         }
         IN_POOL.with(|c| c.set(was));
         drop(_gate);
+        // What the others let go was this thread's work.
+        if let_go.load(Ordering::Relaxed) {
+            LET_GO.with(|l| l.set(true));
+        }
         if let Err(p) = r {
             std::panic::resume_unwind(p);
         }
@@ -359,6 +542,19 @@ impl<T: ?Sized> SharedMut<T> {
 mod tests {
     use super::*;
 
+    /// What the system counts grows with memory that is written, whatever the size of its blocks.
+    #[test]
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    fn the_system_tells_the_memory_in_use() {
+        let before = most_resident().expect("the system tells");
+        assert!(before > 1 << 16 && before < 1 << 44, "{before}");
+        let small: Vec<Vec<u8>> = (0..4096).map(|i| vec![i as u8 | 1; 16 << 10]).collect();
+        assert!(small.iter().all(|b| b[b.len() - 1] != 0));
+        // The most there has been is no less than what there is now.
+        let after = most_resident().unwrap();
+        assert!(after >= before && after > 48 << 20, "{before} then {after}");
+    }
+
     #[test]
     fn pool_runs_everything_once() {
         let p = Pool::new(4);
@@ -384,6 +580,62 @@ mod tests {
             total.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(total.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn work_gives_up_when_its_time_is_out_and_only_then() {
+        let p = Pool::new(4);
+        let long = std::time::Duration::from_secs(3600);
+        let asked = |n: usize| {
+            let yes = AtomicUsize::new(0);
+            p.run(n, |_| {
+                yes.fetch_add(give_up() as usize, Ordering::Relaxed);
+            });
+            yes.into_inner()
+        };
+        // No limit, or one that is far away: nobody gives up, here or in the pool.
+        assert!(!give_up());
+        assert_eq!(asked(64), 0);
+        {
+            let far = limit(Some(Instant::now() + long));
+            assert!(!give_up());
+            assert_eq!(asked(64), 0);
+            assert!(!far.passed());
+            {
+                // One that is over, inside it: everybody does, and it is the one that knows.
+                let over = limit(Some(Instant::now()));
+                assert_eq!(asked(64), 64);
+                assert!(over.passed());
+                assert!(give_up());
+            }
+            assert!(!far.passed());
+            assert!(!give_up());
+            {
+                // Only the pool asked.
+                let over = limit(Some(Instant::now()));
+                assert!(!over.passed());
+                assert_eq!(asked(64), 64);
+                assert!(over.passed());
+            }
+            {
+                // None inside one: the work goes on to its end.
+                let none = limit(None);
+                assert_eq!(asked(64), 0);
+                assert!(!give_up() && !none.passed());
+            }
+        }
+        // The threads of the pool are left with none.
+        assert_eq!(asked(64), 0);
+        {
+            let over = limit(Some(Instant::now()));
+            assert!(give_up() && over.passed());
+        }
+        assert!(!give_up());
+        // And where the pool runs the work on the thread that asked for it.
+        p.shutdown();
+        let over = limit(Some(Instant::now()));
+        assert_eq!(asked(8), 8);
+        assert!(over.passed());
     }
 
     #[test]

@@ -109,6 +109,11 @@ impl Rows {
 const MAX_OUTPUT: u64 = 1 << 27;
 
 impl Image {
+    /// Bytes of samples it keeps for the next time it is drawn: its own and those of its mask.
+    pub fn kept(&self) -> usize {
+        self.base.kept() + self.mask.as_ref().map_or(0, |m| m.layer.kept())
+    }
+
     /// Reads the dictionary, the colour space and those of the mask. Nothing is decoded, but for the
     /// headers of a codestream when the dictionary lacks the size. `None` if it cannot be drawn.
     pub fn load(doc: &Document, stream: &Arc<Stream>, res: Option<&Dict>) -> Option<Image> {

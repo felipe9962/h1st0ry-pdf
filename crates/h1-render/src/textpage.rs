@@ -13,7 +13,7 @@ use h1_core::doc::Document;
 use h1_core::error::Result;
 
 use crate::canvas::Canvas;
-use crate::interp::{Cache, Interp, Layers, Run, TextSink};
+use crate::interp::{Cache, Interp, Layers, Run, TextSink, WHOLE_MOST};
 use crate::region::PageFrame;
 
 /// A gap this wide between two glyphs, in ems, reads as a space.
@@ -157,11 +157,23 @@ impl TextExtractor {
         let ctm = frame.view_matrix();
         let mut sink = std::mem::take(&mut self.sink);
         sink.clear();
-        let content = self.doc.page_content(&page);
+        let content = self.doc.page_content_within(&page, WHOLE_MOST);
         let mut it = Interp::new(&self.doc, &mut self.cache, &self.layers, Canvas::new(1, 1), ctm, deadline);
         it.sink = Some(sink);
         it.set_resources(page.resources.clone());
-        it.run(&content);
+        match &content {
+            Some(content) => it.run(content),
+            // Too much to hold whole: stream by stream, for as long as there is time.
+            None => {
+                for s in self.doc.page_content_streams(&page) {
+                    it.stopped |= deadline.is_some_and(|d| Instant::now() >= d);
+                    if it.stopped {
+                        break;
+                    }
+                    it.run(&self.doc.stream_bytes(&s));
+                }
+            }
+        }
         it.annotations(&page.dict, ctm);
         let stopped = it.stopped;
         self.sink = it.sink.take().unwrap_or_default();

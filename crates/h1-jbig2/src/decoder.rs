@@ -30,7 +30,8 @@ use crate::{Bitmap, Error, Limits};
 /// # Errors
 ///
 /// Fails if there is no page to give back, for the first reason found: the page information is missing
-/// or damaged, or the page is larger than `limits` allow.
+/// or damaged, or the page is larger than `limits` allow. Fails too if the time in `limits` is over
+/// before the page is: a page that is not all there is not given back.
 pub fn decode(data: &[u8], globals: Option<&[u8]>, limits: &Limits) -> Result<Bitmap, Error> {
     let mut decoder = Decoder {
         budget: Budget::new(limits),
@@ -42,6 +43,9 @@ pub fn decode(data: &[u8], globals: Option<&[u8]>, limits: &Limits) -> Result<Bi
         decoder.run(globals, true);
     }
     decoder.run(data, false);
+    if decoder.budget.late() {
+        return Err(Error::LimitExceeded("time"));
+    }
     match decoder.page {
         Some(page) => Ok(page.finish()),
         None => Err(decoder.error.unwrap_or(Error::NoPage)),

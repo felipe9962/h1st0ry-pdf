@@ -31,9 +31,11 @@ mod unicode;
 use composite::Composite;
 use h1_core::doc::Document;
 use h1_core::object::{Dict, Object};
+use h1_core::geom::Rect;
 use h1_core::path::Path;
 use program::{Hint, Program};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
 use substitute::{Substitute, Traits};
 
@@ -42,6 +44,9 @@ pub use unicode::FontText;
 
 /// Glyph handle of a character with nothing to draw.
 pub const NO_GLYPH: u32 = u32::MAX;
+
+/// How many characters of a string are taken at a time (see [`Font::decode_some`]).
+pub const PIECE: usize = 4096;
 
 /// Largest font program read, after decompression.
 const MAX_PROGRAM: usize = 256 << 20;
@@ -78,9 +83,32 @@ enum Kind {
     Type3(Box<Type3>, Vec<Glyph>),
 }
 
+/// Hashes glyph handles, which are numbers that follow one another: the outlines are asked for
+/// with every letter that is shown.
+#[derive(Default)]
+struct Handle(u64);
+
+impl Hasher for Handle {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u32(u32::from(*b));
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        let h = (self.0 ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = h ^ h >> 32;
+    }
+}
+
 #[derive(Default)]
 struct Cache {
-    outlines: HashMap<u32, Option<Arc<Path>>>,
+    /// Each outline with the box that holds its points.
+    outlines: HashMap<u32, Option<(Arc<Path>, Rect)>, BuildHasherDefault<Handle>>,
     points: usize,
 }
 
@@ -185,17 +213,32 @@ impl Font {
 
     /// Splits `text` into characters (appends to `out`).
     pub fn decode(&self, text: &[u8], out: &mut Vec<Glyph>) {
+        self.decode_some(text, usize::MAX, out);
+    }
+
+    /// Splits the beginning of `text` into characters, `most` of them at most (appends to `out`),
+    /// and returns how many bytes of it they were: a string can be longer than there is memory
+    /// for all its characters at once, and is then taken a piece at a time.
+    pub fn decode_some(&self, text: &[u8], most: usize, out: &mut Vec<Glyph>) -> usize {
         match &self.kind {
             Kind::Simple(glyphs) | Kind::Type3(_, glyphs) => {
-                out.extend(text.iter().filter_map(|b| glyphs.get(usize::from(*b))));
+                let some = &text[..text.len().min(most)];
+                out.extend(some.iter().filter_map(|b| glyphs.get(usize::from(*b))));
+                some.len()
             }
-            Kind::Composite(c) => c.decode(self.program.as_ref(), text, out),
+            Kind::Composite(c) => c.decode(self.program.as_ref(), text, most, out),
         }
     }
 
     /// Outline of a glyph in text space for font size 1 (glyph space × FontMatrix, so 1 unit = 1 em),
     /// y up. `None` when the glyph is empty or missing. Cached: asking twice returns the same `Arc`.
     pub fn outline(&self, glyph: u32) -> Option<Arc<Path>> {
+        self.outline_in(glyph).map(|(path, _)| path)
+    }
+
+    /// The outline of a glyph as [`Font::outline`] gives it, with the box that holds its points
+    /// ([`Path::bounds`]), found once for all the times the glyph is shown.
+    pub fn outline_in(&self, glyph: u32) -> Option<(Arc<Path>, Rect)> {
         if glyph == NO_GLYPH || matches!(self.kind, Kind::Type3(..)) {
             return None;
         }
@@ -208,9 +251,12 @@ impl Font {
             faces::OWN => self.program.as_ref().and_then(|p| p.outline(index)),
             _ => faces::outline(slot, index),
         };
-        let path = path.map(Arc::new);
+        let path = path.map(|p| {
+            let b = p.bounds();
+            (Arc::new(p), b)
+        });
         let mut cache = lock();
-        let points = path.as_ref().map_or(0, |p| p.pts.len()) + 1;
+        let points = path.as_ref().map_or(0, |(p, _)| p.pts.len()) + 1;
         if cache.points.saturating_add(points) > MAX_CACHED_POINTS {
             *cache = Cache::default();
         }

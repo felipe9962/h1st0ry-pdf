@@ -85,10 +85,13 @@ impl Composite {
         }
     }
 
-    pub fn decode(&self, program: Option<&Program>, text: &[u8], out: &mut Vec<Glyph>) {
+    /// Splits the beginning of `text` into `most` characters at most, and returns how many bytes
+    /// they were: all of them when what is left is no character.
+    pub fn decode(&self, program: Option<&Program>, text: &[u8], most: usize, out: &mut Vec<Glyph>) -> usize {
         let count = program.map_or(0, Program::num_glyphs);
         let mut rest = text;
-        while let Some(code) = self.cmap.next_code(rest) {
+        for _ in 0..most {
+            let Some(code) = self.cmap.next_code(rest) else { return text.len() };
             // `len` is at least 1 and at most what is left.
             rest = rest.get(usize::from(code.len.max(1))..).unwrap_or(&[]);
             let cid = self.cmap.cid(code).unwrap_or(0);
@@ -116,6 +119,7 @@ impl Composite {
                 x_scale,
             });
         }
+        text.len() - rest.len()
     }
 
     fn unicode(&self, code: Code, cid: u32) -> Option<u32> {

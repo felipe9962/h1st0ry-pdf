@@ -356,6 +356,139 @@ impl Lengths for Own {
     fn flush(&mut self) {}
 }
 
+/// The lengths of the lines of a path in a box too wide to keep one at hand for every pixel of it:
+/// only those of the pixels the lines go through, found by where they are, until these are so many
+/// of the box's that one for every pixel is no more to keep.
+#[derive(Default)]
+struct Far {
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    /// The pixels that have a length: where each is, as [`Own::place`] writes it and one more, and
+    /// its length in steps. A power of two of them, all nought where there is none.
+    slots: Vec<[u64; 2]>,
+    /// The slots taken, in the order they were.
+    taken: Vec<u32>,
+    /// A length for every pixel of the box, once the lines go through that many: the slots hold
+    /// none then.
+    all: Vec<u64>,
+}
+
+/// The slots a [`Far`] begins with, and the most it keeps from one path to the next.
+const FAR_FIRST: usize = 1 << 10;
+const FAR_KEPT: usize = 1 << 16;
+/// A box whose pixels with a length are more than one in this many has a length kept for every one.
+const FAR_SHARE: usize = 32;
+
+impl Far {
+    /// Where the pixel at `place` is looked for first among `room` slots, a power of two.
+    #[inline(always)]
+    fn home(place: u64, room: usize) -> usize {
+        (place.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - room.trailing_zeros())) as usize
+    }
+
+    /// For the lines of a path within the box given.
+    fn begin(&mut self, x0: i32, y0: i32, w: i32, h: i32) {
+        (self.x0, self.y0, self.w, self.h) = (x0, y0, w, h);
+        debug_assert!(self.taken.is_empty() && self.all.is_empty());
+        if self.slots.is_empty() {
+            self.slots.resize(FAR_FIRST, [0; 2]);
+        }
+    }
+
+    /// Twice the slots, with what there was in the order it came.
+    #[cold]
+    fn grow(&mut self) {
+        let room = self.slots.len() * 2;
+        let mut slots = vec![[0u64; 2]; room];
+        for t in &mut self.taken {
+            let s = self.slots[*t as usize];
+            let mut i = Far::home(s[0], room);
+            while slots[i][0] != 0 {
+                i = (i + 1) & (room - 1);
+            }
+            slots[i] = s;
+            *t = i as u32;
+        }
+        self.slots = slots;
+    }
+
+    /// From then on, a length for every pixel of the box.
+    #[cold]
+    fn spread(&mut self) {
+        let wide = self.w as usize;
+        self.all = vec![0; wide * self.h as usize];
+        for t in self.taken.drain(..) {
+            let [place, len] = std::mem::take(&mut self.slots[t as usize]);
+            let place = place - 1;
+            self.all[(place >> 32) as usize * wide + place as u32 as usize] = len;
+        }
+    }
+
+    /// Tells `lay` every pixel that has a length, once each, and is left with none.
+    fn each(&mut self, mut lay: impl FnMut(i32, i32, u64)) {
+        let wide = self.w.max(1) as usize;
+        for (i, &len) in self.all.iter().enumerate() {
+            if len != 0 {
+                lay(self.x0 + (i % wide) as i32, self.y0 + (i / wide) as i32, len);
+            }
+        }
+        self.all = Vec::new();
+        for t in self.taken.drain(..) {
+            let [place, len] = std::mem::take(&mut self.slots[t as usize]);
+            let place = place - 1;
+            lay(self.x0 + place as u32 as i32, self.y0 + (place >> 32) as i32, len);
+        }
+        if self.slots.len() > FAR_KEPT {
+            self.slots = Vec::new();
+        }
+    }
+}
+
+impl Lengths for Far {
+    #[inline]
+    fn add(&mut self, x: i32, y: i32, len: f64) {
+        let (cx, cy) = (x.wrapping_sub(self.x0), y.wrapping_sub(self.y0));
+        if (cx as u32) >= self.w as u32 || (cy as u32) >= self.h as u32 {
+            return;
+        }
+        let more = steps(len);
+        if !self.all.is_empty() {
+            self.all[cy as usize * self.w as usize + cx as usize] += more;
+            return;
+        }
+        if more == 0 {
+            return;
+        }
+        let (place, room) = (Own::place(cx, cy) + 1, self.slots.len());
+        let mut i = Far::home(place, room);
+        loop {
+            let s = &mut self.slots[i];
+            if s[0] == place {
+                s[1] += more;
+                return;
+            }
+            if s[0] == 0 {
+                break;
+            }
+            i = (i + 1) & (room - 1);
+        }
+        self.slots[i] = [place, more];
+        self.taken.push(i as u32);
+        if self.taken.len() * 2 > room {
+            if self.taken.len() * FAR_SHARE > self.w as usize * self.h as usize {
+                self.spread();
+            } else {
+                self.grow();
+            }
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {}
+}
+
 /// Lengths on their way to the grid all the threads share, from lines too far apart to be gathered
 /// in one of their own.
 struct Loose<'g> {
@@ -806,11 +939,15 @@ thread_local! {
     /// small box: these are all nought from one path to the next.
     static PATCH: Cell<(Vec<Point>, Own)> =
         const { Cell::new((Vec::new(), Own { x0: 0, y0: 0, w: 0, h: 0, len: Vec::new(), some: Vec::new(), n: 0 })) };
+    /// The lengths a short path lays if its box is wider than that: none from one path to the next.
+    static FAR: Cell<Far> = const { Cell::new(Far { x0: 0, y0: 0, w: 0, h: 0, slots: Vec::new(), taken: Vec::new(), all: Vec::new() }) };
 }
 
-/// Pixels in the box of a short path up to which its lengths are added up pixel by pixel before
-/// any is laid: the stroke of a path is one shape, and what two of its lines leave in a pixel is
-/// the sum of both, not one over the other.
+/// Pixels in the box of a short path up to which a length is kept at hand for every one of them.
+/// In a wider box they are kept for the pixels its lines go through (see [`Far`]). Either way the
+/// lengths of a path are added up pixel by pixel before any is laid: the stroke of a path is one
+/// shape, and what two of its lines leave in a pixel is the sum of both, not one over the other,
+/// whatever it is painted with.
 const PATCH_AREA: usize = 1 << 16;
 
 /// What the caps of a thin stroke add to it, as length of line: at the end of a line that no other
@@ -1176,9 +1313,18 @@ impl HairJob {
                 }
             }
         } else {
-            self.trace(&mut hair, verbs, at, Some(&keys));
-            self.cap(&mut hair, verbs, at);
-            hair.flush();
+            // The same, with a length only where the lines go.
+            let mut far = FAR.take();
+            far.begin(x0, y0, w, h);
+            self.trace(&mut far, verbs, at, Some(&keys));
+            self.cap(&mut far, verbs, at);
+            far.each(|x, y, len| {
+                let a = (len as f64 * (1.0 / STEPS) * self.weight).min(1.0) as f32 * self.alpha;
+                if a > FAINT {
+                    hair.tape.dab(Dab::new(x, y, a, self.rgb));
+                }
+            });
+            FAR.set(far);
         }
         KEYS.set(keys);
         PATCH.set((dev, own));
@@ -2263,6 +2409,103 @@ mod tests {
         let mut tape = Tape::new(64, 64);
         job(Cap::Round).lay(&mut tape, &dots.verbs, &dots.pts);
         assert!(tape.finish().iter().filter(|&&v| v < 255).count() > 100);
+    }
+
+    #[test]
+    fn a_thin_stroke_is_one_coat_whatever_it_is_painted_with() {
+        // In a box too wide to keep a length at hand for every pixel of it.
+        let (w, h) = (700, 600);
+        assert!((w * h) as usize > PATCH_AREA);
+        let lim = IRect { x0: 0, y0: 0, x1: w, y1: h };
+        let mut n = 9u64;
+        let mut some = |max: f64| {
+            n = n.wrapping_mul(0x5851f42d4c957f2d).wrapping_add(0x14057b7ef767814f);
+            (n >> 40) as f64 / (1u64 << 24) as f64 * max
+        };
+        // Lines through the middle of one pixel, to every side of it.
+        let mut fan = Path::new();
+        for k in 0..60 {
+            let t = k as f64 / 60.0 * std::f64::consts::PI;
+            let (dx, dy) = (t.cos() * 280.0, t.sin() * 280.0);
+            fan.move_to(350.5 - dx, 300.5 - dy);
+            fan.line_to(350.5 + dx, 300.5 + dy);
+        }
+        // One line that crosses itself where it pleases, and so many of them that few pixels are
+        // left without any.
+        let mut scribble = Path::new();
+        scribble.move_to(some(700.0), some(600.0));
+        for _ in 0..300 {
+            scribble.line_to(some(700.0), some(600.0));
+        }
+        let mut thick = scribble.clone();
+        for _ in 0..4000 {
+            thick.line_to(some(700.0), some(600.0));
+        }
+        let job = |blend, alpha, cap| HairJob { m: Matrix::IDENTITY, lim, weight: 0.08, alpha, rgb: [0.5; 3], cap, clip: Clip::rect(lim), blend, smask: None };
+        let short = |job: HairJob, path: &Path| {
+            let mut tape = Tape::new(w, h);
+            job.lay(&mut tape, &path.verbs, &path.pts);
+            tape.finish()
+        };
+        // Laid at once, as a short path is, and gathered, as a long one: the same picture, which is
+        // that of the lengths added up pixel by pixel.
+        for (blend, alpha) in [(Blend::Normal, 1.0), (Blend::Multiply, 1.0), (Blend::Normal, 0.5), (Blend::Multiply, 0.5)] {
+            for (path, cap) in [(&fan, Cap::Butt), (&fan, Cap::Round), (&scribble, Cap::Square), (&thick, Cap::Butt)] {
+                let mut gathered = Tape::new(w, h);
+                let ink = HairInk::new(job(blend, alpha, cap), path.verbs.len());
+                ink.gather(&path.verbs, &mut path.pts.clone());
+                ink.lay(&mut gathered);
+                let picture = short(job(blend, alpha, cap), path);
+                assert!(picture.iter().filter(|&&v| v < 255).count() > 10_000);
+                assert!(picture == gathered.finish());
+            }
+        }
+        // Where sixty lines cross there is all the ink a pixel holds, once: half grey over white is
+        // half grey, multiplied or not, and half of that when it is half as opaque.
+        let middle = (300 * w as usize + 350) * 3;
+        for (blend, alpha, grey) in [(Blend::Normal, 1.0, 128), (Blend::Multiply, 1.0, 128), (Blend::Normal, 0.5, 191), (Blend::Multiply, 0.5, 191)] {
+            let picture = short(job(blend, alpha, Cap::Butt), &fan);
+            assert!((picture[middle] as i32 - grey).abs() <= 1, "{blend:?} {alpha}: {}", picture[middle]);
+        }
+        // Nothing is left of one path for the next.
+        let far = FAR.take();
+        assert!(far.taken.is_empty() && far.all.is_empty() && far.slots.iter().all(|s| *s == [0; 2]));
+    }
+
+    #[test]
+    fn lengths_far_apart_add_up() {
+        let mut n = 5u64;
+        let mut some = |max: u64| {
+            n = n.wrapping_mul(0x5851f42d4c957f2d).wrapping_add(0x14057b7ef767814f);
+            (n >> 33) % max
+        };
+        let mut far = Far::default();
+        // Few pixels of a wide box, with more room for them made as they come; and so many of a
+        // small one that a length is kept for each: twice each, the second with what the first left.
+        for (wide, high, pixels, adds, all) in [(3000, 2500, 900, 20_000, false), (3000, 2500, 40_000, 90_000, false), (300, 250, 9000, 60_000, true), (3000, 2500, 900, 20_000, false)] {
+            let mut want = std::collections::BTreeMap::new();
+            let spots: Vec<(i32, i32)> = (0..pixels).map(|_| (some(wide) as i32, some(high) as i32)).collect();
+            far.begin(-7, 40, wide as i32, high as i32);
+            for _ in 0..adds {
+                let (x, y) = spots[some(pixels) as usize];
+                let len = some(1 << 20) as f64 / (1u64 << 21) as f64;
+                far.add(x - 7, y + 40, len);
+                // Outside the box: nothing.
+                far.add(-8, y + 40, len);
+                far.add(x - 7, 40 + high as i32, len);
+                if steps(len) != 0 {
+                    *want.entry((y + 40, x - 7)).or_insert(0u64) += steps(len);
+                }
+            }
+            assert_eq!(!far.all.is_empty(), all);
+            let mut got = Vec::new();
+            far.each(|x, y, len| got.push(((y, x), len)));
+            // Once each.
+            got.sort();
+            assert!(got.len() > pixels as usize / 2);
+            assert!(got == want.into_iter().collect::<Vec<_>>());
+            assert!(far.taken.is_empty() && far.all.is_empty() && far.slots.iter().all(|s| *s == [0; 2]));
+        }
     }
 
     #[test]

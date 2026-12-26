@@ -28,7 +28,7 @@ use h1_font::Font;
 
 use super::lod::{HAIR_PART, HAIR_SPLIT, HairInk};
 use super::text::{Bit, finite};
-use super::{Cache, Cat, GState, Interp, Layers, Res};
+use super::{Cache, Cat, FAR, GState, Interp, Layers, Res};
 use crate::canvas::Canvas;
 use crate::code::{self, Code, KEYWORDS, NUMERIC, Pos, REF, Val, op, tokenize_into};
 use crate::content::ContentLexer;
@@ -44,6 +44,17 @@ const BATCH: usize = 1 << 18;
 /// Decoded bytes of such a batch up to which whoever decoded it reads it too, as one piece: more is
 /// read in pieces, by as many threads as there are.
 const BATCH_WHOLE: usize = 8 * PIECE;
+/// Decoded bytes of a batch from which the streams left in it wait for the next: a few kilobytes of
+/// file may inflate into gigabytes.
+const BATCH_MOST: usize = 64 << 20;
+/// Decoded bytes that may wait for this thread to get there, at the size of the largest batch so
+/// far: batches are sent ahead by how much they hold, not only by how many they are.
+const AHEAD_BYTES: usize = 512 << 20;
+/// Bytes left to be read in one go at the end from which they are read between two streams
+/// instead, where the content is whole.
+const REST_MOST: usize = 64 << 20;
+/// Decoded bytes of content up to which a page that is not read in pieces holds it whole.
+pub(crate) const WHOLE_MOST: usize = 64 << 20;
 /// How long a thread with nothing to do waits before it asks the fleet again.
 const NAP: Duration = Duration::from_micros(200);
 /// Bytes left over from a piece beyond which they are no longer taken for the operands of one
@@ -149,6 +160,8 @@ struct Snap {
     os: f64,
     dev: f64,
     deadline: Option<Instant>,
+    roomy: usize,
+    most: usize,
     tape: Tape,
     /// The form it is in, if it is in one: how deep, inside which, and the saved states that are
     /// not its own to restore.
@@ -157,6 +170,8 @@ struct Snap {
     floor: usize,
     /// What the dashes of the page have taken, counted by everyone who draws it.
     dashes: Arc<std::sync::atomic::AtomicU64>,
+    /// What was painted out of order and waits for its turn, counted by everyone who paints so.
+    waiting: Arc<Waiting>,
 }
 
 /// A stretch of code to be run on its own: no operator in it needs what the ones before it painted,
@@ -174,6 +189,10 @@ struct Done {
     /// It met something that had to be known and was not: the page has to be run in order.
     lost: bool,
     stopped: bool,
+    /// Bytes it counted as waiting (see [`Interp::weigh`]), and the clips and buffers it keeps that
+    /// others may keep too.
+    weighed: usize,
+    kept: Vec<usize>,
 }
 
 /// A stretch of a path: built, or the code that builds it, one or more of [`Code::parts`].
@@ -235,6 +254,21 @@ pub struct Fleet<'d> {
 
 /// Bytes a buffer may have grown to and be kept for another piece.
 const MAX_ROOM: usize = 32 << 20;
+
+/// Bytes that the units of a page may have painted between them all and still wait to go on its
+/// tape: twice what the tape itself keeps before it is played. They are the coverage, outlines and
+/// marks of each, and the clips, masks and textures behind their paint, each of these once.
+const MOST_WAITING: usize = 768 << 20;
+
+/// What the units of a page painted and waits for its turn to go on the tape of the page.
+#[derive(Default)]
+pub(crate) struct Waiting {
+    /// Bytes of it.
+    bytes: AtomicUsize,
+    /// The clips and buffers that the paint of several units may keep alive: the bytes of each, and
+    /// how many units that wait keep it.
+    kept: Mutex<HashMap<usize, (usize, u32)>>,
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -314,7 +348,7 @@ impl<'d> Fleet<'d> {
     /// Runs a unit that waits, if there is one.
     pub fn help(&self) -> bool {
         let Some(job) = lock(&self.queue).pop_front() else { return false };
-        let failed = Done { tape: None, lost: true, stopped: false };
+        let failed = Done { tape: None, lost: true, stopped: false, weighed: 0, kept: Vec::new() };
         let (slot, done) = match job {
             Job::Unit(slot, unit) => (slot, Some(catch_unwind(AssertUnwindSafe(|| unit.run(self))).unwrap_or(failed))),
             Job::Lines(l, k) => (l.slot, catch_unwind(AssertUnwindSafe(|| l.gather(k, self))).unwrap_or(Some(failed))),
@@ -395,7 +429,7 @@ impl Lines {
         }
         let mut tape = lock(&self.tape).take()?;
         self.ink.lay(&mut tape);
-        Some(Done { tape: Some(tape), lost: false, stopped: false })
+        Some(Done { tape: Some(tape), lost: false, stopped: false, weighed: 0, kept: Vec::new() })
     }
 }
 
@@ -422,14 +456,19 @@ impl Unit {
         it.active = snap.active;
         it.t.floor = snap.floor;
         it.unit = true;
+        it.roomy = snap.roomy;
+        it.most = snap.most;
         it.dashes = snap.dashes;
+        it.waiting = snap.waiting;
         it.text.stale = true;
         it.run_ops(&code, &mut Cx::default(), from, to);
+        it.weigh();
         // A unit ends where it began: with no path and outside any text.
         let lost = it.lost || !it.t.path.is_empty() || it.text.inside || !it.t.canvas.can_dab();
         let stopped = it.stopped && !it.lost;
+        let (weighed, kept) = (it.weighed, std::mem::take(&mut it.kept));
         fleet.done_with(code);
-        Done { tape: if lost { None } else { it.into_canvas().into_tape() }, lost, stopped }
+        Done { tape: if lost { None } else { it.into_canvas().into_tape() }, lost, stopped, weighed, kept }
     }
 }
 
@@ -532,7 +571,7 @@ impl Interp<'_> {
                 },
                 Some(fleet),
             );
-            feed.gap();
+            self.gap(feed);
         }
         let rest = &streams[lead..];
         let mut n = 0usize;
@@ -549,8 +588,15 @@ impl Interp<'_> {
                 }
                 let _p = h1_core::prof!("feed.small");
                 let bytes = doc.stream_bytes(s);
-                self.feed(feed, &bytes);
-                feed.gap();
+                if bytes.len() <= PIECE {
+                    self.feed(feed, &bytes);
+                } else {
+                    // A short stream may hold much: in pieces, not to have all of it twice.
+                    for piece in bytes.chunks(PIECE) {
+                        self.feed(feed, piece);
+                    }
+                }
+                self.gap(feed);
             }
         }
     }
@@ -562,52 +608,66 @@ impl Interp<'_> {
         let _p = h1_core::prof!("feed.small");
         let doc = fleet.doc;
         let ahead = 2 * abreast() + 2;
+        // Asks for the streams of a batch, decoded and joined; those that are too much for one batch
+        // come back as they were.
+        let send = |batch: Vec<Arc<Stream>>| {
+            let mut code = fleet.blank();
+            fleet.send(move || {
+                // What they hold, with a line feed between one and the next, as
+                // `Document::page_content` has it.
+                let mut taken = 1;
+                let bytes = match &batch[..] {
+                    [s] => doc.stored(s).map(Plain::There).unwrap_or_else(|| Plain::Made(doc.stream_bytes(s))),
+                    _ => {
+                        let mut bytes = Vec::new();
+                        taken = 0;
+                        for (i, s) in batch.iter().enumerate() {
+                            if bytes.len() >= BATCH_MOST {
+                                break;
+                            }
+                            if i > 0 {
+                                bytes.push(b'\n');
+                            }
+                            match doc.stored(s) {
+                                Some(b) => bytes.extend_from_slice(b),
+                                None if i == 0 => bytes = doc.stream_bytes(s),
+                                None => bytes.extend_from_slice(&doc.stream_bytes(s)),
+                            }
+                            taken += 1;
+                        }
+                        Plain::Made(bytes)
+                    }
+                };
+                let whole = bytes.len() <= BATCH_WHOLE;
+                if whole {
+                    let _p = h1_core::prof!("feed.tokenize");
+                    tokenize_into(&mut code, &bytes, true, false);
+                }
+                (Arc::new(bytes), code, whole, batch[taken..].to_vec())
+            })
+        };
         let mut next = 0;
         let mut sent = VecDeque::new();
+        // The most a batch has held; before the first comes back nothing is known of them.
+        let mut most = 0usize;
         loop {
             // Those left are not waited for: a page that has to be run again drops all that waits.
             if self.stopped {
                 return;
             }
-            while sent.len() < ahead && next < streams.len() {
+            let fit = if most == 0 { 1 } else { (AHEAD_BYTES / most).clamp(1, ahead) };
+            while sent.len() < fit && next < streams.len() {
                 let from = next;
                 let mut n = 0usize;
                 while next < streams.len() && n < BATCH {
                     n = n.saturating_add(doc.encoded_len(&streams[next]));
                     next += 1;
                 }
-                let batch = streams[from..next].to_vec();
-                let mut code = fleet.blank();
-                sent.push_back(fleet.send(move || {
-                    // What they hold, with a line feed between one and the next, as
-                    // `Document::page_content` has it.
-                    let bytes = match &batch[..] {
-                        [s] => doc.stored(s).map(Plain::There).unwrap_or_else(|| Plain::Made(doc.stream_bytes(s))),
-                        _ => {
-                            let mut bytes = Vec::new();
-                            for (i, s) in batch.iter().enumerate() {
-                                if i > 0 {
-                                    bytes.push(b'\n');
-                                }
-                                match doc.stored(s) {
-                                    Some(b) => bytes.extend_from_slice(b),
-                                    None if i == 0 => bytes = doc.stream_bytes(s),
-                                    None => bytes.extend_from_slice(&doc.stream_bytes(s)),
-                                }
-                            }
-                            Plain::Made(bytes)
-                        }
-                    };
-                    let whole = bytes.len() <= BATCH_WHOLE;
-                    if whole {
-                        let _p = h1_core::prof!("feed.tokenize");
-                        tokenize_into(&mut code, &bytes, true, false);
-                    }
-                    (Arc::new(bytes), code, whole)
-                }));
+                sent.push_back(send(streams[from..next].to_vec()));
             }
             let Some(b) = sent.pop_front() else { break };
-            let (bytes, code, whole) = fleet.wait(b);
+            let (bytes, code, whole, left) = fleet.wait(b);
+            most = most.max(bytes.len()).max(1);
             let code = Arc::new(code);
             if whole {
                 self.feed_code(feed, &bytes, &code);
@@ -637,7 +697,12 @@ impl Interp<'_> {
                     fleet.done_with(c);
                 }
             }
-            feed.gap();
+            self.gap(feed);
+            if !left.is_empty() {
+                // They come next, before those already asked for, once this much is let go.
+                drop(bytes);
+                sent.push_front(send(left));
+            }
         }
     }
 
@@ -874,8 +939,39 @@ impl Interp<'_> {
     #[inline]
     fn tick(&mut self) {
         self.ops += 1;
-        if self.ops & 0x3ff == 0 {
-            self.clock();
+        if self.ops & 0x3f == 0 {
+            if self.ops & 0x3ff == 0 {
+                self.clock();
+            }
+            if self.unit {
+                self.weigh();
+            }
+        }
+    }
+
+    /// Counts what this unit has painted since it was last asked. What units paint waits whole,
+    /// each for those before it, and cannot be played meanwhile as the tape of the page is when it
+    /// grows long: content that paints megabytes with each operator, or under a mask or with a
+    /// texture of its own each time, would hold all of them at once. Past [`MOST_WAITING`] between
+    /// them all the page is lost to them, and is read in order, where nothing waits.
+    fn weigh(&mut self) {
+        let Some((now, fresh)) = self.t.canvas.tape().map(|t| t.weight()) else { return };
+        let mut more = now.saturating_sub(self.weighed);
+        self.weighed += more;
+        if !fresh.is_empty() {
+            // A clip, a mask or a texture is counted by the first that keeps it.
+            let mut kept = lock(&self.waiting.kept);
+            for (id, bytes) in fresh {
+                let k = kept.entry(id).or_insert((bytes, 0));
+                if k.1 == 0 {
+                    more += k.0;
+                }
+                k.1 += 1;
+                self.kept.push(id);
+            }
+        }
+        if self.waiting.bytes.fetch_add(more, Ordering::Relaxed) + more > MOST_WAITING {
+            self.lose();
         }
     }
 
@@ -883,6 +979,10 @@ impl Interp<'_> {
     pub(super) fn clock(&mut self) {
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
             self.stopped = true;
+        }
+        let live = h1_core::sys::large();
+        if live > self.roomy {
+            self.crowded(live);
         }
     }
 
@@ -911,6 +1011,10 @@ impl Interp<'_> {
                 }
             }
             self.tick();
+            if lx.pos - at > FAR {
+                // Operands that went on for very long.
+                self.clock();
+            }
             if self.stopped {
                 return Part::Ended(data.len());
             }
@@ -921,6 +1025,8 @@ impl Interp<'_> {
 
     /// Takes the next bytes of the content.
     pub fn feed(&mut self, feed: &mut Feed, bytes: &[u8]) {
+        // Content may go on for long without an operator in it.
+        self.clock();
         if self.stopped {
             return;
         }
@@ -951,6 +1057,7 @@ impl Interp<'_> {
     pub fn feed_code(&mut self, feed: &mut Feed, bytes: &[u8], code: &Arc<Code>) {
         self.fleeted = feed.fleet.is_some();
         self.settle(feed, false);
+        self.clock();
         if self.stopped {
             return;
         }
@@ -990,6 +1097,23 @@ impl Interp<'_> {
             }
         }
         self.release(feed);
+    }
+
+    /// What goes between two content streams. Streams end between tokens, so what was left to be read
+    /// in one go at the end is whole here: once it is much it is read at once, and what follows is
+    /// told apart again.
+    fn gap(&mut self, feed: &mut Feed) {
+        feed.gap();
+        if self.stopped || feed.rest.as_ref().is_none_or(|r| r.len() < REST_MOST) {
+            return;
+        }
+        self.finish(feed);
+        let rest = feed.rest.take().unwrap_or_default();
+        feed.again = 0;
+        if !self.stopped {
+            self.run(&rest);
+            self.finish(feed);
+        }
     }
 
     /// Runs what is left once the content is complete.
@@ -1205,11 +1329,14 @@ impl Interp<'_> {
             os: self.os,
             dev: self.dev,
             deadline: self.deadline,
+            roomy: self.roomy,
+            most: self.most,
             tape,
             depth: self.depth,
             active: self.active.clone(),
             floor: self.t.floor,
             dashes: self.dashes.clone(),
+            waiting: self.waiting.clone(),
         }
     }
 
@@ -1261,6 +1388,21 @@ impl Interp<'_> {
                         self.lose();
                     }
                     self.stopped |= done.stopped;
+                    // What it painted waits no more: the tape of the page is played when it is long.
+                    let mut less = done.weighed;
+                    if !done.kept.is_empty() {
+                        let mut kept = lock(&self.waiting.kept);
+                        for id in &done.kept {
+                            if let Some(k) = kept.get_mut(id) {
+                                k.1 -= 1;
+                                if k.1 == 0 {
+                                    less += k.0;
+                                    kept.remove(id);
+                                }
+                            }
+                        }
+                    }
+                    let _ = self.waiting.bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(less)));
                     if let Some(t) = done.tape {
                         main.append(t);
                     }

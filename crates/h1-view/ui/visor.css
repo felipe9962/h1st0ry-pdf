@@ -262,6 +262,8 @@ dialog form > button { margin-left: auto; display: flex; }
 #datos dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 16px; margin: 0 0 18px; }
 #datos dt { color: var(--tenue); }
 #datos dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
+#datos .firma { margin: 0 0 14px; padding-top: 12px; border-top: 1px solid var(--borde); color: var(--tenue); font-size: 12px; }
+#datos .firma a { color: inherit; }
 
 @media (max-width: 860px) {
   .holgado, .raya { display: none; }

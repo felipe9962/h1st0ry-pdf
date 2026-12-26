@@ -624,6 +624,9 @@ impl Ctx<'_> {
     fn decode_some<'b>(&'b self, s: &'b Stream, depth: usize, max: usize, upto: usize) -> Decoded<'b> {
         let mut data = self.raw(s);
         let mut ok = true;
+        // What all the filters may give between them: one after another, each could give as much as
+        // the last is allowed, and a chain of them would take that many times as long.
+        let mut left = filters::MAX_DECODED;
         for (name, parms) in self.filters(&s.dict).into_iter().take(upto) {
             let n = name.as_bytes();
             let image = match n {
@@ -637,30 +640,31 @@ impl Ctx<'_> {
                 return Decoded { data, image: Some((f, parms)), ok };
             }
             let mut capped = false;
+            let most = max.min(left);
             let out: Vec<u8> = match n {
                 b"FlateDecode" | b"Fl" => {
-                    let (v, good) = inflate::inflate(&data, true, 0, max);
+                    let (v, good) = inflate::inflate(&data, true, 0, most);
                     ok &= good;
-                    capped = !good && v.len() >= max;
+                    capped = !good && v.len() >= most;
                     filters::unpredict(v, &self.predictor(&parms))
                 }
                 b"LZWDecode" | b"LZW" => {
                     let early = parms.as_ref().map(|d| self.int(d, b"EarlyChange", 1) != 0).unwrap_or(true);
-                    let v = filters::lzw(&data, early, max);
-                    capped = v.len() >= max;
+                    let v = filters::lzw(&data, early, most);
+                    capped = v.len() >= most;
                     filters::unpredict(v, &self.predictor(&parms))
                 }
                 b"BrotliDecode" | b"Br" => {
-                    let (v, good) = self.brotli(&data, &parms, max, depth);
+                    let (v, good) = self.brotli(&data, &parms, most, depth);
                     ok &= good;
-                    capped = !good && v.len() >= max;
+                    capped = !good && v.len() >= most;
                     filters::unpredict(v, &self.predictor(&parms))
                 }
                 b"ASCII85Decode" | b"A85" => filters::ascii85(&data),
                 b"ASCIIHexDecode" | b"AHx" => filters::ascii_hex(&data),
                 b"RunLengthDecode" | b"RL" => {
-                    let v = filters::run_length(&data, max);
-                    if v.len() >= max {
+                    let v = filters::run_length(&data, most);
+                    if v.len() >= most {
                         ok = false;
                         capped = true;
                     }
@@ -672,6 +676,7 @@ impl Ctx<'_> {
                     continue;
                 }
             };
+            left = left.saturating_sub(out.len());
             data = Cow::Owned(out);
             if capped {
                 break;
@@ -1654,14 +1659,20 @@ impl Document {
         if let Some(s) = &loaded {
             if self.stm_bytes.fetch_add(s.data.len(), Ordering::Relaxed) > STM_CACHE_BUDGET {
                 // Over budget: start over rather than grow without bound.
-                self.stm_bytes.store(0, Ordering::Relaxed);
-                for s in &self.stms {
-                    s.write().unwrap_or_else(|e| e.into_inner()).clear();
-                }
+                self.forget_object_streams();
             }
         }
         shard.write().unwrap_or_else(|e| e.into_inner()).insert(num, loaded.clone());
         loaded
+    }
+
+    /// Lets go of the object streams that are kept decoded, for whoever is short of memory: one
+    /// that is asked for again is decoded again.
+    pub fn forget_object_streams(&self) {
+        self.stm_bytes.store(0, Ordering::Relaxed);
+        for s in &self.stms {
+            s.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
     }
 
     fn load_objstm(&self, num: u32, depth: u32) -> Option<Arc<ObjStm>> {
@@ -2072,20 +2083,31 @@ impl Document {
 
     /// Concatenated, decoded content streams of a page.
     pub fn page_content(&self, page: &PageInfo) -> Vec<u8> {
+        self.page_content_within(page, usize::MAX).unwrap_or_default()
+    }
+
+    /// [`Document::page_content`], or nothing when the streams before the last come to more than
+    /// `most` bytes between them. A page may name the same stream thousands of times, and a few
+    /// kilobytes of file inflate into megabytes: such content is read stream by stream
+    /// ([`Document::page_content_streams`]), never held whole.
+    pub fn page_content_within(&self, page: &PageInfo, most: usize) -> Option<Vec<u8>> {
         let c = self.resolve_key(&page.dict, b"Contents");
         match &c {
-            Object::Stream(s) => self.stream_bytes(s),
+            Object::Stream(s) => Some(self.stream_bytes(s)),
             Object::Array(a) => {
                 let mut out = Vec::new();
                 for o in a.iter() {
                     if let Object::Stream(s) = self.resolve(o) {
+                        if out.len() > most {
+                            return None;
+                        }
                         out.extend_from_slice(&self.stream_bytes(&s));
                         out.push(b'\n');
                     }
                 }
-                out
+                Some(out)
             }
-            _ => Vec::new(),
+            _ => Some(Vec::new()),
         }
     }
 

@@ -610,6 +610,7 @@ fn test_malformed_headers_and_limits() {
     let tiny_limits = Limits {
         max_pixels: 1 << 28,
         max_alloc_bytes: 100,
+        until: None,
     };
     assert!(matches!(
         decode(&valid, None, 1, &tiny_limits),
@@ -620,6 +621,7 @@ fn test_malformed_headers_and_limits() {
     let tiny_px = Limits {
         max_pixels: 100,
         max_alloc_bytes: 1 << 20,
+        until: None,
     };
     assert!(matches!(
         decode(&valid, None, 1, &tiny_px),
@@ -754,6 +756,7 @@ fn test_deterministic_mutation_fuzz_25000() {
     let limits = Limits {
         max_pixels: 1 << 20,          // 1 MP cap during fuzzing
         max_alloc_bytes: 8 * 1024 * 1024, // 8 MiB cap
+        until: None,
     };
     let scales = [1u8, 2, 4, 8];
     let cts = [None, Some(true), Some(false)];

@@ -102,6 +102,22 @@ fn the_adapter_is_the_same() {
 }
 
 #[test]
+fn the_program_says_whose_it_is() {
+    let notice = include_str!("../../../NOTICE");
+    let whose = notice.lines().nth(1).unwrap();
+    assert!(whose.starts_with("Copyright "), "{whose}");
+    let p = Place::new("about");
+    for word in ["--version", "-V"] {
+        let o = p.run(&[word]);
+        assert_eq!(o.status.code(), Some(0));
+        assert!(o.stderr.is_empty());
+        let text = out(&o);
+        assert!(text.starts_with(&format!("H1st0ry PDF {}\n{whose}\n", env!("CARGO_PKG_VERSION"))), "{text}");
+        assert!(text.contains("https://github.com/felipe9962/h1st0ry-pdf\n") && text.contains("Apache-2.0"), "{text}");
+    }
+}
+
+#[test]
 fn a_document_called_like_an_order() {
     let p = Place::new("names");
     std::fs::copy(p.0.join("a.pdf"), p.0.join("info.pdf")).unwrap();

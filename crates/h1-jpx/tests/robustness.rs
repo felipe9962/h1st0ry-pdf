@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 const LIMITS: Limits = Limits {
     max_pixels: 1 << 20,
     max_alloc_bytes: 32 << 20,
+    until: None,
 };
 
 /// xorshift64
@@ -312,6 +313,7 @@ fn cheap_requests_for_much_work() {
     let limits = Limits {
         max_pixels: 1 << 24,
         max_alloc_bytes: 512 << 20,
+        until: None,
     };
     let tiles: Vec<u16> = (0..=u16::MAX - 1).collect();
     let cases = [
@@ -339,4 +341,14 @@ fn cheap_requests_for_much_work() {
             check(&image, &limits);
         }
     }
+}
+
+#[test]
+fn a_file_is_given_up_when_its_time_is_over() {
+    let data = codestream((100, 80), (100, 80), 3, 5, &[0]);
+    let by = |until| Limits { until, ..LIMITS };
+    let late = decode(&data, 0, &by(Some(Instant::now())));
+    assert_eq!(late.err(), Some(Error::LimitExceeded("time")));
+    let soon = decode(&data, 0, &by(Some(Instant::now() + Duration::from_secs(3600)))).unwrap();
+    assert!(soon.data == decode(&data, 0, &LIMITS).unwrap().data);
 }

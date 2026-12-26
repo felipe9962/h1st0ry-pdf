@@ -530,6 +530,134 @@ fn aligned_ends_match_the_reference() {
     }
 }
 
+/// A polygon that does not cross itself: `n` points, five at least, round a centre.
+fn pebble(rng: &mut Rng, n: usize, cx: f64, cy: f64, r: f64) -> Vec<[f64; 2]> {
+    let turn = rng.range(0.0, 7.0);
+    (0..n)
+        .map(|k| {
+            let a = turn + (k as f64 + rng.range(0.0, 0.9)) * std::f64::consts::TAU / n as f64;
+            let q = r * rng.range(0.4, 1.0);
+            [cx + q * a.cos(), cy + q * a.sin()]
+        })
+        .collect()
+}
+
+/// Area of a polygon that does not cross itself.
+fn area_of(p: &[[f64; 2]]) -> f64 {
+    let n = p.len();
+    (0..n).map(|i| p[i][0] * p[(i + 1) % n][1] - p[(i + 1) % n][0] * p[i][1]).sum::<f64>().abs() / 2.0
+}
+
+#[test]
+fn shapes_side_by_side_are_painted_as_each_alone() {
+    // A line of small shapes, as the letters of a line of small print: every one starts and ends
+    // at heights of its own, far too many in a row for the whole row to be cut at each of them.
+    // Each is painted as if it were alone, which is exactly.
+    let mut rng = Rng(21);
+    let mut r = Raster::new();
+    for count in [30, 300, 3000] {
+        let b = IRect { x0: 0, y0: 0, x1: 6 * count, y1: 6 };
+        let w = b.width() as usize;
+        let all: Contours = (0..count)
+            .map(|i| {
+                let (n, cy) = (5 + i as usize % 9, rng.range(2.6, 3.4));
+                let mut p = pebble(&mut rng, n, 6.0 * i as f64 + 3.0, cy, 2.4);
+                if i % 3 == 0 {
+                    p.reverse();
+                }
+                p
+            })
+            .collect();
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            r.begin(b);
+            all.iter().for_each(|p| r.polygon(p));
+            let together = pixels_of(&r.finish(rule), b, "side by side");
+            for (i, p) in all.iter().enumerate() {
+                r.begin(b);
+                r.polygon(p);
+                let alone = r.finish(rule);
+                assert!((alone.area() - area_of(p)).abs() < 5e-3, "{count} {rule:?}, shape {i} alone: {}, must be {}", alone.area(), area_of(p));
+                for y in 0..6 {
+                    for x in 6 * i..6 * i + 6 {
+                        let (got, want) = (together[y * w + x], alone.at(x as i32, y as i32));
+                        assert!(same(got, want), "{count} {rule:?}, shape {i}: pixel {x},{y} is {got}, alone {want}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shapes_apart_and_shapes_on_shapes_match_the_reference() {
+    // Rows of many chains with ends at many heights: shapes apart, shapes that overlap or share a
+    // side, shapes that cross themselves, long thin ones across the others, all of them inside
+    // another one, and beyond the clip.
+    let mut c = Check::new(23);
+    let mut rng = Rng(29);
+    for i in 0..72 {
+        let count = [12, 40, 90, 400][i % 4];
+        let wide = 4.0 * count as f64;
+        let mut all: Contours = Vec::new();
+        let mut x = rng.range(-10.0, 2.0);
+        while x < wide {
+            let r = rng.range(0.3, 2.5);
+            let cy = rng.range(3.0, 5.0);
+            let (t, b) = (cy - rng.range(0.2, 2.0), cy + rng.range(0.2, 2.0));
+            match rng.int(0, 12) {
+                0..=3 => {
+                    let n = 5 + rng.int(0, 8) as usize;
+                    all.push(pebble(&mut rng, n, x + r, cy, r));
+                    x += 2.0 * r + rng.range(0.0, 1.0);
+                }
+                4 | 5 => {
+                    // The next one lies on it.
+                    let n = 5 + rng.int(0, 8) as usize;
+                    all.push(pebble(&mut rng, n, x + r, cy, r));
+                    x += rng.range(0.0, r);
+                }
+                6 | 7 => {
+                    // The next one starts where it ends.
+                    all.push(vec![[x, t], [x + r, t], [x + r, b], [x, b]]);
+                    x += r;
+                }
+                8 => {
+                    all.push(vec![[x, t], [x + r, b], [x + r, t], [x, b]]);
+                    x += r + rng.range(0.0, 0.5);
+                }
+                9 => {
+                    let turn = rng.range(0.0, 7.0);
+                    all.push(star(5 + 2 * rng.int(0, 3) as usize, 2, x + r, cy, r, turn));
+                    x += 2.0 * r + rng.range(0.0, 0.5);
+                }
+                10 => {
+                    let far = x + rng.range(2.0, 60.0);
+                    all.push(vec![[x, cy], [far, cy + rng.range(-1.0, 1.0)], [far, cy + 0.4], [x, cy + 0.1]]);
+                    x += rng.range(0.0, 1.0);
+                }
+                _ => x += rng.range(0.0, 6.0),
+            }
+            if let Some(p) = all.last_mut()
+                && rng.next() < 0.3
+            {
+                p.reverse();
+            }
+        }
+        if i % 3 == 1 {
+            let mut frame = vec![[-3.0, 1.0], [0.7 * wide, 0.5], [0.7 * wide, 7.5], [-3.0, 7.0]];
+            if i % 2 == 0 {
+                frame.reverse();
+            }
+            all.push(frame);
+        }
+        // Whichever comes first in the outline.
+        let k = rng.int(0, all.len() as i32) as usize;
+        all.rotate_left(k);
+        let clip = IRect { x0: 0, y0: 0, x1: (wide * [1.0, 0.6][i / 4 % 2]) as i32, y1: 8 };
+        c.contours("apart and not", clip, &all);
+    }
+}
+
 #[test]
 fn extreme_coordinates() {
     let mut c = Check::new(11);

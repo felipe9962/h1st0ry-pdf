@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use h1_core::cov::Span;
 use h1_core::doc::Document;
 use h1_core::geom::{IRect, Matrix, Rect};
 use h1_core::object::{Dict, Name, ObjRef, Object, Stream};
@@ -20,6 +19,7 @@ use crate::content::ContentLexer;
 use crate::function::{Function, MAX_ARITY};
 use crate::shade::{Recent, Shading, keep_few};
 use crate::tex::{LayerShader, Tex, TexShader};
+use crate::tiles::{Cell, Tiles, lay_cell};
 use h1_font::{Font, Glyph};
 
 #[path = "annot.rs"]
@@ -33,7 +33,7 @@ mod formtex;
 #[path = "image.rs"]
 mod image;
 #[path = "lod.rs"]
-mod lod;
+pub(crate) mod lod;
 #[path = "text.rs"]
 mod text;
 pub(crate) use exec::heavy;
@@ -1278,9 +1278,15 @@ impl<'a> Interp<'a> {
         self.t.path.misses(m, &lim.to_rect(), reach)
     }
 
-    /// Lays the stroke of the path as a speck if it is one line, no more than a dot.
+    /// Lays the stroke of the path as a speck if it is one line, no more than a dot, or a point
+    /// that is closed.
     fn path_dot(&mut self) -> bool {
-        self.t.path.verbs == [Verb::Move, Verb::Line] && self.stroke_dot(self.t.path.pts[0], self.t.path.pts[1])
+        let p = &self.t.path;
+        match p.verbs[..] {
+            [Verb::Move, Verb::Line] => self.stroke_dot(p.pts[0], p.pts[1]),
+            [Verb::Move, Verb::Close] => self.stroke_dot(p.pts[0], p.pts[0]),
+            _ => false,
+        }
     }
 
     /// The pixels within `lim` that filling and stroking `path` can touch.
@@ -1761,7 +1767,10 @@ impl<'a> Interp<'a> {
         let (i0, i1, j0, j1) = tiles;
         let w = region.width() as usize;
         let h = region.height() as usize;
-        let mut acc = vec![0.0f32; w * h * 4];
+        // The cells, for as long as each is of paint that can wait (see [`Tiles`]), and the pixels
+        // of them all from the first that is not.
+        let mut cells = Some(Vec::new());
+        let mut acc: Vec<f32> = Vec::new();
         let bbox = form.bbox;
         // Tiles that do not overlap add up; overlapping ones cover each other.
         let additive = bbox.width() <= xs * (1.0 + 1e-9) && bbox.height() <= ys * (1.0 + 1e-9);
@@ -1777,7 +1786,8 @@ impl<'a> Interp<'a> {
                 }
                 let gs = GState::new(m, Clip::rect(tb), &self.gray);
                 let form2 = form.clone();
-                let canvas = self.aside(Canvas::transparent(tb), gs, color.is_some(), |me| {
+                let on = if cells.is_some() { Canvas::listing(tb) } else { Canvas::transparent(tb) };
+                let mut canvas = self.aside(on, gs, color.is_some(), |me| {
                     let mut gs = GState::new(m, Clip::rect(tb), &me.gray);
                     if let Some(c) = color {
                         gs.fill.rgb = c;
@@ -1791,36 +1801,25 @@ impl<'a> Interp<'a> {
                 let p = [m.apply(bbox.x0, bbox.y0), m.apply(bbox.x1, bbox.y0), m.apply(bbox.x1, bbox.y1), m.apply(bbox.x0, bbox.y1)];
                 self.raster.polygon(&[[p[0].x, p[0].y], [p[1].x, p[1].y], [p[2].x, p[2].y], [p[3].x, p[3].y]]);
                 let cov = self.raster.finish(FillRule::NonZero);
-                let src = &canvas.layers[0];
-                cov.for_each(&mut |y, x0, x1, span| {
-                    let so = ((y - tb.y0) as usize * src.w + (x0 - tb.x0) as usize) * 4;
-                    let d0 = ((y - region.y0) as usize * w + (x0 - region.x0) as usize) * 4;
-                    for k in 0..(x1 - x0) as usize {
-                        let c = match span {
-                            Span::Solid => 1.0,
-                            Span::Aa(v) => v[k],
-                        };
-                        let s = &src.px[so + k * 4..so + k * 4 + 4];
-                        let d = &mut acc[d0 + k * 4..d0 + k * 4 + 4];
-                        // What stops at the edge of the cell has already left out the part of the
-                        // pixel beyond it; only what goes on past the edge is cut here. Taking the
-                        // product for both leaves a seam between cells that fill their boxes.
-                        let c = if c < 1.0 && s[3] > c { c / s[3] } else { 1.0 };
-                        if additive {
-                            for q in 0..4 {
-                                d[q] += s[q] * c;
-                            }
-                        } else {
-                            let keep = 1.0 - s[3] * c;
-                            for q in 0..4 {
-                                d[q] = d[q] * keep + s[q] * c;
-                            }
-                        }
+                if let Some(kept) = &mut cells {
+                    if let Some(fills) = canvas.take_listed() {
+                        kept.push(Cell { rect: tb, edge: cov, fills });
+                        continue;
                     }
-                });
+                    // This one was painted: so are those before it, now.
+                    acc = vec![0.0f32; w * h * 4];
+                    for c in cells.take().unwrap_or_default() {
+                        let made = Canvas::of_listed(c.rect, c.fills);
+                        lay_cell(&mut acc, region, &made.layers[0], &c.edge, additive);
+                    }
+                }
+                lay_cell(&mut acc, region, &canvas.layers[0], &cov, additive);
             }
         }
-        Some(Arc::new(LayerShader::from_premul(region, acc)))
+        match cells {
+            Some(cells) => Some(Arc::new(Tiles::new(region, additive, cells))),
+            None => Some(Arc::new(LayerShader::from_premul(region, acc))),
+        }
     }
 
 }

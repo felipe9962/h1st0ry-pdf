@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use h1_core::cov::{Cov, Span};
 use h1_core::geom::{IRect, Matrix, Point, Rect};
@@ -296,11 +296,45 @@ pub(crate) struct ClipNode {
 
 /// What a clip lets through of each pixel, as far as it has been asked for.
 #[derive(Debug)]
-struct Cover {
-    /// The squares of [`TILE`] pixels of the rectangle of the clip, row by row.
-    tiles: Box<[OnceLock<Tile>]>,
+pub(crate) struct Cover {
+    /// The squares of [`TILE`] pixels of the rectangle of the clip, a row of them in each: a row
+    /// is made when one of its squares is first asked for.
+    tiles: Box<[OnceLock<Box<[OnceLock<Tile>]>>]>,
     /// The rows of squares that are done, of a clip that is worked out a row of them at a time.
     rows: Box<[OnceLock<()>]>,
+    /// The bytes it holds, if it is one that a clip keeps: they are among [`KEPT`].
+    kept: Option<AtomicUsize>,
+}
+
+/// The bytes of the covers that clips keep, and how many they may come to. Past that, what a clip
+/// lets through is worked out for whoever asks and kept by them, for as long as they paint under
+/// it: a page may have any number of clips with a mark under each, and all of them live.
+static KEPT: AtomicUsize = AtomicUsize::new(0);
+const MAX_KEPT: usize = 256 << 20;
+
+impl Cover {
+    /// The square `i` of the row of squares `j`, if it is worked out.
+    #[inline(always)]
+    fn tile(&self, i: u32, j: u32) -> Option<&Tile> {
+        self.tiles.get(j as usize)?.get()?.get(i as usize)?.get()
+    }
+
+    /// Counts bytes it has come to hold.
+    #[inline]
+    fn note(&self, bytes: usize) {
+        if let Some(kept) = &self.kept {
+            kept.fetch_add(bytes, Ordering::Relaxed);
+            KEPT.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Cover {
+    fn drop(&mut self) {
+        if let Some(kept) = &self.kept {
+            KEPT.fetch_sub(kept.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
 }
 
 /// The side of the squares of pixels in which the cover of a clip is worked out.
@@ -365,19 +399,27 @@ impl ClipNode {
     /// clip under which one small mark is made costs what the pixels around the mark do, and one under
     /// which millions are made, what the page does once. A nest of clips is as good as one shape
     /// here, however deep: what it lets through of a pixel is the samples of it inside them all.
+    ///
+    /// What is worked out is kept by the clip while there is room for what clips keep, and in
+    /// `own` when there is not: `own` is of whoever asks, for this clip and no other.
     #[inline]
-    pub(crate) fn cover(this: &Arc<ClipNode>, x: i32, y: i32, whole: IRect) -> u8 {
+    pub(crate) fn cover(this: &Arc<ClipNode>, own: &mut Option<Box<Cover>>, x: i32, y: i32, whole: IRect) -> u8 {
         let r = &this.rect;
         if x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 {
             return 0;
         }
         let (x, y) = ((x - r.x0) as u32, (y - r.y0) as u32);
-        let across = (r.width() as u32).div_ceil(TILE);
-        let cover = this.cover.get_or_init(|| this.cover_new());
-        let at = (y / TILE * across + x / TILE) as usize;
-        let tile = match cover.tiles[at].get() {
-            Some(t) => t,
-            None => Self::cover_miss(this, cover, x / TILE, y / TILE, whole),
+        let (i, j) = (x / TILE, y / TILE);
+        let tile = 'found: {
+            if let Some(t) = this.cover.get().and_then(|c| c.tile(i, j)) {
+                break 'found t;
+            }
+            if own.is_some() {
+                if let Some(t) = own.as_deref().and_then(|c| c.tile(i, j)) {
+                    break 'found t;
+                }
+            }
+            Self::cover_miss(this, own, i, j, whole)
         };
         match tile {
             Tile::Nothing => 0,
@@ -387,9 +429,8 @@ impl ClipNode {
     }
 
     #[cold]
-    fn cover_new(&self) -> Cover {
-        let r = &self.rect;
-        let (across, down) = ((r.width() as u32).div_ceil(TILE), (r.height() as u32).div_ceil(TILE));
+    fn cover_new(&self, kept: bool) -> Cover {
+        let down = (self.rect.height() as u32).div_ceil(TILE) as usize;
         // A shape of many points gives whole rows at once, and a long chain goes through all of it
         // for each window: neither is asked for one square at a time. A deep chain goes on from
         // what the thread knows of the rows of the canvas, which is as good for a square.
@@ -397,27 +438,40 @@ impl ClipNode {
             ClipShape::Shape(_) if !self.nested => true,
             _ => self.nested && self.depth < MARK_DEPTH && self.chain_bytes >= ROW_BYTES,
         };
-        Cover {
-            tiles: (0..across * down).map(|_| OnceLock::new()).collect(),
+        let cover = Cover {
+            tiles: (0..down).map(|_| OnceLock::new()).collect(),
             rows: (0..if by_rows { down } else { 0 }).map(|_| OnceLock::new()).collect(),
-        }
+            kept: kept.then(|| AtomicUsize::new(0)),
+        };
+        cover.note(std::mem::size_of::<Cover>() + std::mem::size_of_val(&cover.tiles[..]) + std::mem::size_of_val(&cover.rows[..]));
+        cover
     }
 
     #[cold]
-    fn cover_miss<'a>(this: &Arc<ClipNode>, cover: &'a Cover, i: u32, j: u32, whole: IRect) -> &'a Tile {
+    fn cover_miss<'a>(this: &'a Arc<ClipNode>, own: &'a mut Option<Box<Cover>>, i: u32, j: u32, whole: IRect) -> &'a Tile {
         static NOTHING: Tile = Tile::Nothing;
+        let cover: &'a Cover = if KEPT.load(Ordering::Relaxed) < MAX_KEPT {
+            this.cover.get_or_init(|| this.cover_new(true))
+        } else {
+            own.get_or_insert_with(|| Box::new(this.cover_new(false)))
+        };
         let r = &this.rect;
-        let across = (r.width() as u32).div_ceil(TILE);
-        let at = (j * across + i) as usize;
+        let across = (r.width() as u32).div_ceil(TILE) as usize;
         let y0 = r.y0 + (j * TILE) as i32;
         let y1 = (y0 + TILE as i32).min(r.y1);
+        let line = cover.tiles[j as usize].get_or_init(|| {
+            cover.note(across * std::mem::size_of::<OnceLock<Tile>>());
+            (0..across).map(|_| OnceLock::new()).collect()
+        });
+        let held = |t: &Tile| if let Tile::Part(p) = t { cover.note(p.len()) };
         let Some(row) = cover.rows.get(j as usize) else {
-            return cover.tiles[at].get_or_init(|| {
+            return line[i as usize].get_or_init(|| {
                 let x0 = r.x0 + (i * TILE) as i32;
                 let lim = IRect { x0, y0, x1: (x0 + TILE as i32).min(r.x1), y1 };
                 let cov = COVER.with(|w| chain_cov(this, lim, whole, &mut w.borrow_mut()));
                 let mut tile = Tile::Nothing;
                 tiles_of(&cov, lim, |_, t| tile = t);
+                held(&tile);
                 tile
             });
         };
@@ -425,10 +479,11 @@ impl ClipNode {
             let lim = IRect { x0: r.x0, y0, x1: r.x1, y1 };
             let cov = COVER.with(|w| chain_cov(this, lim, whole, &mut w.borrow_mut()));
             tiles_of(&cov, lim, |k, t| {
-                let _ = cover.tiles[(j * across) as usize + k].set(t);
+                held(&t);
+                let _ = line[k].set(t);
             });
         });
-        cover.tiles[at].get().unwrap_or(&NOTHING)
+        line[i as usize].get().unwrap_or(&NOTHING)
     }
 }
 
@@ -3669,6 +3724,43 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn what_a_clip_lets_through_is_the_same_whoever_keeps_it() {
+        let lim = IRect { x0: 0, y0: 0, x1: 200, y1: 150 };
+        let node = || {
+            let mut p = Path::new();
+            p.move_to(3.0, 2.0);
+            p.line_to(190.0, 9.5);
+            p.line_to(120.5, 140.0);
+            p.line_to(10.0, 100.0);
+            p.close();
+            Clip::rect(lim).intersect_path(&p, &Matrix::IDENTITY, FillRule::NonZero, lim).unwrap().mask.unwrap()
+        };
+        let read = |node: &Arc<ClipNode>, own: &mut Option<Box<Cover>>| {
+            let mut all = Vec::new();
+            for y in -2..152 {
+                for x in -2..202 {
+                    all.push(ClipNode::cover(node, own, x, y, lim));
+                }
+            }
+            all
+        };
+        // Kept by the clip, and counted.
+        let kept = node();
+        let mut own = None;
+        let want = read(&kept, &mut own);
+        assert!(own.is_none());
+        assert!(kept.cover.get().and_then(|c| c.kept.as_ref()).is_some_and(|k| k.load(Ordering::Relaxed) > 1000));
+        assert!(want.contains(&0) && want.contains(&255) && want.iter().any(|&v| v > 60 && v < 200));
+        // With no room for what clips keep: kept by whoever asks, and the same.
+        KEPT.fetch_add(MAX_KEPT, Ordering::Relaxed);
+        let bare = node();
+        let got = read(&bare, &mut own);
+        KEPT.fetch_sub(MAX_KEPT, Ordering::Relaxed);
+        assert!(bare.cover.get().is_none() && own.is_some());
+        assert!(want == got);
     }
 
     #[test]

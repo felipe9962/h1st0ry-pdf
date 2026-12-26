@@ -11,11 +11,14 @@
 //! emission (while retained in the point stream for composite anchor point matching).
 
 mod cmap;
+mod fit;
 mod glyf;
+mod hint;
 mod post;
 mod reader;
 
 use std::fmt;
+use std::sync::OnceLock;
 
 use cmap::CmapCache;
 use glyf::LocaFormat;
@@ -94,6 +97,8 @@ pub struct Font<'a> {
     cmap_cache: CmapCache,
     post: Option<&'a [u8]>,
     post_index: PostIndex<'a>,
+    /// The font's programs, run the first time a glyph needs them. `None` inside if they cannot be run.
+    programs: OnceLock<Option<hint::Programs<'a>>>,
 }
 
 impl fmt::Debug for Font<'_> {
@@ -258,6 +263,7 @@ impl<'a> Font<'a> {
             cmap_cache,
             post,
             post_index: PostIndex::new(),
+            programs: OnceLock::new(),
         })
     }
 
@@ -324,14 +330,35 @@ impl<'a> Font<'a> {
         let (Some(glyf), Some(loca)) = (self.glyf, self.loca) else {
             return Err(Error::NoGlyfTable);
         };
-        Ok(glyf::outline(
-            glyf,
-            loca,
-            self.loca_format,
-            self.num_glyphs,
-            glyph,
-            sink,
-        ))
+        let plain = glyf::collect(glyf, loca, self.loca_format, self.num_glyphs, glyph);
+        // A glyph made of others that says with a program how they go together is drawn the program's way
+        // when that is another glyph than the one its record lays.
+        let fitted = if plain.programmed { fit::fitted(self, glyf, loca, glyph, &plain) } else { None };
+        Ok(glyf::emit_outline(fitted.as_ref().unwrap_or(&plain), sink))
+    }
+
+    /// The font's programs, after the two that run before any glyph's.
+    fn programs(&self) -> Option<&hint::Programs<'a>> {
+        let run = || {
+            let table = |tag| self.table(tag).unwrap_or(&[]);
+            hint::Programs::new(table(b"fpgm"), table(b"prep"), table(b"cvt "), self.table(b"maxp")?, self.units_per_em)
+        };
+        self.programs.get_or_init(run).as_ref()
+    }
+
+    /// How far up a glyph's column starts and how far down it ends, for a glyph whose outline reaches up to
+    /// `top`: from the font's vertical metrics, or from how far its lines reach up and down.
+    fn up_and_down(&self, glyph: u16, top: i32) -> (i32, i32) {
+        let known = || {
+            let (vhea, vmtx) = (self.table(b"vhea")?, self.table(b"vmtx")?);
+            let long = usize::from(read_u16(vhea, 34)?).min(vmtx.len() / 4);
+            let g = usize::from(glyph);
+            let tall = read_u16(vmtx, g.min(long.checked_sub(1)?) * 4)?;
+            let bearing = if g < long { read_i16(vmtx, g * 4 + 2)? } else { read_i16(vmtx, long * 4 + (g - long) * 2)? };
+            let start = top + i32::from(bearing);
+            Some((start, start - i32::from(tall)))
+        };
+        known().unwrap_or((i32::from(self.ascender), i32::from(self.descender)))
     }
 
     /// Horizontal advance width from `hmtx`, applying the "last advance repeats" rule.

@@ -1,5 +1,6 @@
 //! Colour spaces and their conversion to the device's RGB.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use h1_core::doc::Document;
@@ -119,33 +120,37 @@ fn cmyk_press_eval(c: f64, m: f64, y: f64, k: f64) -> [f32; 3] {
     lin.map(|v| srgb_gamma(v.clamp(0.0, 1.0)) as f32)
 }
 
-fn cmyk_lut() -> &'static [[f32; 3]; CMYK_LUT_LEN] {
-    static LUT: OnceLock<Box<[[f32; 3]; CMYK_LUT_LEN]>> = OnceLock::new();
-    LUT.get_or_init(|| {
-        let mut lut = vec![[0.0f32; 3]; CMYK_LUT_LEN];
-        let inv = 1.0 / (CMYK_GRID - 1) as f64;
-        let mut idx = 0;
-        for ic in 0..CMYK_GRID {
-            let c = ic as f64 * inv;
-            for im in 0..CMYK_GRID {
-                let m = im as f64 * inv;
-                for iy in 0..CMYK_GRID {
-                    let y = iy as f64 * inv;
-                    for ik in 0..CMYK_GRID {
-                        let k = ik as f64 * inv;
-                        lut[idx] = cmyk_press_eval(c, m, y, k);
-                        idx += 1;
-                    }
-                }
-            }
-        }
-        lut[0] = [1.0, 1.0, 1.0];
-        lut.into_boxed_slice().try_into().unwrap()
-    })
+/// The nodes of the lattice of [`cmyk_to_rgb`]: the three values of each, and last whether they
+/// are there. A node is worked out the first time it is asked for: a page uses few of them.
+static CMYK_NODES: [[AtomicU32; 4]; CMYK_LUT_LEN] = [const { [const { AtomicU32::new(0) }; 4] }; CMYK_LUT_LEN];
+
+/// The colour of node `i` of the lattice, counted with black first and cyan last.
+#[inline(always)]
+fn cmyk_node(i: usize) -> [f32; 3] {
+    let n = &CMYK_NODES[i];
+    if n[3].load(Ordering::Acquire) == 0 {
+        return cmyk_node_made(n, i);
+    }
+    [0, 1, 2].map(|j| f32::from_bits(n[j].load(Ordering::Relaxed)))
 }
 
-/// CMYK without a profile: coated-press physical model evaluated lazily onto a
-/// 17⁴ sRGB lattice and interpolated by 4D Kuhn simplex (pentatope) lookup.
+#[cold]
+fn cmyk_node_made(n: &[AtomicU32; 4], i: usize) -> [f32; 3] {
+    let inv = 1.0 / (CMYK_GRID - 1) as f64;
+    let at = |below: usize| (i / below % CMYK_GRID) as f64 * inv;
+    let (c, m, y, k) = (at(CMYK_GRID * CMYK_GRID * CMYK_GRID), at(CMYK_GRID * CMYK_GRID), at(CMYK_GRID), at(1));
+    let v = if i == 0 { [1.0; 3] } else { cmyk_press_eval(c, m, y, k) };
+    // Two that get here at once store the same values; the mark goes last, for whoever sees it
+    // to find them all.
+    for j in 0..3 {
+        n[j].store(v[j].to_bits(), Ordering::Relaxed);
+    }
+    n[3].store(1, Ordering::Release);
+    v
+}
+
+/// CMYK without a profile: coated-press physical model evaluated, node by node as they are
+/// needed, onto a 17⁴ sRGB lattice and interpolated by 4D Kuhn simplex (pentatope) lookup.
 #[inline]
 pub fn cmyk_to_rgb(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
     const S_K: usize = 1;
@@ -180,14 +185,13 @@ pub fn cmyk_to_rgb(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
     cswap(&mut b, &mut e);
     cswap(&mut b, &mut d);
 
-    let lut = cmyk_lut();
     let i0 = ic * S_C + im * S_M + iy * S_Y + ik * S_K;
     let i1 = i0 + a.1;
     let i2 = i1 + b.1;
     let i3 = i2 + d.1;
     let i4 = i0 + (S_C + S_M + S_Y + S_K);
 
-    let (v0, v1, v2, v3, v4) = (lut[i0], lut[i1], lut[i2], lut[i3], lut[i4]);
+    let (v0, v1, v2, v3, v4) = (cmyk_node(i0), cmyk_node(i1), cmyk_node(i2), cmyk_node(i3), cmyk_node(i4));
     let w0 = 1.0 - a.0;
     let w1 = a.0 - b.0;
     let w2 = b.0 - d.0;
@@ -628,6 +632,31 @@ mod tests {
                 let d = (got[ch] * 255.0 - want[ch]).abs();
                 assert!(d <= tol, "cmyk {cmyk:?} ch {ch}: got {:.1}, want {}", got[ch] * 255.0, want[ch]);
             }
+        }
+    }
+
+    #[test]
+    fn cmyk_nodes_are_the_model_whoever_asks_first() {
+        let inv = 1.0 / (CMYK_GRID - 1) as f64;
+        let want = |i: usize| {
+            let at = |below: usize| (i / below % CMYK_GRID) as f64 * inv;
+            if i == 0 { [1.0; 3] } else { cmyk_press_eval(at(4913), at(289), at(17), at(1)) }
+        };
+        // Several threads ask for the same nodes at once, each from its own end.
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                s.spawn(move || {
+                    for k in 0..CMYK_LUT_LEN / 7 {
+                        let i = (k * 7 + t * 3) % CMYK_LUT_LEN;
+                        let i = if t % 2 == 0 { i } else { CMYK_LUT_LEN - 1 - i };
+                        assert_eq!(cmyk_node(i), want(i), "node {i}");
+                    }
+                });
+            }
+        });
+        // And asked for again, they are what they were.
+        for i in (0..CMYK_LUT_LEN).step_by(97) {
+            assert_eq!(cmyk_node(i), want(i), "node {i}");
         }
     }
 

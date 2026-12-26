@@ -1,6 +1,8 @@
 //! Scope timers, to find where the time goes: `let _p = h1_core::prof!("name");` adds the time until
 //! the end of the scope to the slot of that line. With the `prof` feature off it all compiles to nothing.
-//! Times of scopes that run in several threads add up; nested scopes count in both.
+//! Times of scopes that run in several threads add up; nested scopes count in both. Beside the time
+//! that went by is the processor time of the thread the scope ran on, which a busy machine does not
+//! stretch and which leaves out the waits for other threads.
 
 #[cfg(feature = "prof")]
 mod on {
@@ -11,6 +13,7 @@ mod on {
     pub struct Slot {
         name: &'static str,
         ns: AtomicU64,
+        cpu: AtomicU64,
         calls: AtomicU64,
         listed: AtomicBool,
     }
@@ -34,11 +37,31 @@ mod on {
         let _ = std::fs::write(file, rows);
     }
 
-    pub struct Scope(&'static Slot, Instant);
+    pub struct Scope(&'static Slot, Instant, u64);
+
+    /// Processor time of this thread, in nanoseconds.
+    #[cfg(target_os = "linux")]
+    fn cpu_ns() -> u64 {
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+        unsafe extern "C" {
+            fn clock_gettime(clock: i32, time: *mut [i64; 2]) -> i32;
+        }
+        let mut t = [0i64; 2];
+        // SAFETY: a plain call into the C library with a place for the two numbers it writes.
+        unsafe {
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut t);
+        }
+        t[0] as u64 * 1_000_000_000 + t[1] as u64
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn cpu_ns() -> u64 {
+        0
+    }
 
     impl Slot {
         pub const fn new(name: &'static str) -> Slot {
-            Slot { name, ns: AtomicU64::new(0), calls: AtomicU64::new(0), listed: AtomicBool::new(false) }
+            Slot { name, ns: AtomicU64::new(0), cpu: AtomicU64::new(0), calls: AtomicU64::new(0), listed: AtomicBool::new(false) }
         }
 
         #[inline]
@@ -48,7 +71,7 @@ mod on {
                     v.push(self);
                 }
             }
-            Scope(self, Instant::now())
+            Scope(self, Instant::now(), cpu_ns())
         }
     }
 
@@ -57,6 +80,7 @@ mod on {
         fn drop(&mut self) {
             let ns = self.1.elapsed().as_nanos() as u64;
             self.0.ns.fetch_add(ns, Ordering::Relaxed);
+            self.0.cpu.fetch_add(cpu_ns().saturating_sub(self.2), Ordering::Relaxed);
             self.0.calls.fetch_add(1, Ordering::Relaxed);
             if ns >= LONG
                 && let Some(Some(began)) = BEGAN.get()
@@ -73,11 +97,11 @@ mod on {
         super::sampler::report();
         trace();
         let Ok(v) = SLOTS.lock() else { return };
-        let mut rows: Vec<(u64, u64, &str)> =
-            v.iter().map(|s| (s.ns.load(Ordering::Relaxed), s.calls.load(Ordering::Relaxed), s.name)).collect();
+        let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let mut rows: Vec<(u64, u64, u64, &str)> = v.iter().map(|s| (load(&s.ns), load(&s.cpu), load(&s.calls), s.name)).collect();
         rows.sort_by(|a, b| b.0.cmp(&a.0));
-        for (ns, calls, name) in rows {
-            eprintln!("prof {:>10.3} ms {:>10} x  {}", ns as f64 / 1e6, calls, name);
+        for (ns, cpu, calls, name) in rows {
+            eprintln!("prof {:>10.3} ms {:>10.3} cpu {:>10} x  {}", ns as f64 / 1e6, cpu as f64 / 1e6, calls, name);
         }
     }
 }

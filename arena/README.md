@@ -4,7 +4,7 @@ Lo que lleva el PR a [pdf-arena](https://github.com/devruso-php-caca/pdf-arena) 
 PDF. El binario `h1st0ry` ya es el adaptador (protocolo `estandar`), así que no hay nada que copiar a
 `medir/adaptadores/`: Cargo baja el motor de este repositorio en una etiqueta fija y lo compila.
 
-El repositorio es público y la etiqueta que se mide es `v0.1.6`: Cargo lo baja sin credenciales desde
+El repositorio es público y la etiqueta que se mide es `v0.1.7`: Cargo lo baja sin credenciales desde
 la máquina de la arena.
 
 ## 1. La ficha: `medir/contrincantes/h1st0ry.json`
@@ -26,7 +26,7 @@ Dentro del bloque `if cargo:`, junto a las de los demás motores en Rust:
             shlex.join(['cp', os.path.join(dir_h1st0ry, 'bin', 'h1st0ry'), os.path.join(BIN, 'h1st0ry')])]))
 ```
 
-y, con las demás constantes de versiones, `H1ST0RY_TAG = 'v0.1.6'`.
+y, con las demás constantes de versiones, `H1ST0RY_TAG = 'v0.1.7'`.
 
 ## 3. El párrafo de `TEXTO_LECTORES`
 

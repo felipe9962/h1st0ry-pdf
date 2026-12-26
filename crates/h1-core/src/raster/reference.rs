@@ -343,24 +343,21 @@ impl Shape {
     }
 }
 
-/// A row of more than [`FEW_STRIPS`] chains that start or end at more heights than this is sampled
-/// on uniform bands instead of being cut at each of them.
+/// A group of more than [`FEW_STRIPS`] chains that start or end at more heights than this is
+/// sampled on uniform bands instead of being cut at each of them.
 const MAX_HEIGHTS: usize = 32;
-/// A row of no more chains than this is cut at every height.
+/// A group of no more chains than this is cut at every height.
 const FEW_STRIPS: usize = 64;
+/// A group that has gathered more chains than this that start or end inside the row takes the rest
+/// of the row.
+const INNER_MOST: usize = 64;
 
 /// Scratch space of one thread.
 #[derive(Default)]
 pub struct Scratch {
     acc: Vec<f64>,
     touched: Vec<u64>,
-    keys: Vec<u64>,
-    keys_tmp: Vec<u64>,
     active: Vec<Active>,
-    /// x of every active chain at the top and bottom of the current band (crossing test).
-    xt: Vec<f64>,
-    xb: Vec<f64>,
-    events: Vec<f64>,
 }
 
 struct Ctx<'a> {
@@ -416,64 +413,14 @@ fn rows_cov(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) -> Cov {
             y = ny;
             continue;
         }
-        let na = ws.active.len();
-        // Heights inside the row where a chain starts or ends: between two of them the set of
-        // chains is constant and the sweep is exact (as long as they do not cross).
-        ws.events.clear();
-        for a in &ws.active {
-            let c = &chains[a.chain as usize];
-            let (top, bot) = (pts[c.start as usize][1], pts[c.end as usize][1]);
-            if top > yf && top < yf + 1.0 {
-                ws.events.push(top);
-            }
-            if bot > yf && bot < yf + 1.0 {
-                ws.events.push(bot);
-            }
-        }
-        ws.events.sort_unstable_by(f64::total_cmp);
-        ws.events.dedup();
-        let dense = na > FEW_STRIPS && ws.events.len() > MAX_HEIGHTS;
-        // How often a band whose chains cross may be halved.
-        let levels = if na <= 64 {
-            3
-        } else if na <= 4096 {
-            2
-        } else if na <= 65536 {
-            1
+        if cx.bands != 0 {
+            // A caller that asks for bands gets them, for the whole row.
+            let all: Vec<u32> = (0..ws.active.len() as u32).collect();
+            uniform(cx, ws, &all, yf, cx.bands);
         } else {
-            0
-        };
-        if dense || cx.bands != 0 {
-            let nb = if cx.bands != 0 {
-                cx.bands
-            } else if na <= 512 {
-                32
-            } else if na <= 2048 {
-                16
-            } else {
-                8
-            };
-            let h = 1.0 / nb as f64;
-            for sb in 0..nb {
-                let ya = yf + sb as f64 * h;
-                let yb = if sb + 1 == nb { yf + 1.0 } else { yf + (sb + 1) as f64 * h };
-                band(cx, ws, ya, yb, 0, true);
+            for members in groups(cx, ws, yf) {
+                group(cx, ws, &members, yf);
             }
-        } else if ws.events.is_empty() {
-            band(cx, ws, yf, yf + 1.0, levels, false);
-        } else {
-            let ev = std::mem::take(&mut ws.events);
-            let mut ya = yf;
-            for &e in ev.iter().chain(std::iter::once(&(yf + 1.0))) {
-                if e - ya > 1e-9 {
-                    band(cx, ws, ya, e, levels, false);
-                    ya = e;
-                }
-            }
-            if yf + 1.0 > ya {
-                band(cx, ws, ya, yf + 1.0, levels, false);
-            }
-            ws.events = ev;
         }
         // Turn the accumulated row into runs.
         let mut c = 0.0f64;
@@ -507,25 +454,199 @@ fn rows_cov(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) -> Cov {
     out
 }
 
-/// Sweeps the band `ya..yb`. The chains that cross its middle are sorted there and the winding
-/// number is tracked from left to right; the chains at which the fill rule flips bound the
-/// filled region and the area to their right is accumulated analytically. Every chain counts
-/// with the full height of the band (`renorm` stretches the ones that end inside it), so what
-/// is added and what is taken away always balance, whatever the chains do inside the band.
-fn band(cx: &Ctx, ws: &mut Scratch, ya: f64, yb: f64, levels: u32, renorm: bool) {
+/// Where the part of a chain between the heights `ya` and `yb` lies from left to right. `v` holds
+/// its points from the last one at or above `ya` on.
+fn extent(v: &[[f64; 2]], ya: f64, yb: f64) -> [f64; 2] {
+    let x = if v[0][1] < ya { x_at(v[0], v[1], ya) } else { v[0][0] };
+    let (mut lo, mut hi) = (x, x);
+    for w in v.windows(2) {
+        let (p, q) = (w[0], w[1]);
+        let x = if q[1] > yb { x_at(p, q, yb) } else { q[0] };
+        lo = lo.min(x);
+        hi = hi.max(x);
+        if q[1] >= yb {
+            break;
+        }
+    }
+    [lo, hi]
+}
+
+/// The chains of the row `y..y + 1` in groups, each the positions of its chains in the active
+/// list. They are taken from left to right by where each starts, and a group ends where
+/// everything so far lies to the left of all the rest and, at every height of the row, leaves the
+/// winding number as it found it: what such a group covers is its own business. Chains that start
+/// at the same place stay together.
+fn groups(cx: &Ctx, ws: &mut Scratch, y: f64) -> Vec<Vec<u32>> {
+    let (pts, chains) = (cx.pts, cx.chains);
+    let yn = y + 1.0;
+    let (cx0, wf) = (cx.clip.x0 as f64, cx.clip.width() as f64);
+    let mut spans = Vec::new();
+    let mut keys = Vec::new();
+    for (ai, a) in ws.active.iter_mut().enumerate() {
+        let c = &chains[a.chain as usize];
+        while a.cur + 1 < c.end && pts[a.cur as usize + 1][1] <= y {
+            a.cur += 1;
+        }
+        let span = extent(&pts[a.cur as usize..=c.end as usize], y, yn);
+        let k = (((span[0] - cx0).clamp(-1.0, wf + 1.0) + 1.0) * cx.scale) as u64;
+        keys.push((k << 32) | ai as u64);
+        spans.push(span);
+    }
+    keys.sort_unstable();
+    let n = keys.len();
+    // How far left the chains from each one on reach.
+    let mut lows = vec![f64::INFINITY; n + 1];
+    for j in (0..n).rev() {
+        lows[j] = lows[j + 1].min(spans[keys[j] as u32 as usize][0]);
+    }
+    let mut all = Vec::new();
+    let mut now: Vec<u32> = Vec::new();
+    // What the chains of the group add to the winding number: those that come from above the row,
+    // and the others by the height from which they do. And how many start or end inside the row.
+    let mut above = 0;
+    let mut steps: Vec<(f64, i32)> = Vec::new();
+    let mut inner = 0;
+    let mut reach = f64::NEG_INFINITY;
+    for j in 0..n {
+        let ai = keys[j] as u32;
+        let fresh = j > 0 && keys[j] >> 32 != keys[j - 1] >> 32;
+        if fresh && reach <= lows[j] && above == 0 && steps.is_empty() && inner <= INNER_MOST {
+            all.push(std::mem::take(&mut now));
+            inner = 0;
+        }
+        now.push(ai);
+        reach = reach.max(spans[ai as usize][1]);
+        if inner <= INNER_MOST {
+            let c = &chains[ws.active[ai as usize].chain as usize];
+            let (top, bot) = (pts[c.start as usize][1], pts[c.end as usize][1]);
+            let mut step = |h: f64, d: i32| match steps.iter().position(|s| s.0 == h) {
+                Some(i) => {
+                    steps[i].1 += d;
+                    if steps[i].1 == 0 {
+                        steps.swap_remove(i);
+                    }
+                }
+                None => steps.push((h, d)),
+            };
+            if top > y {
+                step(top, c.dir);
+            } else {
+                above += c.dir;
+            }
+            if bot < yn {
+                step(bot, -c.dir);
+            }
+            inner += (top > y || bot < yn) as usize;
+        }
+    }
+    all.push(now);
+    for g in &mut all {
+        g.sort_unstable();
+    }
+    all
+}
+
+/// Paints the chains `members` of the row `y..y + 1`, on which nothing else in it bears.
+fn group(cx: &Ctx, ws: &mut Scratch, members: &[u32], y: f64) {
+    let (pts, chains) = (cx.pts, cx.chains);
+    let yn = y + 1.0;
+    let n = members.len();
+    // Heights inside the row where a chain starts or ends: between two of them the set of
+    // chains is constant and the sweep is exact (as long as they do not cross).
+    let mut events = Vec::new();
+    for &ai in members {
+        let c = &chains[ws.active[ai as usize].chain as usize];
+        let (top, bot) = (pts[c.start as usize][1], pts[c.end as usize][1]);
+        if top > y && top < yn {
+            events.push(top);
+        }
+        if bot > y && bot < yn {
+            events.push(bot);
+        }
+    }
+    events.sort_unstable_by(f64::total_cmp);
+    events.dedup();
+    if n > FEW_STRIPS && events.len() > MAX_HEIGHTS {
+        let nb = if n <= 512 {
+            32
+        } else if n <= 2048 {
+            16
+        } else {
+            8
+        };
+        uniform(cx, ws, members, y, nb);
+        return;
+    }
+    // How often chains that cross inside a band may be swept again in its halves.
+    let levels = if n <= 64 {
+        3
+    } else if n <= 4096 {
+        2
+    } else if n <= 65536 {
+        1
+    } else {
+        0
+    };
+    let mut ya = y;
+    for &e in events.iter().chain(std::iter::once(&yn)) {
+        if e - ya > 1e-9 {
+            band(cx, ws, members, ya, e, levels, false, 0);
+            ya = e;
+        }
+    }
+    if yn > ya {
+        band(cx, ws, members, ya, yn, levels, false, 0);
+    }
+}
+
+/// Samples the chains `members` of the row `y..y + 1` on `nb` bands of the same height.
+fn uniform(cx: &Ctx, ws: &mut Scratch, members: &[u32], y: f64, nb: u32) {
+    let h = 1.0 / nb as f64;
+    for sb in 0..nb {
+        let ya = y + sb as f64 * h;
+        let yb = if sb + 1 == nb { y + 1.0 } else { y + (sb + 1) as f64 * h };
+        band(cx, ws, members, ya, yb, 0, true, 0);
+    }
+}
+
+/// Whether, taken in the order of `keys`, some chain lies to the left of one before it at an end
+/// of the band (`ends` holds where each is at the top and at the bottom): they cross. Chains in
+/// the same order at both ends do not (a polyline can still wiggle).
+fn tangled(keys: &[u64], ends: &[[f64; 2]], eps: f64) -> bool {
+    let (mut pt, mut pb) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &k in keys {
+        let [t, b] = ends[k as u32 as usize];
+        if t < pt - eps || b < pb - eps {
+            return true;
+        }
+        pt = pt.max(t);
+        pb = pb.max(b);
+    }
+    false
+}
+
+/// Sweeps the chains `members` in the band `ya..yb`, to the left of which the winding number is
+/// `wind`. Those that cross its middle are sorted by their mean x in the band and the winding
+/// number is tracked from left to right; the chains at which the fill rule flips bound the filled
+/// region and the area to their right is accumulated analytically. Every chain counts with the
+/// full height of the band (`renorm` stretches the ones that end inside it), so what is added and
+/// what is taken away always balance, whatever the chains do inside the band.
+///
+/// Where chains cross, as far as `levels` allows looking, they are taken in lots: one ends where
+/// everything so far lies, all along the band, to the left of all the rest. A lot whose chains
+/// cross is swept again in each half of the band; the others are swept as they are.
+#[allow(clippy::too_many_arguments)]
+fn band(cx: &Ctx, ws: &mut Scratch, members: &[u32], ya: f64, yb: f64, levels: u32, renorm: bool, wind: i32) {
     let (pts, chains) = (cx.pts, cx.chains);
     let cx0 = cx.clip.x0 as f64;
     let wf = cx.clip.width() as f64;
     let ym = 0.5 * (ya + yb);
     let check = levels > 0 && yb - ya > 1e-6;
-    if check {
-        ws.xt.clear();
-        ws.xt.resize(ws.active.len(), 0.0);
-        ws.xb.clear();
-        ws.xb.resize(ws.active.len(), 0.0);
-    }
-    ws.keys.clear();
-    for (ai, a) in ws.active.iter_mut().enumerate() {
+    let mut keys = Vec::new();
+    // x of every chain at the top and bottom of the band (crossing test).
+    let mut ends = vec![[0.0f64; 2]; ws.active.len()];
+    for &ai in members {
+        let a = &mut ws.active[ai as usize];
         let c = &chains[a.chain as usize];
         let (top, bot) = (pts[c.start as usize][1], pts[c.end as usize][1]);
         if top >= ym || bot <= ym {
@@ -564,7 +685,7 @@ fn band(cx: &Ctx, ws: &mut Scratch, ya: f64, yb: f64, levels: u32, renorm: bool)
             if b > t { 0.5 * sum / (b - t) } else { xa }
         } - cx0;
         let k = ((x.clamp(-1.0, wf + 1.0) + 1.0) * cx.scale) as u64;
-        ws.keys.push((k << 32) | ai as u64);
+        keys.push((k << 32) | ai as u64);
         if check {
             let xt = if top >= ya { pts[c.start as usize][0] } else { x_at(pts[cur as usize], pts[cur as usize + 1], ya) };
             let xb = if bot <= yb {
@@ -575,35 +696,60 @@ fn band(cx: &Ctx, ws: &mut Scratch, ya: f64, yb: f64, levels: u32, renorm: bool)
                 }
                 x_at(pts[j], pts[j + 1], yb)
             };
-            ws.xt[ai] = (xt - cx0).clamp(-1.0, wf + 1.0);
-            ws.xb[ai] = (xb - cx0).clamp(-1.0, wf + 1.0);
+            ends[ai as usize] = [(xt - cx0).clamp(-1.0, wf + 1.0), (xb - cx0).clamp(-1.0, wf + 1.0)];
         }
     }
-    sort_keys(&mut ws.keys, &mut ws.keys_tmp);
-    if check {
-        // Chains in the same order at both ends do not cross (a polyline can still wiggle).
-        let eps = 2.0 / cx.scale;
-        let (mut pt, mut pb) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-        let mut crossing = false;
-        for &k in &ws.keys {
-            let ai = (k & 0xffff_ffff) as usize;
-            let (t, b) = (ws.xt[ai], ws.xb[ai]);
-            if t < pt - eps || b < pb - eps {
-                crossing = true;
-                break;
-            }
-            pt = pt.max(t);
-            pb = pb.max(b);
-        }
-        if crossing {
-            band(cx, ws, ya, ym, levels - 1, renorm);
-            band(cx, ws, ym, yb, levels - 1, renorm);
-            return;
-        }
+    keys.sort_unstable();
+    let eps = 2.0 / cx.scale;
+    if !(check && tangled(&keys, &ends, eps)) {
+        paint(cx, ws, &keys, ya, yb, renorm, wind);
+        return;
     }
-    let mut wind = 0i32;
-    for &k in &ws.keys {
-        let a = &ws.active[(k & 0xffff_ffff) as usize];
+    // Where every chain lies in the band from left to right, and how far left the chains from
+    // each one on reach.
+    let n = keys.len();
+    let hull: Vec<[f64; 2]> = keys
+        .iter()
+        .map(|&k| {
+            let a = &ws.active[k as u32 as usize];
+            let c = &chains[a.chain as usize];
+            extent(&pts[a.cur as usize..=c.end as usize], ya.max(pts[c.start as usize][1]), yb)
+        })
+        .collect();
+    let mut lows = vec![f64::INFINITY; n + 1];
+    for j in (0..n).rev() {
+        lows[j] = lows[j + 1].min(hull[j][0]);
+    }
+    let mut wind = wind;
+    let mut reach = f64::NEG_INFINITY;
+    let mut p = 0;
+    for q in 1..=n {
+        reach = reach.max(hull[q - 1][1]);
+        // Chains at the same place in the order stay together.
+        if q < n && (keys[q] >> 32 == keys[q - 1] >> 32 || reach > lows[q]) {
+            continue;
+        }
+        let lot = &keys[p..q];
+        if lot.len() > 1 && tangled(lot, &ends, eps) {
+            let inner: Vec<u32> = lot.iter().map(|&k| k as u32).collect();
+            band(cx, ws, &inner, ya, ym, levels - 1, renorm, wind);
+            band(cx, ws, &inner, ym, yb, levels - 1, renorm, wind);
+            wind += inner.iter().map(|&ai| chains[ws.active[ai as usize].chain as usize].dir).sum::<i32>();
+        } else {
+            wind = paint(cx, ws, lot, ya, yb, renorm, wind);
+        }
+        p = q;
+    }
+}
+
+/// Adds what the chains of `keys`, which are in order from left to right, bound in the band
+/// `ya..yb`: to the left of them the winding number is `wind`. Returns it to the right of them.
+fn paint(cx: &Ctx, ws: &mut Scratch, keys: &[u64], ya: f64, yb: f64, renorm: bool, mut wind: i32) -> i32 {
+    let (pts, chains) = (cx.pts, cx.chains);
+    let cx0 = cx.clip.x0 as f64;
+    let wf = cx.clip.width() as f64;
+    for &k in keys {
+        let a = &ws.active[k as u32 as usize];
         let c = &chains[a.chain as usize];
         let w2 = wind + c.dir;
         let (i0, i1) = if cx.even_odd { (wind & 1 != 0, w2 & 1 != 0) } else { (wind != 0, w2 != 0) };
@@ -647,6 +793,7 @@ fn band(cx: &Ctx, ws: &mut Scratch, ya: f64, yb: f64, levels: u32, renorm: bool)
             j += 1;
         }
     }
+    wind
 }
 
 #[inline]
@@ -723,62 +870,6 @@ fn acc_line(acc: &mut [f64], touched: &mut [u64], w: f64, xa: f64, xb: f64, sdy:
     acc[i1] += h1 * (1.0 - b * 0.5);
     acc[i1 + 1] += h1 * b * 0.5;
     mark(touched, i0, i1 + 1);
-}
-
-/// Sorts packed keys: insertion sort for short lists, pattern-defeating
-/// quicksort for medium ones and a radix sort on the x part for long ones.
-fn sort_keys(keys: &mut Vec<u64>, tmp: &mut Vec<u64>) {
-    let n = keys.len();
-    if n <= 24 {
-        for i in 1..n {
-            let k = keys[i];
-            let mut j = i;
-            while j > 0 && keys[j - 1] > k {
-                keys[j] = keys[j - 1];
-                j -= 1;
-            }
-            keys[j] = k;
-        }
-        return;
-    }
-    if n < 2048 {
-        keys.sort_unstable();
-        return;
-    }
-    // LSD radix on bits 32..64, 11 bits per pass. Ties keep insertion order.
-    let mut hist = [[0u32; 2048]; 3];
-    for &k in keys.iter() {
-        let v = (k >> 32) as usize;
-        hist[0][v & 2047] += 1;
-        hist[1][(v >> 11) & 2047] += 1;
-        hist[2][(v >> 22) & 2047] += 1;
-    }
-    tmp.clear();
-    tmp.resize(n, 0);
-    let mut src_is_keys = true;
-    for pass in 0..3 {
-        let h = &mut hist[pass];
-        if h.iter().any(|&c| c as usize == n) {
-            continue;
-        }
-        let mut sum = 0u32;
-        for c in h.iter_mut() {
-            let v = *c;
-            *c = sum;
-            sum += v;
-        }
-        let sh = 32 + 11 * pass as u32;
-        let (src, dst): (&[u64], &mut [u64]) = if src_is_keys { (&keys[..], &mut tmp[..]) } else { (&tmp[..], &mut keys[..]) };
-        for &k in src {
-            let d = ((k >> sh) & 2047) as usize;
-            dst[h[d] as usize] = k;
-            h[d] += 1;
-        }
-        src_is_keys = !src_is_keys;
-    }
-    if !src_is_keys {
-        std::mem::swap(keys, tmp);
-    }
 }
 
 /// Flattens the path, transformed by `m`, into `r` for filling.

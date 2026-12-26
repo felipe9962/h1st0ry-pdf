@@ -20,7 +20,7 @@ use h1_core::sys::{SharedMut, pool};
 
 use crate::canvas::{Blend, Canvas, Chain, Clip, Coat, Paint, Shader, SoftMask, Source, dabs, dabs_in, rgb8};
 use crate::clip::{
-    ClipNode, ClipWork, MARK_DEPTH, SampleScan, SpanGrid, clip_samples, collect_step_nodes, commit_span, commit_veil, each_px, intersect_chain_leaf_to_root, intersect_clip_shape,
+    ClipNode, ClipWork, Cover, MARK_DEPTH, SampleScan, SpanGrid, clip_samples, collect_step_nodes, commit_span, commit_veil, each_px, intersect_chain_leaf_to_root, intersect_clip_shape,
     intersect_raster_shape, is_descendant,
 };
 use crate::seam::Seams;
@@ -37,7 +37,10 @@ const MAX_BYTES: usize = 384 << 20;
 /// Bytes of images, shadings and masks kept before the tape is played ahead of time.
 const MAX_HELD: usize = 512 << 20;
 /// Values (pixels × 4) of a band canvas: about what fits in a second-level cache.
-const BAND_VALUES: i32 = 1 << 17;
+pub(crate) const BAND_VALUES: i32 = 1 << 17;
+/// Parts of that size below which work is not shared out among the threads: waking them costs
+/// about what a part or two take.
+pub(crate) const PARTS_WORTH: usize = 4;
 
 /// In the list of a band: what follows is not an operation but a run of its dabs, from the index in
 /// the other bits to the one in the next entry.
@@ -186,6 +189,9 @@ pub struct Tape {
     nested: bool,
     /// The clip that the dabs laid from now on are under (see [`Tape::under`])…
     under: Option<Arc<ClipNode>>,
+    /// … what that clip lets through, as far as this tape had to work it out for itself (see
+    /// [`ClipNode::cover`])…
+    own: Option<Box<Cover>>,
     /// … the soft mask they are under, and the blend mode they are painted with.
     masked: Option<Arc<SoftMask>>,
     mode: Blend,
@@ -243,7 +249,7 @@ fn lay(acc: &mut [[f32; 4]], w: usize, rect: IRect, tint: Tint<'_>, buf: &mut Ve
             let p1 = ((x1 - 1) >> 3) as usize;
             buf.clear();
             buf.resize((p1 + 1 - p0) * 4, 0.0);
-            s.row(rect.y0 + r as i32, rect.x0 + p0 as i32, buf);
+            crate::canvas::shade_row(s, rect.y0 + r as i32, rect.x0 + p0 as i32, rect.y1, buf);
             let row = &mut acc[r * w..(r + 1) * w];
             each_px(x0, x1, |p, k| {
                 let c = &buf[(p - p0) * 4..][..3];
@@ -345,6 +351,7 @@ impl Tape {
             clip_seen: 0,
             nested: false,
             under: None,
+            own: None,
             masked: None,
             mode: Blend::Normal,
             clips: HashSet::new(),
@@ -391,7 +398,9 @@ impl Tape {
 
     /// Whether a tape that is held has grown as long as one that would have been played.
     pub fn long(&self) -> bool {
-        self.cmds.len() >= MAX_CMDS || self.bytes >= MAX_BYTES || self.holding >= MAX_HELD
+        // The marks gathered count too on a tape that is held: they are written down one by one.
+        let marks = if self.held { self.specks.bytes() } else { 0 };
+        self.cmds.len() >= MAX_CMDS || self.bytes + marks >= MAX_BYTES || self.holding >= MAX_HELD
     }
 
     /// Adds what `other`, a tape made by [`Tape::side`], recorded: as if it had been recorded here.
@@ -504,7 +513,7 @@ impl Tape {
             self.settle();
             self.specks.begin(rgb, clip, self.w, self.h);
         }
-        self.specks.join(&other);
+        self.specks.join(other);
     }
 
     /// Lays the marks gathered so far: something else comes after them.
@@ -565,7 +574,10 @@ impl Tape {
         match (&self.under, &clip.mask) {
             (None, None) => {}
             (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
-            (_, mask) => self.under = mask.clone(),
+            (_, mask) => {
+                self.under = mask.clone();
+                self.own = None;
+            }
         }
         match (&self.masked, smask) {
             (None, None) => {}
@@ -589,7 +601,7 @@ impl Tape {
             return;
         }
         if let Some(clip) = &self.under {
-            let part = ClipNode::cover(clip, d.x, d.y, IRect { x0: 0, y0: 0, x1: self.w, y1: self.h });
+            let part = ClipNode::cover(clip, &mut self.own, d.x, d.y, IRect { x0: 0, y0: 0, x1: self.w, y1: self.h });
             if part < 255 {
                 if part == 0 {
                     return;
@@ -669,7 +681,7 @@ impl Tape {
         let mut at = 0;
         while at < dabs.len() {
             let mut end = at;
-            while end < dabs.len() && ClipNode::cover(&clip, dabs[end].x, dabs[end].y, whole) == 255 {
+            while end < dabs.len() && ClipNode::cover(&clip, &mut self.own, dabs[end].x, dabs[end].y, whole) == 255 {
                 end += 1;
             }
             if end > at {
@@ -678,7 +690,7 @@ impl Tape {
             }
             while at < dabs.len() {
                 let mut d = dabs[at];
-                let part = ClipNode::cover(&clip, d.x, d.y, whole);
+                let part = ClipNode::cover(&clip, &mut self.own, d.x, d.y, whole);
                 if part == 255 {
                     break;
                 }
@@ -826,9 +838,24 @@ impl Tape {
         self.ahead();
     }
 
+    /// Tells paint that may be asked what it hides when the tape is played (see
+    /// [`Tape::clip_run`]) to get ready for it.
+    fn warn(p: &Paint<'_>) {
+        if let Source::Shader(s) = p.src
+            && p.blend == Blend::Normal
+            && p.smask.is_none()
+            && p.alpha >= 1.0
+        {
+            s.ready();
+        }
+    }
+
     pub fn shape(&mut self, shape: Shape, clip: &Clip, p: &Paint<'_>) {
         if self.skip(p) {
             return;
+        }
+        if !clip.is_rect() {
+            Self::warn(p);
         }
         let b = shape.bounds().intersect(&clip.rect);
         if b.x0 >= b.x1 {
@@ -865,6 +892,7 @@ impl Tape {
         if self.skip(p) || clip.rect.x0 >= clip.rect.x1 {
             return;
         }
+        Self::warn(p);
         self.effort(clip.rect, Some(p), 0);
         if self.file(clip.rect.y0, clip.rect.y1, Cmd::Area { clip: clip.clone(), pen: Pen::of(p) }) {
             self.hold(clip);

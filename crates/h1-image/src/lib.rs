@@ -17,7 +17,9 @@ use h1_core::doc::Document;
 use h1_core::object::{Dict, ObjRef, Object, Stream, StreamData};
 use h1_core::sys::pool;
 use paint::{Alpha, Canvas, Painter};
-use source::{Body, Layer, Role, Samples, expired};
+use reduce::Grid;
+use source::{Access, Body, Layer, Role, Samples, expired};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -47,6 +49,60 @@ pub struct Pixmap {
     pub width: u32,
     pub height: u32,
     pub data: Vec<f32>,
+}
+
+/// What [`Image::render_straight`] gives: the pixels, or the image to make them from.
+pub enum Straight {
+    Pixels(Pixmap),
+    Rows(Rows),
+}
+
+/// An image under a grid of pixels, to work them out a few rows at a time: its samples stay in memory,
+/// and the pixels made of them never all at once. Any rows of it are, value for value, those of the
+/// [`Pixmap`] of the whole.
+pub struct Rows {
+    samples: Arc<Samples<'static>>,
+    grid: Arc<Grid>,
+    fill: [f32; 3],
+}
+
+impl Rows {
+    /// Pixels across and down.
+    pub fn size(&self) -> (usize, usize) {
+        (self.grid.x.spans.len(), self.grid.y.spans.len())
+    }
+
+    /// What tells its samples from any others, and the bytes that they take.
+    pub fn held(&self) -> (usize, usize) {
+        let bytes = match &self.samples.body {
+            Body::Bytes(b) => b.len(),
+            Body::Flate { .. } => 0,
+        };
+        (Arc::as_ptr(&self.samples) as usize, bytes)
+    }
+
+    /// The fraction of each column of pixels that lies on the image, and that of each row. The image
+    /// lets nothing through, so the opacity of a pixel is that of its column times that of its row.
+    pub fn covers(&self) -> (&[f64], &[f64]) {
+        (&self.grid.x.cov, &self.grid.y.cov)
+    }
+
+    /// Rows `rows` of the pixels, into `out`: four values for each pixel, the colours as they are and
+    /// not times the opacity.
+    pub fn draw(&self, rows: Range<usize>, out: &mut [f32]) {
+        let rows = rows.start.min(self.size().1)..rows.end.min(self.size().1);
+        let p = Painter::laid(&self.samples, self.grid.clone(), self.fill);
+        let canvas = Canvas::part(&p, rows.start, out).straight(true);
+        if !rows.is_empty() {
+            let mut worker = p.worker(rows.clone());
+            let mut tmp = Vec::new();
+            for y in p.needs(rows) {
+                worker.push(y, self.samples.row(y, &mut tmp), &mut |part| canvas.put(&part));
+            }
+            worker.finish(&mut |part| canvas.put(&part));
+        }
+        canvas.blank_rest();
+    }
 }
 
 /// The largest pixmap, in pixels.
@@ -127,18 +183,52 @@ impl Image {
         fill: [f32; 3],
         deadline: Option<Instant>,
     ) -> Option<Pixmap> {
+        match self.draw(doc, src, w, h, fill, false, false, deadline)? {
+            Straight::Pixels(p) => Some(p),
+            Straight::Rows(_) => None,
+        }
+    }
+
+    /// [`Image::render`] with the colour of each pixel as it is, and not times its opacity: what
+    /// [`h1_core::simd::unpremultiply`] makes of those pixels, made as they are drawn.
+    ///
+    /// With `by_rows`, of an image and the pixels made from it the lesser is what is kept: an image
+    /// that lets nothing through, has every sample in memory and takes less room there than its
+    /// pixels would is given as it is, to draw the pixels as they are needed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_straight(
+        &self,
+        doc: &Document,
+        src: [f64; 4],
+        w: u32,
+        h: u32,
+        fill: [f32; 3],
+        by_rows: bool,
+        deadline: Option<Instant>,
+    ) -> Option<Straight> {
+        self.draw(doc, src, w, h, fill, true, by_rows, deadline)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &self,
+        doc: &Document,
+        src: [f64; 4],
+        w: u32,
+        h: u32,
+        fill: [f32; 3],
+        straight: bool,
+        by_rows: bool,
+        deadline: Option<Instant>,
+    ) -> Option<Straight> {
         let [x0, y0, x1, y1] = src;
         let sane = src.iter().all(|v| v.abs() < 1e15) && x0 < x1 && y0 < y1;
         if !sane || w == 0 || h == 0 || w as u64 * h as u64 > MAX_OUTPUT || expired(deadline) {
             return None;
         }
-        let mut data: Vec<f32> = Vec::new();
         let len = w as usize * h as usize * 4;
-        data.try_reserve_exact(len).ok()?;
-        data.resize(len, 0.0);
-        let mut out = Pixmap { width: w, height: h, data };
         if x1 <= 0.0 || y1 <= 0.0 || x0 >= self.width as f64 || y0 >= self.height as f64 {
-            return Some(out);
+            return Some(Straight::Pixels(Pixmap { width: w, height: h, data: zeros(len)? }));
         }
 
         // The same rectangle in samples of a layer, and how many of them go into a pixel.
@@ -151,14 +241,29 @@ impl Image {
             let k = [l.width as f64 / size[0], l.height as f64 / size[1]];
             ((x1 - x0) * k[0] / w as f64).min((y1 - y0) * k[1] / h as f64)
         };
-        let base = self.base.samples(doc, scale(&self.base), deadline)?;
-        let base = base.samples();
+        let p_samples = h1_core::prof!("image.samples");
+        let access = self.base.samples(doc, scale(&self.base), deadline)?;
+        let base = access.samples();
         let mask = self.mask.as_ref().and_then(|m| Some((m.layer.samples(doc, scale(&m.layer), deadline)?, m.blend)));
+        drop(p_samples);
+        let _p = h1_core::prof!("image.paint");
         if expired(deadline) {
             return None;
         }
 
         let rect = inside(base);
+        if by_rows
+            && self.mask.is_none()
+            && let Access::Kept(kept) = &access
+            && kept.role == Role::Colour
+            && kept.alpha.is_none()
+            && kept.conv.key.is_none()
+            && matches!(&kept.body, Body::Bytes(b) if b.len() < len * std::mem::size_of::<f32>())
+        {
+            let grid = Painter::new(kept, rect, w, h, fill).grid();
+            return Some(Straight::Rows(Rows { samples: kept.clone(), grid, fill }));
+        }
+        let mut out = Pixmap { width: w, height: h, data: zeros(len)? };
         let painter = Painter::new(base, rect, w, h, fill);
         let mut late = None;
         let painter = match &mask {
@@ -182,11 +287,10 @@ impl Image {
                 None => painter,
             },
         };
-        paint(&painter, base, &mut out.data, deadline)?;
+        // With an opacity still to come, the colours wait for it.
+        paint_as(&painter, base, &mut out.data, straight && late.is_none(), deadline)?;
         if let Some(m) = late {
-            let mut opacity: Vec<f32> = Vec::new();
-            opacity.try_reserve_exact(len).ok()?;
-            opacity.resize(len, 0.0);
+            let mut opacity = zeros(len)?;
             let shade = Painter::new(m, inside(m), w, h, fill).opacity();
             paint(&shade, m, &mut opacity, deadline)?;
             let px = out.data.as_chunks_mut::<4>().0.iter_mut().zip(opacity.as_chunks::<4>().0);
@@ -195,14 +299,37 @@ impl Image {
                 let a = if cov > 0.0 { (a[3] / cov).min(1.0) } else { 0.0 };
                 *o = o.map(|v| v * a);
             }
+            if straight {
+                h1_core::simd::unpremultiply(&mut out.data);
+            }
         }
-        Some(out)
+        Some(Straight::Pixels(out))
+    }
+}
+
+/// `len` zeros, if there is memory for them, asked for as zeros: memory that comes clean from the system
+/// is not written again to make it so.
+fn zeros(len: usize) -> Option<Vec<f32>> {
+    let layout = std::alloc::Layout::array::<f32>(len).ok()?;
+    if layout.size() == 0 {
+        return Some(Vec::new());
+    }
+    // SAFETY: the layout has a size; the block is that of a `Vec<f32>` of `len` values, all of them
+    // written, since every byte at zero is the value zero; and the vector is the only owner of it.
+    unsafe {
+        let at = std::alloc::alloc_zeroed(layout).cast::<f32>();
+        (!at.is_null()).then(|| Vec::from_raw_parts(at, len, len))
     }
 }
 
 /// Runs the rows of `s` through the painter.
 fn paint(p: &Painter<'_>, s: &Samples<'_>, out: &mut [f32], deadline: Option<Instant>) -> Option<()> {
-    let canvas = Canvas::new(p, out);
+    paint_as(p, s, out, false, deadline)
+}
+
+/// Runs the rows of `s` through the painter, for pixels premultiplied or `straight`.
+fn paint_as(p: &Painter<'_>, s: &Samples<'_>, out: &mut [f32], straight: bool, deadline: Option<Instant>) -> Option<()> {
+    let canvas = Canvas::new(p, out).straight(straight);
     if p.rows().is_empty() {
         return Some(());
     }

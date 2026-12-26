@@ -110,7 +110,7 @@ impl Fitter<'_, '_> {
     fn sides(&self, glyph: u16, slice: Option<&[u8]>) -> [[i32; 2]; 4] {
         let font = self.font;
         let corner = |at: usize| slice.and_then(|slice| read_i16(slice, at)).map_or(0, i32::from);
-        let left = corner(2) - i32::from(font.left_side_bearing(glyph));
+        let left = font.own_start(glyph, slice);
         let right = left + i32::from(font.advance_width(glyph));
         let (top, bottom) = font.up_and_down(glyph, corner(8));
         [[left, 0], [right, 0], [0, top], [0, bottom]].map(|[x, y]| [x * PIXEL, y * PIXEL])
@@ -164,8 +164,8 @@ pub(crate) fn fitted(font: &Font<'_>, glyf: &[u8], loca: &[u8], glyph: u16, plai
     if points != plain.points.len() || zone.ends != plain.contour_ends {
         return None;
     }
-    // A glyph starts at the first of its side points: if a program moved it, the outline goes with it.
-    let back = zone.now[points][0].wrapping_sub(zone.first[points][0]);
+    // A glyph starts at the first of its side points, wherever the font and then its programs put it.
+    let back = zone.now[points][0];
     let unit = 1.0 / PIXEL as f64;
     let fitted = zone.now[..points]
         .iter()

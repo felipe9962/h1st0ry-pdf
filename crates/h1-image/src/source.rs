@@ -211,6 +211,25 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Pixels below which a JPEG is not worth asking for smaller.
+const DCT_FLOOR: u64 = 1 << 16;
+
+/// The room to give a Flate stage before it starts. `size` is what comes out of it when that is
+/// known, which is only for the last stage of samples that come without a codec, and it counts the
+/// byte that a predictor puts before each row: room that falls short by those is room to ask for
+/// again, and to copy. Deflate expands by 1032 at most, so less data than that says there will be
+/// less. With no size, what comes out is for a codec or for another filter: data that were packed
+/// already, which deflate hardly shrinks, so a little more than what goes in is asked for, and the
+/// stage asks for more if it runs out. Room asked for by the most that could come is a thousand
+/// times what is used, and not every system hands over room that large without going over all of
+/// it first.
+pub(crate) fn flate_room(coded: usize, size: Option<usize>) -> usize {
+    match size {
+        Some(size) => size.min(coded.saturating_mul(1032).saturating_add(64)),
+        None => coded.saturating_add(coded / 4).saturating_add(4096),
+    }
+}
+
 pub fn expired(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|d| Instant::now() >= d)
 }
@@ -404,7 +423,9 @@ impl Layer {
         self.run_stages(doc, self.stages.len(), MAX_BYTES, None)
     }
 
-    /// The data after `n` of the generic filters, the last of which gives `max` bytes at most.
+    /// The data after `n` of the generic filters, the last of which gives `max` bytes at most: the
+    /// bytes of the samples when they come straight out of it, and that is the room it is given from
+    /// the start. Before a codec, or another filter, nothing says how much there is to come.
     fn run_stages<'d>(
         &self,
         doc: &'d Document,
@@ -424,9 +445,9 @@ impl Layer {
             }
             let out = match name.as_bytes() {
                 b"FlateDecode" | b"Fl" => {
-                    // Deflate expands by 1032 at most.
-                    let hint = most.min(data.len().saturating_mul(1032).saturating_add(64));
-                    unpredict(inflate::inflate(&data, true, hint, most).0, &p)
+                    // What the samples take is known only when they come straight out of the last stage.
+                    let size = (i + 1 == n && max < MAX_BYTES).then_some(most);
+                    unpredict(inflate::inflate(&data, true, flate_room(data.len(), size), most).0, &p)
                 }
                 b"LZWDecode" | b"LZW" => {
                     let early = parms.as_ref().and_then(|d| doc.key_int(d, b"EarlyChange")).unwrap_or(1) != 0;
@@ -485,9 +506,12 @@ impl Layer {
         got
     }
 
-    /// How much a codec may shrink the image, as a power of two: large ones only, and so that there are
-    /// still a few samples per output pixel to take the exact average of. Beyond that, only when there is
-    /// too little data for so many pixels to have any detail.
+    /// How much a codec may shrink the image, as a power of two. A JPEG is shrunk as far as leaves a
+    /// sample for every output pixel: its codec makes the smaller picture out of the low frequencies of
+    /// each block, which is the picture with the detail that would not show taken away, and a fraction
+    /// of the work. A JPEG 2000 is shrunk only when it is large, and so that there are still a few
+    /// samples per output pixel to take the exact average of. Beyond that, only when there is too
+    /// little data for so many pixels to have any detail.
     fn level_for(&self, doc: &Document, scale: f64) -> u8 {
         if self.key.is_some() {
             return 0;
@@ -495,7 +519,7 @@ impl Layer {
         let pixels = self.width as u64 * self.height as u64;
         let (floor, spare, most) = match self.codec {
             Codec::Jpx => (1 << 20, 4.0, 5),
-            Codec::Dct => (32 << 20, 4.0, 3),
+            Codec::Dct => (DCT_FLOOR, 1.0, 3),
             _ => return 0,
         };
         let mut level = 0;

@@ -7,9 +7,9 @@
 //! output. No full-page canvas exists unless the tape grows so long that it has to be played
 //! before the page ends: then the band canvases are kept and the next stretch goes on top.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -17,7 +17,7 @@ use h1_core::cov::Cov;
 use h1_core::geom::IRect;
 use h1_core::later::Later;
 use h1_core::raster::{Raster, Scratch, Shape};
-use h1_core::sys::{SharedMut, limit, pool};
+use h1_core::sys::{Fresh, SharedMut, limit, pool};
 
 use crate::canvas::{Blend, Canvas, Chain, Clip, Coat, Paint, Shader, SoftMask, Source, dabs, dabs_in, rgb8};
 use crate::clip::{
@@ -319,10 +319,193 @@ fn shed(parts: &mut Vec<(SpanGrid, Tint<'_>)>, spare: &mut Vec<SpanGrid>) {
     }
 }
 
+/// Where the bands of a page are painted as 8-bit RGB: what the page is handed over in.
+pub trait Paper: Sized {
+    /// A page that is already in one piece.
+    fn whole(rgb: Vec<u8>) -> Self;
+
+    /// A page of `total` bytes in `n` bands of `band` bytes each, the last one of what is left:
+    /// `paint(i, bytes)` writes every byte of band `i`, on whichever thread of the pool takes it.
+    fn lay<F: Fn(usize, &mut [u8]) + Sync>(total: usize, band: usize, n: usize, paint: F) -> Self;
+}
+
+impl Paper for Vec<u8> {
+    fn whole(rgb: Vec<u8>) -> Vec<u8> {
+        rgb
+    }
+
+    fn lay<F: Fn(usize, &mut [u8]) + Sync>(total: usize, band: usize, n: usize, paint: F) -> Vec<u8> {
+        let mut out = vec![0u8; total];
+        let shared = SharedMut::new(&mut out[..]);
+        pool().run(n, |i| {
+            // SAFETY: the bands are disjoint row ranges of the output.
+            let all = unsafe { shared.get() };
+            let a = i * band;
+            let b = (a + band).min(all.len());
+            paint(i, &mut all[a..b]);
+        });
+        out
+    }
+}
+
+/// A page as 8-bit RGB, rows from the top: in one piece, or in pieces that follow one another.
+pub enum Pixels {
+    Whole(Vec<u8>),
+    Apart(Bands),
+}
+
+/// A page in blocks of memory apart, each of its bands whole in one of them.
+pub struct Bands {
+    blocks: Vec<Fresh>,
+    /// For each band, the block it is in and where in the block it starts.
+    at: Vec<(u32, usize)>,
+    /// Bytes of a band; the last one has what is left.
+    band: usize,
+    len: usize,
+}
+
+impl Bands {
+    fn piece(&self, i: usize) -> Option<&[u8]> {
+        let &(block, start) = self.at.get(i)?;
+        let len = self.band.min(self.len.saturating_sub(i * self.band));
+        Some(&self.blocks[block as usize].bytes()[start..start + len])
+    }
+}
+
+/// The pieces of a page, in order (see [`Pixels::pieces`]).
+pub struct Pieces<'a> {
+    of: &'a Pixels,
+    next: usize,
+}
+
+impl<'a> Iterator for Pieces<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let i = self.next;
+        self.next += 1;
+        match self.of {
+            Pixels::Whole(v) => (i == 0).then_some(&v[..]),
+            Pixels::Apart(b) => b.piece(i),
+        }
+    }
+}
+
+impl Pixels {
+    /// Bytes in all: three for each pixel.
+    pub fn len(&self) -> usize {
+        match self {
+            Pixels::Whole(v) => v.len(),
+            Pixels::Apart(b) => b.len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The pieces, which one after another are the page.
+    pub fn pieces(&self) -> Pieces<'_> {
+        Pieces { of: self, next: 0 }
+    }
+
+    /// The page in one piece: copied, if it was not.
+    pub fn into_vec(self) -> Vec<u8> {
+        match self {
+            Pixels::Whole(v) => v,
+            apart => {
+                let mut v = Vec::with_capacity(apart.len());
+                apart.pieces().for_each(|p| v.extend_from_slice(p));
+                v
+            }
+        }
+    }
+
+    /// Writes the page out.
+    pub fn write_to<W: std::io::Write>(&self, to: &mut W) -> std::io::Result<()> {
+        self.pieces().try_for_each(|p| to.write_all(p))
+    }
+}
+
+/// From this many bytes on a page is laid in blocks apart. A smaller one is in memory that the
+/// allocator has at hand from the page before, as often as not, and there is little to wait for.
+const APART: usize = 4 << 20;
+/// The least that such a block holds.
+const APART_BLOCK: usize = 1 << 20;
+
+/// How many pages have been laid apart: what a thread has left of a block is of the page that it
+/// took the block for, and of no other.
+static LAID: AtomicU64 = AtomicU64::new(0);
+
+/// The block that a thread is filling.
+#[derive(Clone, Copy)]
+struct Filling {
+    /// The page it is of, by its number in `LAID`; 0 is none.
+    page: u64,
+    block: u32,
+    start: *mut u8,
+    used: usize,
+    len: usize,
+}
+
+thread_local! {
+    static FILLING: Cell<Filling> = const { Cell::new(Filling { page: 0, block: 0, start: std::ptr::null_mut(), used: 0, len: 0 }) };
+}
+
+impl Paper for Pixels {
+    fn whole(rgb: Vec<u8>) -> Pixels {
+        Pixels::Whole(rgb)
+    }
+
+    /// Each thread takes blocks of its own from the system and paints its bands in them one after
+    /// another, so that no two threads write first to the same block (see [`Fresh`]). Every byte
+    /// is painted before this returns, as in one piece.
+    fn lay<F: Fn(usize, &mut [u8]) + Sync>(total: usize, band: usize, n: usize, paint: F) -> Pixels {
+        let threads = pool().width();
+        if total < APART || threads < 2 || n < 2 || band == 0 {
+            return Pixels::Whole(Vec::lay(total, band, n, paint));
+        }
+        // A whole number of bands: the share of a thread, were they all to paint as much.
+        let block = band * (total / threads).max(APART_BLOCK).div_ceil(band);
+        let page = LAID.fetch_add(1, Ordering::Relaxed) + 1;
+        let blocks: Mutex<Vec<Fresh>> = Mutex::new(Vec::new());
+        // The block of each band above where it starts in it, which takes forty bits at most.
+        let at: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
+        pool().run(n, |i| {
+            let len = band.min(total.saturating_sub(i * band));
+            let dst = FILLING.with(|f| {
+                let mut now = f.get();
+                if now.page != page || now.len - now.used < len {
+                    let fresh = Fresh::new(block.max(len));
+                    let mut all = blocks.lock().unwrap_or_else(|e| e.into_inner());
+                    now = Filling { page, block: all.len() as u32, start: fresh.as_ptr(), used: 0, len: fresh.len() };
+                    all.push(fresh);
+                }
+                at[i].store((now.block as u64) << 40 | now.used as u64, Ordering::Relaxed);
+                // SAFETY: bytes of a block that lives in `blocks` until the page is dropped, past
+                // what this thread, the only one that takes from the block, took of it before.
+                let dst = unsafe { std::slice::from_raw_parts_mut(now.start.add(now.used), len) };
+                now.used += len;
+                f.set(now);
+                dst
+            });
+            paint(i, dst);
+        });
+        let at = at
+            .into_iter()
+            .map(|a| {
+                let v = a.into_inner();
+                ((v >> 40) as u32, (v & ((1 << 40) - 1)) as usize)
+            })
+            .collect();
+        Pixels::Apart(Bands { blocks: blocks.into_inner().unwrap_or_else(|e| e.into_inner()), at, band, len: total })
+    }
+}
+
 /// What comes of a tape painted to its end.
-pub struct Painted {
+pub struct Painted<P = Vec<u8>> {
     /// 8-bit RGB.
-    pub rgb: Vec<u8>,
+    pub rgb: P,
     /// How many edges met in a thousand of the watched pixels, if it watched.
     pub met: u32,
     /// How much work it was, by a count that is the same everywhere (see `Tape::effort`).
@@ -1952,7 +2135,12 @@ impl Tape {
 
     /// Paints everything and returns the page, each pixel the mean of `k × k` of the tape (1, 2, 4
     /// or 8, that divide its sides).
-    pub fn finish_of(mut self, k: usize) -> Painted {
+    pub fn finish_of(self, k: usize) -> Painted {
+        self.finish_as(k)
+    }
+
+    /// [`Tape::finish_of`], with the page on the paper that is asked for.
+    pub fn finish_as<P: Paper>(mut self, k: usize) -> Painted<P> {
         let _p = h1_core::prof!("tape.finish");
         debug_assert!(self.ahead_of_all.is_none(), "a tape that is held is for another");
         self.settle();
@@ -1960,9 +2148,9 @@ impl Tape {
         let n = self.bins.len();
         let k = if matches!(k, 2 | 4 | 8) && self.w as usize % k == 0 && self.h as usize % k == 0 { k } else { 1 };
         let stride = self.w as usize / k * 3;
-        let mut out = vec![0u8; stride * (self.h as usize / k)];
+        let total = stride * (self.h as usize / k);
         if stride == 0 {
-            return Painted { rgb: out, met: 0, work: self.work, late: false };
+            return Painted { rgb: P::whole(Vec::new()), met: 0, work: self.work, late: false };
         }
         if !self.kept.is_empty() {
             self.play();
@@ -1976,16 +2164,10 @@ impl Tape {
                 reduce(px, wide, k, dst);
             }
         };
-        {
-            let shared = SharedMut::new(&mut out[..]);
+        let out = {
             let me = &self;
             let within = limit(me.until);
-            pool().run(n, |i| {
-                // SAFETY: the bands are disjoint row ranges of the output.
-                let all = unsafe { shared.get() };
-                let a = i * band_bytes;
-                let b = (a + band_bytes).min(all.len());
-                let dst = &mut all[a..b];
+            let out = P::lay(total, band_bytes, n, |i, dst| {
                 if !me.kept.is_empty() {
                     rgb(&me.kept[i].layers[0].px, dst);
                 } else if me.bins[i].is_empty() {
@@ -2010,7 +2192,8 @@ impl Tape {
             if within.passed() {
                 me.late.store(true, Ordering::Relaxed);
             }
-        }
+            out
+        };
         let met = self.met.load(Ordering::Relaxed) + self.kept.iter().map(|c| c.met()).sum::<u64>();
         let watched = (self.w as u64 * self.h as u64 / 8).max(1);
         let met = (met.saturating_mul(1000) / watched).min(u32::MAX as u64) as u32;

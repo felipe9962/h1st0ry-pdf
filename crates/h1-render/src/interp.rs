@@ -19,7 +19,7 @@ use crate::content::ContentLexer;
 use crate::function::{Function, MAX_ARITY};
 use crate::shade::{Recent, Shading, keep_few};
 use crate::tex::{LayerShader, Tex, TexShader};
-use crate::tiles::{Cell, Tiles, lay_cell};
+use crate::tiles::{Alone, Cell, Tiles, lay_cell, mask_values};
 use h1_font::{Font, Glyph};
 
 #[path = "annot.rs"]
@@ -956,6 +956,7 @@ impl<'a> Interp<'a> {
         if self.sink.is_some() {
             return self.run_text(data);
         }
+        self.fonts_ahead(data);
         let mut lx = ContentLexer::new(data);
         let mut st: Vec<Object> = Vec::with_capacity(16);
         let mut at = 0;
@@ -1537,7 +1538,7 @@ impl<'a> Interp<'a> {
             }
             Some(pat) => {
                 if let Some(sh) = self.pattern_shader(&pat, rgb, region) {
-                    let p = Paint { src: Source::Shader(&sh), alpha, blend, smask: mask.as_ref() };
+                    let p = Paint { src: Source::of(&sh), alpha, blend, smask: mask.as_ref() };
                     self.t.canvas.fill_clip(&self.t.gs.clip, &p);
                 }
             }
@@ -1582,7 +1583,7 @@ impl<'a> Interp<'a> {
                     return;
                 }
                 if let Some(sh) = self.pattern_shader(&pat, rgb, region) {
-                    let p = Paint { src: Source::Shader(&sh), alpha, blend, smask: mask.as_ref() };
+                    let p = Paint { src: Source::of(&sh), alpha, blend, smask: mask.as_ref() };
                     self.t.canvas.fill_mask(cov, &self.t.gs.clip, &p);
                 }
             }
@@ -1603,7 +1604,7 @@ impl<'a> Interp<'a> {
             let ctm = self.t.gs.ctm;
             if let Some(sh) = self.shades.shader(s, &ctm, region, false) {
                 let mask = self.current_mask();
-                let p = Paint { src: Source::Shader(&sh), alpha: self.t.gs.fill_alpha, blend: self.t.gs.blend, smask: mask.as_ref() };
+                let p = Paint { src: Source::of(&sh), alpha: self.t.gs.fill_alpha, blend: self.t.gs.blend, smask: mask.as_ref() };
                 self.t.canvas.fill_clip(&self.t.gs.clip, &p);
             }
         }
@@ -1801,17 +1802,6 @@ impl<'a> Interp<'a> {
         if rect.is_empty() {
             return Some(Arc::new(SoftMask { rect: IRect::EMPTY, data: Vec::new(), outside }));
         }
-        let mut canvas = Canvas::transparent(rect);
-        if spec.luminosity {
-            let b = spec.backdrop;
-            for p in canvas.layers[0].px.chunks_exact_mut(4) {
-                p.copy_from_slice(&[b[0], b[1], b[2], 1.0]);
-            }
-        }
-        let gs = GState::new(ms.ctm, Clip::rect(rect), &self.gray);
-        let form = spec.form.clone();
-        let canvas = self.aside(canvas, gs, false, |me| me.do_form(&form, true));
-        let px = &canvas.layers[0].px;
         // The transfer function is sampled once.
         let table: Option<Vec<f32>> = spec.transfer.as_ref().map(|_| (0..=255).map(|i| transfer(i as f32 / 255.0)).collect());
         let apply = |v: f32| -> f32 {
@@ -1824,12 +1814,62 @@ impl<'a> Interp<'a> {
                 }
             }
         };
+        if self.sink.is_none() && !spec.form.group.as_ref().is_some_and(|g| g.knockout) {
+            let gs = GState::new(ms.ctm, Clip::rect(rect), &self.gray);
+            let data = self.mask_abreast(&spec.form, gs, rect, spec.luminosity.then_some(spec.backdrop), &apply);
+            return Some(Arc::new(SoftMask { rect, data, outside }));
+        }
+        let mut canvas = Canvas::transparent(rect);
+        if spec.luminosity {
+            let b = spec.backdrop;
+            for p in canvas.layers[0].px.chunks_exact_mut(4) {
+                p.copy_from_slice(&[b[0], b[1], b[2], 1.0]);
+            }
+        }
+        let gs = GState::new(ms.ctm, Clip::rect(rect), &self.gray);
+        let form = spec.form.clone();
+        let canvas = self.aside(canvas, gs, false, |me| me.do_form(&form, true));
+        let px = &canvas.layers[0].px;
         let data: Vec<f32> = if spec.luminosity {
             px.chunks_exact(4).map(|p| apply(lum([p[0], p[1], p[2]]).clamp(0.0, 1.0))).collect()
         } else {
             px.chunks_exact(4).map(|p| apply(p[3].clamp(0.0, 1.0))).collect()
         };
         Some(Arc::new(SoftMask { rect, data, outside }))
+    }
+
+    /// The values of a soft mask over `rect` whose group knocks nothing out. The group is painted
+    /// alone, on nothing, as [`Interp::do_form`] paints one, and kept as the paint it is of where
+    /// all of it can wait; then it is laid on what the mask has behind it as the values are made,
+    /// a few rows at a time, by all the threads. Painted on that backdrop and read afterwards it
+    /// gives the same, value for value.
+    fn mask_abreast(&mut self, form: &Arc<Form>, gs: GState, rect: IRect, backdrop: Option<[f32; 3]>, apply: &(dyn Fn(f32) -> f32 + Sync)) -> Vec<f32> {
+        // What the box of the group leaves of the mask: the group is laid through it.
+        let mut through: Option<Clip> = None;
+        let mut canvas = self.aside(Canvas::listing(rect), gs, false, |me| {
+            me.t.gs.ctm = form.matrix.then(&me.t.gs.ctm);
+            if !me.t.gs.ctm.is_finite() {
+                return;
+            }
+            me.clip_user_rect(&form.bbox);
+            let lim = me.reach();
+            if lim.is_empty() {
+                return;
+            }
+            through = Some(std::mem::replace(&mut me.t.gs.clip, Clip::rect(lim)));
+            me.run_form(form);
+        });
+        let Some(through) = through else {
+            return mask_values(rect, IRect::EMPTY, &Alone::Waits(&[]), None, backdrop, apply);
+        };
+        let lim = through.rect.intersect(&rect);
+        let clip = canvas.resolve_clip(&through, lim);
+        let fills = canvas.take_listed();
+        let group = match &fills {
+            Some(fills) => Alone::Waits(fills),
+            None => Alone::Painted(&canvas.layers[0]),
+        };
+        mask_values(rect, lim, &group, clip.as_deref(), backdrop, apply)
     }
 
     // ------------------------------------------------------------ patterns
@@ -2058,5 +2098,74 @@ mod tests {
             cache.keep_image(id(n), None, 2);
         }
         assert!(cache.image(&id(10)).is_none() && cache.image(&id(11)).is_none() && cache.image(&id(12)).is_some());
+    }
+
+    /// The fonts that content sets are found by the `Tf` that sets them: each name once, in the order
+    /// they come, whatever stands between the name, the size and the operator; and nothing that only
+    /// looks like one.
+    #[test]
+    fn the_fonts_that_content_sets_are_found() {
+        let found = |d: &'static [u8]| text::fonts_set(d).into_iter().map(|n| String::from_utf8_lossy(n).into_owned()).collect::<Vec<_>>();
+        assert_eq!(found(b"BT /F1 12 Tf (a) Tj /F2 9.5 Tf (b) Tj /F1 12 Tf ET"), ["F1", "F2"]);
+        assert_eq!(found(b"/TT0 1 Tf"), ["TT0"]);
+        assert_eq!(found(b"q\n/C2_0\t-10.02\r\nTf\n[(x)]TJ /A+B 0 Tf/Next 1 Tf<00>Tj"), ["C2_0", "A+B", "Next"]);
+        // At the very end, and at the very beginning.
+        assert_eq!(found(b"/F 1 Tf"), ["F"]);
+        assert_eq!(found(b"Tf /F 1 Tf"), ["F"]);
+        // No size, no name, another operator, a longer word, a name with an escape, an empty name.
+        assert_eq!(found(b"/F1 Tf  12 Tf  /F1 12 Tfx  /F1 12 Tz  /F#31 12 Tf  / 12 Tf  /F112 Tf  F1 12 Tf  (a) 12 Tf"), [] as [&str; 0]);
+        assert_eq!(found(b""), [] as [&str; 0]);
+        assert_eq!(found(b"T"), [] as [&str; 0]);
+        // Only the first few of very many.
+        let many: Vec<u8> = (0..500).flat_map(|i| format!("/F{i} 1 Tf ").into_bytes()).collect();
+        let names = text::fonts_set(&many);
+        assert!(names.len() >= 2 && names.len() < 100);
+        assert_eq!(names[0], b"F0");
+    }
+
+    /// Fonts read ahead are the ones that would have been read as the content went, and a page draws
+    /// the same with them.
+    #[test]
+    fn fonts_read_ahead_are_those_read_in_turn() {
+        use h1_core::sys::pool;
+        let font = |n: u32, base: &str| format!("{n} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /{base} >>\nendobj\n");
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut at = Vec::new();
+        let mut put = |pdf: &mut String, body: String| {
+            at.push(pdf.len());
+            pdf.push_str(&body);
+        };
+        put(&mut pdf, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".into());
+        put(&mut pdf, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".into());
+        put(&mut pdf, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /A 4 0 R /B 5 0 R /C 6 0 R /D 4 0 R >> >> >>\nendobj\n".into());
+        put(&mut pdf, font(4, "Helvetica"));
+        put(&mut pdf, font(5, "Times-Roman"));
+        put(&mut pdf, font(6, "Courier"));
+        let xref = pdf.len();
+        pdf.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", at.len() + 1));
+        for a in &at {
+            pdf.push_str(&format!("{a:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", at.len() + 1));
+        let doc = Document::from_bytes(pdf.into_bytes()).unwrap();
+        let page = doc.page(0).unwrap();
+        let layers = Layers::load(&doc);
+        let content = b"BT /A 10 Tf (a) Tj /B 10 Tf (b) Tj /D 10 Tf (d) Tj /Gone 10 Tf (g) Tj ET";
+        let id = |num| ObjRef { num, generation: 0 };
+
+        let mut cache = Cache::default();
+        let mut it = Interp::new(&doc, &mut cache, &layers, Canvas::new(200, 100), Matrix::IDENTITY, None);
+        it.set_resources(page.resources.clone());
+        it.fonts_ahead(content);
+        drop(it);
+        // Those the content sets, each once, and not the one it does not: with one thread, none.
+        let ahead: Vec<bool> = [4, 5, 6].iter().map(|&n| cache.fonts.contains_key(&id(n))).collect();
+        assert_eq!(ahead, if pool().width() < 2 { [false, false, false] } else { [true, true, false] });
+
+        let mut it = Interp::new(&doc, &mut cache, &layers, Canvas::new(200, 100), Matrix::IDENTITY, None);
+        it.set_resources(page.resources.clone());
+        it.run(content);
+        drop(it);
+        assert!(cache.fonts.contains_key(&id(4)) && cache.fonts.contains_key(&id(5)) && !cache.fonts.contains_key(&id(6)));
     }
 }

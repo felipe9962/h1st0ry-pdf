@@ -191,6 +191,62 @@ fn exact_averages() {
     }
 }
 
+/// Cells of one, two and three samples, and of a few more: each is the sum that the definition says,
+/// up to the last sample of the row, which has nothing after it.
+#[test]
+fn exact_averages_of_narrow_cells() {
+    let mut rng = Rng(21);
+    for (w, h, nc, bpc, cs) in [
+        (257usize, 13usize, 3usize, 8usize, "DeviceRGB"),
+        (301, 9, 1, 8, "DeviceGray"),
+        (130, 7, 3, 16, "DeviceRGB"),
+        (97, 5, 1, 16, "DeviceGray"),
+        (33, 11, 4, 8, "DeviceCMYK"),
+    ] {
+        let bytes = bpc / 8;
+        let data = rng.bytes(w * h * nc * bytes);
+        let value = |p: &[u8]| p.iter().fold(0u32, |v, b| v << 8 | *b as u32) as f64 / ((1u32 << bpc) - 1) as f64;
+        let px = data.chunks(nc * bytes).map(|p| {
+            let c = |i: usize| value(&p[i * bytes..][..bytes]);
+            match nc {
+                1 => [c(0), c(0), c(0), 1.0],
+                3 => [c(0), c(1), c(2), 1.0],
+                _ => [0.0; 4],
+            }
+        });
+        let flat = Flat { w, h, px: px.collect() };
+        let d = format!("/Width {w}/Height {h}/BitsPerComponent {bpc}/ColorSpace/{cs}");
+        let doc = document(&[(d.clone(), data)]);
+        let img = load(&doc, 0).unwrap();
+        for ow in [w + 3, w, w - 1, w * 3 / 4, w * 2 / 3, w / 2 + 1, w / 2, w * 2 / 5, w / 3 + 1, w / 3, w / 4, w / 7] {
+            for src in [
+                [0.0, 0.0, w as f64, h as f64],
+                [0.3, 0.0, w as f64 - 0.6, h as f64],
+                [-2.5, 1.25, w as f64 + 1.75, h as f64 - 0.5],
+                [w as f64 * 0.5 + 0.2, 0.5, w as f64, h as f64 - 0.25],
+            ] {
+                let oh = 1 + rng.below(h + 2);
+                let got = draw(&img, &doc, src, ow, oh);
+                if nc == 4 {
+                    // Inks go through the colour conversion, which is not what is looked at here: the
+                    // same drawing a row at a time has to give the same sums.
+                    let one = draw(&img, &doc, [src[0], 0.0, src[2], h as f64], ow, h);
+                    let whole = draw(&img, &doc, [src[0], 0.0, src[2], h as f64], ow, 1);
+                    for x in 0..ow {
+                        for c in 0..4 {
+                            let sum: f64 = (0..h).map(|y| one.data[(y * ow + x) * 4 + c] as f64).sum();
+                            let v = whole.data[x * 4 + c] as f64;
+                            assert!((sum / h as f64 - v).abs() < 1e-5, "{d} {src:?} {ow}: {x} {c}");
+                        }
+                    }
+                } else {
+                    check(&got, &reference(&flat, None, src, ow, oh), FINE, &format!("{d} {src:?} {ow}x{oh}"));
+                }
+            }
+        }
+    }
+}
+
 /// Enough rows and columns for several bands and whole accumulators.
 #[test]
 fn exact_averages_of_larger_images() {
@@ -1215,6 +1271,42 @@ fn shrunk_by_the_codec() {
     }
 }
 
+/// A JPEG that is drawn small is asked of its codec small, as far as leaves a sample for every pixel
+/// of the output. One that is small already is asked whole, however small it is drawn.
+#[test]
+fn the_size_asked_of_a_jpeg() {
+    let sized = |side: u16| {
+        let mut data = sample!("h1-jpeg", "gray.jpg").to_vec();
+        let sof = data.windows(2).position(|w| w == [0xff, 0xc0]).unwrap() + 5;
+        let b = side.to_be_bytes();
+        data[sof..][..4].copy_from_slice(&[b[0], b[1], b[0], b[1]]);
+        data
+    };
+    let (small, large) = (sized(256), sized(2048));
+    let shrunk = |data: &[u8], scale: f64| {
+        let doc = document(&[("/Filter/DCTDecode".into(), data.to_vec())]);
+        let Object::Stream(s) = doc.get(ObjRef { num: 3, generation: 0 }) else { panic!() };
+        let layer = Layer::load(&doc, &s, None, None).unwrap();
+        let Some(Access::Kept(got)) = layer.samples(&doc, scale, None) else { panic!("{scale}") };
+        assert_eq!(got.extent[0], got.extent[1]);
+        assert_eq!(got.width as f64, got.extent[0].ceil());
+        layer.width as f64 / got.extent[0]
+    };
+    for (scale, want) in [(0.3, 1.0), (1.0, 1.0), (1.99, 1.0), (2.0, 2.0), (3.99, 2.0), (4.0, 4.0), (7.99, 4.0), (8.0, 8.0), (300.0, 8.0)] {
+        assert_eq!(shrunk(&large, scale), want, "{scale}");
+        assert_eq!(shrunk(&small, scale), 1.0, "{scale}");
+    }
+    // What is kept whole serves a smaller drawing, and what is kept small does not serve a larger one.
+    let doc = document(&[("/Filter/DCTDecode".into(), large)]);
+    let Object::Stream(s) = doc.get(ObjRef { num: 3, generation: 0 }) else { panic!() };
+    let layer = Layer::load(&doc, &s, None, None).unwrap();
+    let width = |scale: f64| {
+        let Some(Access::Kept(got)) = layer.samples(&doc, scale, None) else { panic!("{scale}") };
+        got.width
+    };
+    assert_eq!([width(4.0), width(8.0), width(2.0), width(1.0), width(8.0)], [512, 512, 1024, 2048, 2048]);
+}
+
 /// Headers that declare hundreds of millions of pixels, with data for next to none.
 #[test]
 fn codecs_with_far_too_many_pixels() {
@@ -1378,4 +1470,18 @@ fn rows_drawn_as_they_are_asked_for() {
         }
     }
     assert!(kept > 40, "{kept}");
+}
+
+#[test]
+fn the_room_of_a_flate_stage() {
+    use crate::source::flate_room;
+    // Samples that come straight out of it: what they are, or less when the data cannot give it.
+    assert_eq!(flate_room(10_000, Some(30_000)), 30_000);
+    assert_eq!(flate_room(10, Some(30_000)), 10 * 1032 + 64);
+    // Before a codec or another filter, and when the samples are more than is ever kept: a little
+    // more than what goes in.
+    for coded in [10usize, 150_000, usize::MAX / 2] {
+        let room = flate_room(coded, None);
+        assert!(room >= coded && room <= coded.saturating_add(coded / 4).saturating_add(4096), "{coded}: {room}");
+    }
 }

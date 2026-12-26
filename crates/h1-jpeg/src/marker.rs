@@ -131,6 +131,28 @@ pub fn is_unsupported_sof(m: u8) -> bool {
     )
 }
 
+/// Where the first `0xFF` at or after `from` is, or the length of `data` when there is none:
+/// eight bytes at a look.
+fn next_ff(data: &[u8], from: usize) -> usize {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut p = from.min(data.len());
+    while let Some(eight) = data.get(p..p + 8) {
+        let w = u64::from_le_bytes([eight[0], eight[1], eight[2], eight[3], eight[4], eight[5], eight[6], eight[7]]);
+        // A byte of `!w` is zero where one of `w` is 0xFF: the lowest such byte is marked, and no
+        // byte below it is.
+        let hit = (!w).wrapping_sub(LOW) & w & HIGH;
+        if hit != 0 {
+            return p + (hit.trailing_zeros() >> 3) as usize;
+        }
+        p += 8;
+    }
+    while p < data.len() && data[p] != 0xFF {
+        p += 1;
+    }
+    p
+}
+
 /// Scans forward in `data` starting at `*pos` to find the next JPEG marker byte.
 /// Skips garbage bytes, stuffed `0xFF 0x00`, and consecutive `0xFF` fill bytes.
 /// Returns `Ok(Some(marker))` with `*pos` pointing immediately after the marker byte,
@@ -141,7 +163,7 @@ pub fn next_marker(data: &[u8], pos: &mut usize) -> Option<u8> {
     while p < len {
         // Scan for 0xFF
         if data[p] != 0xFF {
-            p += 1;
+            p = next_ff(data, p + 1);
             continue;
         }
         // Skip consecutive 0xFF fill bytes

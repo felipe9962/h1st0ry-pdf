@@ -276,13 +276,27 @@ fn verify_font_against_reference(label: &str, font_bytes: &[u8], ref_text: &str)
             "{label}: gid {} ({}) non_empty mismatch",
             g.gid, g.name
         );
+        // The reference has each outline in the numbers its record holds. We count them from where the font
+        // says the glyph starts, the left side of its box less the room before it, which in the fonts made for
+        // these tests is not always where those numbers are zero.
+        let start = g.bbox.map_or(0.0, |sides| f32::from(sides[0]) - f32::from(g.lsb));
+        let from_start: Vec<Op> = g
+            .ops
+            .iter()
+            .map(|op| match *op {
+                Op::M(x, y) => Op::M(x - start, y),
+                Op::L(x, y) => Op::L(x - start, y),
+                Op::Q(cx, cy, x, y) => Op::Q(cx - start, cy, x - start, y),
+                Op::Z => Op::Z,
+            })
+            .collect();
         assert!(
-            ops_close(&sink.ops, &g.ops, 1e-2),
+            ops_close(&sink.ops, &from_start, 1e-2),
             "{label}: gid {} ({}) outline mismatch:\n  actual:   {:?}\n  expected: {:?}",
             g.gid,
             g.name,
             sink.ops,
-            g.ops
+            from_start
         );
     }
 

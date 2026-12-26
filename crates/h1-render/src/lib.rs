@@ -22,4 +22,5 @@ pub mod textpage;
 
 pub use page::{Fine, Rendered, Renderer};
 pub use region::PageFrame;
+pub use tape::Pixels;
 pub use textpage::{PageText, TextChar, TextExtractor, TextLine};

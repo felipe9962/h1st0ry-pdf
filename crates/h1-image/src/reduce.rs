@@ -18,6 +18,9 @@ pub struct Span {
 #[derive(Clone, Debug)]
 pub struct Axis {
     pub spans: Vec<Span>,
+    /// For a cell of three samples at the most, the weights of the two after its first, zero for
+    /// one that it has not: with three the one in the middle is whole.
+    pub near: Vec<[f64; 2]>,
     /// Fraction of each cell that lies on the image.
     pub cov: Vec<f64>,
     /// Samples that some cell needs.
@@ -43,7 +46,8 @@ impl Axis {
     pub fn new(a: f64, b: f64, n: usize, extent: f64, shift: f64) -> Axis {
         let step = (b - a) / n as f64;
         let end = extent.ceil() as u32;
-        let mut axis = Axis { spans: Vec::with_capacity(n), cov: Vec::with_capacity(n), lo: u32::MAX, hi: 0, step };
+        let mut axis =
+            Axis { spans: Vec::with_capacity(n), near: Vec::new(), cov: Vec::with_capacity(n), lo: u32::MAX, hi: 0, step };
         let mut e0 = edge(a, b, 0, n);
         for k in 0..n {
             let e1 = edge(a, b, k + 1, n);
@@ -76,6 +80,7 @@ impl Axis {
         if axis.hi == 0 {
             axis.lo = 0;
         }
+        axis.near = axis.spans.iter().map(|s| if s.n == 3 { [1.0, s.w1] } else { [s.w1, 0.0] }).collect();
         axis
     }
 
@@ -156,9 +161,22 @@ fn sum_px<T: Elem, const NC: usize>(px: &[T]) -> [u64; NC] {
 /// Weighted sums of a row over the cells of the horizontal axis.
 fn sum_row<T: Elem, const NC: usize>(row: &[T], x: &Axis, out: &mut [f64], add: bool) {
     let lo = x.lo as usize;
-    for (s, o) in x.spans.iter().zip(out.as_chunks_mut::<NC>().0) {
+    // Values worked out at once: those of a sample, and with three of them the one after, which
+    // is left out.
+    let lanes = if NC == 1 { 1 } else { 4 };
+    for ((s, near), o) in x.spans.iter().zip(&x.near).zip(out.as_chunks_mut::<NC>().0) {
         let mut v = [0.0f64; NC];
-        if s.n > 0 {
+        let at = (s.i as usize).wrapping_sub(lo).wrapping_mul(NC);
+        let few = T::NARROW && (1..=3).contains(&s.n);
+        if few && let Some(px) = row.get(at..at.wrapping_add(2 * NC + lanes)) {
+            // Three samples at the most, and three to read: one that the cell has not weighs
+            // nothing, and what is added is what the cell adds, in its order.
+            let mut t = [0.0f64; 4];
+            for c in 0..lanes {
+                t[c] = (s.w0 * px[c].get() as f64 + near[0] * px[NC + c].get() as f64) + near[1] * px[2 * NC + c].get() as f64;
+            }
+            v.copy_from_slice(&t[..NC]);
+        } else if s.n > 0 {
             let n = s.n as usize;
             let px = &row[(s.i as usize - lo) * NC..][..n * NC];
             if n > 2 {

@@ -179,7 +179,7 @@ fn run(args: Vec<OsString>) -> i32 {
         STEP.store(n, Ordering::Relaxed);
         due(start, from, most);
         let until = patience.and_then(|p| from.checked_add(p));
-        let r = catch_unwind(AssertUnwindSafe(|| renderer.render(n as usize - 1, side, until)));
+        let r = catch_unwind(AssertUnwindSafe(|| renderer.render_in_pieces(n as usize - 1, side, until)));
         let secs = t.elapsed().as_secs_f64();
         due(start, t, None);
         match r {
@@ -207,7 +207,7 @@ fn run(args: Vec<OsString>) -> i32 {
                 let head = format!("P6\n{} {}\n255\n", img.width, img.height);
                 let ok = std::fs::File::create(&name).and_then(|mut f| {
                     f.write_all(head.as_bytes())?;
-                    f.write_all(&img.rgb)
+                    img.rgb.write_to(&mut f)
                 });
                 if let Err(e) = ok {
                     eprintln!("{name}: {e}");

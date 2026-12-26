@@ -242,6 +242,9 @@ impl<'a> Painter<'a> {
                     first: false,
                     row: vec![0.0; x.ends.len() * 4],
                     opacity_of: None,
+                    weights: Vec::new(),
+                    colour_of: None,
+                    colours: Vec::new(),
                     tmp: Vec::new(),
                 })
             }
@@ -432,6 +435,13 @@ struct Crosser<'p> {
     row: Vec<f64>,
     /// Which row of the mask the opacities at hand are from.
     opacity_of: Option<u32>,
+    /// Of each run of that row of the mask, what it gives of a colour and of opacity: the sum of
+    /// its opacities by its length, three times as a part of one and once as it is.
+    weights: Vec<[f64; 4]>,
+    /// Which row of the image the colours at hand are from, and those colours, each with a one
+    /// after it.
+    colour_of: Option<u32>,
+    colours: Vec<[f64; 4]>,
     tmp: Vec<u8>,
 }
 
@@ -459,7 +469,7 @@ impl Crosser<'_> {
                 let (_, m, w) = self.y.pieces[self.at];
                 if done != Some(m) {
                     done = Some(m);
-                    self.cross(m, xa, rgb, alpha, s);
+                    self.cross(y, m, xa, rgb, alpha, s);
                 }
                 for (a, &b) in self.sums.iter_mut().zip(&self.row) {
                     *a += w as f64 * b;
@@ -474,33 +484,50 @@ impl Crosser<'_> {
         }
     }
 
-    /// Horizontal sums of the row of colours at hand by row `m` of the mask.
-    fn cross(&mut self, m: u32, xa: usize, rgb: &[u16], alpha: &mut Vec<u16>, s: &mut Scratch) {
+    /// Horizontal sums of the row of colours at hand, which is row `y` of the image, by row `m` of
+    /// the mask.
+    fn cross(&mut self, y: u32, m: u32, xa: usize, rgb: &[u16], alpha: &mut Vec<u16>, s: &mut Scratch) {
         if m >= self.mask.rows() {
             self.row.fill(0.0);
             return;
         }
+        let straight = matches!(self.blend, Blend::Straight);
         if self.opacity_of != Some(m) {
             self.opacity_of = Some(m);
             alpha.clear();
             let row = self.mask.row(m, &mut self.tmp);
             opacities(self.mask, row, 0, self.mask.width as usize, s, alpha);
+            if straight {
+                // A colour times the sum of its opacities: a mask much finer than the image is
+                // added up a run of samples at a time, and once for all the rows of the image that
+                // this row of the mask crosses.
+                const K: f64 = 1.0 / 65535.0;
+                self.weights.clear();
+                self.weights.extend(self.runs.list.iter().map(|&(_, m, n, w)| {
+                    let sum = if n == 1 { alpha[m as usize] as f64 } else { sum16(&alpha[m as usize..(m + n) as usize]) as f64 };
+                    let a = w as f64 * sum;
+                    [a * K, a * K, a * K, a]
+                }));
+            }
         }
         let rgb = rgb.as_chunks::<3>().0;
         let mut at = 0;
-        if let Blend::Straight = self.blend {
-            // A colour times the sum of its opacities: a mask much finer than the image is added
-            // up a run of samples at a time.
-            const K: f64 = 1.0 / 65535.0;
+        if straight {
+            if self.colour_of != Some(y) || self.colours.len() != rgb.len() {
+                self.colour_of = Some(y);
+                self.colours.clear();
+                self.colours.extend(rgb.iter().map(|c| [c[0] as f64, c[1] as f64, c[2] as f64, 1.0]));
+            }
+            let colours = &self.colours[..];
             for (o, &end) in self.row.as_chunks_mut::<4>().0.iter_mut().zip(&self.runs.ends) {
                 let mut v = [0.0f64; 4];
-                for &(i, m, n, w) in &self.runs.list[at..end as usize] {
-                    let a = w as f64 * sum16(&alpha[m as usize..(m + n) as usize]) as f64;
-                    let c = rgb[i as usize - xa];
-                    v[0] += a * K * c[0] as f64;
-                    v[1] += a * K * c[1] as f64;
-                    v[2] += a * K * c[2] as f64;
-                    v[3] += a;
+                let runs = &self.runs.list[at..end as usize];
+                for (&(i, ..), w) in runs.iter().zip(&self.weights[at..end as usize]) {
+                    let c = &colours[i as usize - xa];
+                    v[0] += w[0] * c[0];
+                    v[1] += w[1] * c[1];
+                    v[2] += w[2] * c[2];
+                    v[3] += w[3] * c[3];
                 }
                 at = end as usize;
                 *o = v;

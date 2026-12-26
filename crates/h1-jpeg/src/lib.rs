@@ -498,7 +498,7 @@ fn decode_with(
         // of it, and room for what is kept meanwhile.
         if let Some(share) = share
             && frame.height > 0
-            && let Some(plan) = Plan::new(&frame, &first_scan, &layout, max_mcu_rows, share.width, share.room)
+            && let Some(plan) = Plan::new(&frame, &first_scan, &layout, max_mcu_rows, restart_interval as usize, share.width, share.room)
             && let Some(kept) = plan.bytes()
             && initial_out_bytes.checked_add(kept).is_some_and(|all| all <= limits.max_alloc_bytes)
         {

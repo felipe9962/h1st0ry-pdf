@@ -1,10 +1,11 @@
 //! Colour spaces and their conversion to the device's RGB.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use h1_core::doc::Document;
-use h1_core::object::{Dict, Object};
+use h1_core::object::{Dict, Name, Object, Stream};
 
 use crate::function::{Function, MAX_ARITY};
 use crate::icc;
@@ -238,6 +239,45 @@ fn icc_space(data: &[u8], n: usize) -> Option<ColorSpace> {
             if near { ColorSpace::Gray } else { ColorSpace::IccGray { tone } }
         }
     })
+}
+
+/// Profiles whose space is remembered, and the most bytes of the stream of one that is.
+const PROFILES_KEPT: usize = 32;
+const PROFILE_KEPT_BYTES: usize = 256 << 10;
+
+/// A profile that was read: its stream as the file has it, the filters that open it, how many
+/// components were asked of it, and the space it gave, if any.
+struct Read {
+    raw: Vec<u8>,
+    filters: Vec<Name>,
+    n: usize,
+    space: Option<Arc<ColorSpace>>,
+}
+
+/// The space of the profile in `s`, of `n` components (see [`icc_space`]). A document names the same
+/// few profiles on every page and for every image, and reading one is opening its stream and working
+/// out its curves: the last ones read are remembered by their bytes, and their space is given again.
+fn icc_stream_space(doc: &Document, s: &Stream, n: usize) -> Option<Arc<ColorSpace>> {
+    static READ: Mutex<VecDeque<Read>> = Mutex::new(VecDeque::new());
+    let read = || icc_space(&doc.stream_bytes(s), n).map(Arc::new);
+    let (raw, stages) = doc.stream_raw(s);
+    // Filters with parameters are not told apart here, and a profile is not given any.
+    if raw.len() > PROFILE_KEPT_BYTES || stages.iter().any(|(_, parms)| parms.is_some()) {
+        return read();
+    }
+    let filters: Vec<Name> = stages.into_iter().map(|(name, _)| name).collect();
+    let same = |r: &Read| r.n == n && r.raw.len() == raw.len() && r.filters == filters && r.raw[..] == raw[..];
+    let kept = |m: &'static Mutex<VecDeque<Read>>| m.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = kept(&READ).iter().find(|r| same(r)) {
+        return r.space.clone();
+    }
+    let space = read();
+    let mut kept = kept(&READ);
+    if kept.len() >= PROFILES_KEPT {
+        kept.pop_front();
+    }
+    kept.push_back(Read { raw: raw.into_owned(), filters, n, space: space.clone() });
+    space
 }
 
 fn lab_to_rgb(white: &[f64; 3], l: f64, a: f64, b: f64) -> [f32; 3] {
@@ -506,9 +546,9 @@ impl ColorSpace {
                 let s = s.as_stream()?;
                 let n = doc.key_int(&s.dict, b"N").unwrap_or(0);
                 if (n == 1 || n == 3)
-                    && let Some(cs) = icc_space(&doc.stream_bytes(s), n as usize)
+                    && let Some(cs) = icc_stream_space(doc, s, n as usize)
                 {
-                    return Some(Arc::new(cs));
+                    return Some(cs);
                 }
                 if let Some(alt) = s.dict.get(b"Alternate") {
                     if let Some(cs) = ColorSpace::load_depth(doc, alt, res, depth + 1) {
@@ -704,6 +744,52 @@ mod tests {
         assert!(icc_space(b"not a profile", 3).is_none());
         assert!(icc_space(&rgb_profile(SRGB, gamma_tag(1.8)), 1).is_none());
         assert!(icc_space(&rgb_profile([[f64::MAX; 3]; 3], gamma_tag(1.8)), 3).is_none_or(|c| levels(&c, &[1.0; 3]).iter().all(|v| (0..=255).contains(v))));
+    }
+
+    /// A document whose object 3 is an array naming the profile in object 4.
+    fn with_profile(profile: &[u8]) -> Document {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut at = Vec::new();
+        let objects = ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[]/Count 0>>", "[/ICCBased 4 0 R]"];
+        for (i, d) in objects.iter().enumerate() {
+            at.push(out.len());
+            out.extend(format!("{} 0 obj\n{d}\nendobj\n", i + 1).bytes());
+        }
+        at.push(out.len());
+        out.extend(format!("4 0 obj\n<</N 3/Length {}>>\nstream\n", profile.len()).bytes());
+        out.extend(profile);
+        out.extend(b"\nendstream\nendobj\n");
+        let xref = out.len();
+        out.extend(b"xref\n0 5\n0000000000 65535 f \n");
+        at.iter().for_each(|a| out.extend(format!("{a:010} 00000 n \n").bytes()));
+        out.extend(format!("trailer\n<</Root 1 0 R/Size 5>>\nstartxref\n{xref}\n%%EOF\n").bytes());
+        Document::from_bytes(out).unwrap()
+    }
+
+    #[test]
+    fn a_profile_is_read_once() {
+        use crate::icc::tests::{SRGB, gamma_tag, rgb_profile};
+        use h1_core::object::ObjRef;
+        let space = |doc: &Document| ColorSpace::load(doc, &doc.get(ObjRef { num: 3, generation: 0 }), None).unwrap();
+        let (dark, light) = (rgb_profile(SRGB, gamma_tag(1.8)), rgb_profile(SRGB, gamma_tag(1.2)));
+        let (a, b, c) = (with_profile(&dark), with_profile(&dark), with_profile(&light));
+        // The same bytes are the same space, in whichever document, and others are another.
+        let (first, again, other, different) = (space(&a), space(&a), space(&b), space(&c));
+        assert!(Arc::ptr_eq(&first, &again) && Arc::ptr_eq(&first, &other) && !Arc::ptr_eq(&first, &different));
+        let Some(alone) = icc_space(&dark, 3) else { panic!("not read") };
+        for v in [[0.0, 0.5, 1.0], [0.25, 0.75, 0.1]] {
+            assert_eq!(first.to_rgb(&v), alone.to_rgb(&v));
+            assert_ne!(first.to_rgb(&v), different.to_rgb(&v));
+        }
+        // As many components as were asked for, and not those of whoever asked first.
+        assert!(icc_stream_space(&a, a.get(ObjRef { num: 4, generation: 0 }).as_stream().unwrap(), 1).is_none());
+        // Many more than are kept, and the first is read again as it was.
+        for i in 0..2 * PROFILES_KEPT {
+            space(&with_profile(&rgb_profile(SRGB, gamma_tag(1.3 + i as f64 / 100.0))));
+        }
+        let late = space(&a);
+        assert!(!Arc::ptr_eq(&first, &late));
+        assert_eq!(first.to_rgb(&[0.2, 0.4, 0.6]), late.to_rgb(&[0.2, 0.4, 0.6]));
     }
 
     #[test]

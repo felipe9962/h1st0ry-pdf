@@ -17,7 +17,7 @@ use h1_core::geom::IRect;
 use h1_core::simd::{over, unpremultiply};
 use h1_core::sys::{SharedMut, pool};
 
-use crate::canvas::{Layer, Listed, Shader};
+use crate::canvas::{Layer, Listed, Shader, shade_row};
 use crate::tape::{BAND_VALUES, PARTS_WORTH};
 use crate::tex::LayerShader;
 
@@ -86,8 +86,8 @@ pub(crate) fn lay_cell(acc: &mut [f32], region: IRect, src: &Layer, edge: &Cov, 
 
 /// Row `y` of a fill that waits (see [`Listed`]) over `row`, premultiplied, whose first pixel is at
 /// `x0`: what [`crate::canvas::Canvas::fill_with_cov`] leaves on that row of a canvas. Rows as far
-/// as `until` come after this one.
-fn fill_row(f: &Listed, y: i32, until: i32, x0: i32, row: &mut [f32], made: &mut Vec<f32>) {
+/// as `until` come after this one. `made` and `veil` are room to work in.
+fn fill_row(f: &Listed, y: i32, until: i32, x0: i32, row: &mut [f32], made: &mut Vec<f32>, veil: &mut Vec<f32>) {
     if y < f.lim.y0 || y >= f.lim.y1 {
         return;
     }
@@ -102,6 +102,34 @@ fn fill_row(f: &Listed, y: i32, until: i32, x0: i32, row: &mut [f32], made: &mut
         };
         let n = (cx1 - cx0) as usize;
         let dst = &mut row[(cx0 - x0) as usize * 4..][..n * 4];
+        if let Some(m) = &f.smask {
+            // Through a soft mask every pixel has its own opacity: the general way of a canvas,
+            // for a layer that is no group of any special kind.
+            veil.clear();
+            veil.resize(n, f.alpha);
+            m.mul_row(y, cx0, veil);
+            made.clear();
+            made.resize(n * 4, 0.0);
+            shade_row(&*f.shader, y, cx0, until, made);
+            for i in 0..n {
+                let q = &made[i * 4..i * 4 + 4];
+                let mut a = q[3] * veil[i];
+                a *= match s {
+                    None => 1.0,
+                    Some(v) => v[i],
+                };
+                if a <= 0.0 {
+                    continue;
+                }
+                let d = &mut dst[i * 4..i * 4 + 4];
+                let (under, k) = (d[3], 1.0 - a);
+                d[0] = d[0] * k + q[0] * a;
+                d[1] = d[1] * k + q[1] * a;
+                d[2] = d[2] * k + q[2] * a;
+                d[3] = under + a - under * a;
+            }
+            continue;
+        }
         if f.shader.show(y, cx0, n, until, &mut |src| over(dst, src, f.alpha, s)) {
             continue;
         }
@@ -110,6 +138,102 @@ fn fill_row(f: &Listed, y: i32, until: i32, x0: i32, row: &mut [f32], made: &mut
         f.shader.row(y, cx0, made);
         over(dst, made, f.alpha, s);
     }
+}
+
+/// The group of a soft mask painted alone, on nothing: as the paint it is of, where all of it can
+/// wait, or as its pixels.
+pub(crate) enum Alone<'a> {
+    Waits(&'a [Listed]),
+    Painted(&'a Layer),
+}
+
+/// The values of a soft mask over `rect`: its group, which reaches no further than `lim`, laid
+/// through `clip` on `backdrop` (on nothing, for a mask of opacity), and of each pixel its
+/// luminosity or its opacity, through `apply`. What [`crate::canvas::Canvas::draw_layer`] leaves
+/// of an isolated group on a canvas of that backdrop, read the same way, value for value. The rows
+/// ask nothing of each other: the threads share them, and nothing is painted that is not a value.
+pub(crate) fn mask_values(rect: IRect, lim: IRect, group: &Alone<'_>, clip: Option<&Cov>, backdrop: Option<[f32; 3]>, apply: &(dyn Fn(f32) -> f32 + Sync)) -> Vec<f32> {
+    let ground = match backdrop {
+        Some(b) => [b[0], b[1], b[2], 1.0],
+        None => [0.0; 4],
+    };
+    let value = |d: &[f32; 4]| apply(if backdrop.is_some() { 0.3 * d[0] + 0.59 * d[1] + 0.11 * d[2] } else { d[3] }.clamp(0.0, 1.0));
+    // Where the group leaves nothing.
+    let empty = value(&ground);
+    let (w, h) = (rect.width().max(0) as usize, rect.height().max(0) as usize);
+    let lim = lim.intersect(&rect);
+    if lim.is_empty() {
+        return vec![empty; w * h];
+    }
+    let mut data = vec![0.0f32; w * h];
+    if empty != 0.0 && lim != rect {
+        for y in rect.y0..rect.y1 {
+            let row = &mut data[(y - rect.y0) as usize * w..][..w];
+            if y < lim.y0 || y >= lim.y1 {
+                row.fill(empty);
+            } else {
+                row[..(lim.x0 - rect.x0) as usize].fill(empty);
+                row[(lim.x1 - rect.x0) as usize..].fill(empty);
+            }
+        }
+    }
+    let n = lim.width() as usize;
+    let most = (BAND_VALUES as usize / (4 * n)).max(1);
+    let parts = (lim.height() as usize).div_ceil(most);
+    let shared = SharedMut::new(&mut data[..]);
+    let rows = |i: usize| {
+        // SAFETY: the parts are disjoint ranges of rows, and each writes to its own rows only.
+        let data = unsafe { shared.get() };
+        let a = lim.y0 + (i * most) as i32;
+        let b = (a + most as i32).min(lim.y1);
+        let (mut row, mut ink, mut veil) = (Vec::new(), Vec::new(), Vec::new());
+        let mut cov = vec![1.0f32; n];
+        for y in a..b {
+            let src: &[f32] = match group {
+                Alone::Waits(fills) => {
+                    row.clear();
+                    row.resize(n * 4, 0.0);
+                    for f in *fills {
+                        fill_row(f, y, b, lim.x0, &mut row, &mut ink, &mut veil);
+                    }
+                    &row
+                }
+                Alone::Painted(l) => &l.px[((y - l.rect.y0) as usize * l.w + (lim.x0 - l.rect.x0) as usize) * 4..][..n * 4],
+            };
+            if let Some(c) = clip {
+                cov.fill(0.0);
+                for r in c.row(y) {
+                    let (p, q) = (r.x0.max(lim.x0), r.x1.min(lim.x1));
+                    if p >= q {
+                        continue;
+                    }
+                    let dst = &mut cov[(p - lim.x0) as usize..(q - lim.x0) as usize];
+                    match c.span(r) {
+                        Span::Solid => dst.fill(1.0),
+                        Span::Aa(v) => dst.copy_from_slice(&v[(p - r.x0) as usize..(q - r.x0) as usize]),
+                    }
+                }
+            }
+            let out = &mut data[(y - rect.y0) as usize * w + (lim.x0 - rect.x0) as usize..][..n];
+            for i in 0..n {
+                let s = &src[i * 4..i * 4 + 4];
+                let a = s[3] * cov[i];
+                out[i] = if s[3] <= 0.0 || a <= 0.0 {
+                    empty
+                } else {
+                    // The colour of the group, laid as much as it is there.
+                    let (c, k) = ([s[0] / s[3], s[1] / s[3], s[2] / s[3]], 1.0 - a);
+                    value(&[ground[0] * k + c[0] * a, ground[1] * k + c[1] * a, ground[2] * k + c[2] * a, ground[3] + a - ground[3] * a])
+                };
+            }
+        }
+    };
+    if parts < PARTS_WORTH {
+        (0..parts).for_each(rows);
+    } else {
+        pool().run(parts, rows);
+    }
+    data
 }
 
 /// A cell kept as the paint it is of.
@@ -148,9 +272,10 @@ struct Made {
     y0: i32,
     y1: i32,
     px: Vec<f32>,
-    /// A row of a cell, and one of its paint.
+    /// A row of a cell, one of its paint, and one of what a soft mask lets through.
     row: Vec<f32>,
     ink: Vec<f32>,
+    veil: Vec<f32>,
 }
 
 thread_local! {
@@ -178,7 +303,7 @@ impl Tiles {
     }
 
     /// Rows `rows`, all of one run of `most`, as straight RGBA into `out`.
-    fn draw(&self, rows: Range<i32>, out: &mut Vec<f32>, row: &mut Vec<f32>, ink: &mut Vec<f32>) {
+    fn draw(&self, rows: Range<i32>, out: &mut Vec<f32>, row: &mut Vec<f32>, ink: &mut Vec<f32>, veil: &mut Vec<f32>) {
         let w = self.rect.width() as usize;
         out.clear();
         out.resize((rows.end - rows.start).max(0) as usize * w * 4, 0.0);
@@ -194,7 +319,7 @@ impl Tiles {
                 row.clear();
                 row.resize(wide * 4, 0.0);
                 for f in &cell.fills {
-                    fill_row(f, y, b, cell.rect.x0, row, ink);
+                    fill_row(f, y, b, cell.rect.x0, row, ink, veil);
                 }
                 let at = (y - rows.start) as usize * w * 4;
                 lay_row(&cell.edge, y, row, cell.rect.x0, &mut out[at..at + w * 4], self.rect.x0, self.additive);
@@ -213,8 +338,8 @@ impl Tiles {
             pool().run(self.reach.len(), |i| {
                 let a = r.y0 + i as i32 * self.most;
                 let b = (a + self.most).min(r.y1);
-                let (mut px, mut row, mut ink) = (Vec::new(), Vec::new(), Vec::new());
-                self.draw(a..b, &mut px, &mut row, &mut ink);
+                let (mut px, mut row, mut ink, mut veil) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                self.draw(a..b, &mut px, &mut row, &mut ink, &mut veil);
                 // SAFETY: the runs are disjoint ranges of rows.
                 let all = unsafe { shared.get() };
                 all[(a - r.y0) as usize * w * 4..][..px.len()].copy_from_slice(&px);
@@ -230,6 +355,9 @@ impl Shader for Tiles {
         for c in &self.cells {
             for f in &c.fills {
                 f.shader.holds(note);
+                if let Some(m) = &f.smask {
+                    note(m.data.as_ptr() as usize, std::mem::size_of_val(&m.data[..]));
+                }
             }
         }
         if let Some(whole) = self.whole.get() {
@@ -262,7 +390,7 @@ impl Shader for Tiles {
             let run = r.y0 + ((y - r.y0) / self.most + 1) * self.most;
             let end = until.min(r.y1).min(run).max(y + 1);
             k.id = 0;
-            self.draw(y..end, &mut k.px, &mut k.row, &mut k.ink);
+            self.draw(y..end, &mut k.px, &mut k.row, &mut k.ink, &mut k.veil);
             (k.id, k.y0, k.y1) = (self.id, y, end);
         }
         let at = ((y - k.y0) as usize * w + (x0 - r.x0) as usize) * 4;
@@ -294,7 +422,7 @@ mod tests {
     use h1_core::raster::{FillRule, Raster};
 
     use super::*;
-    use crate::canvas::{Blend, Canvas, Clip, Paint, Source};
+    use crate::canvas::{Blend, Canvas, Clip, Mask, Paint, SoftMask, Source};
 
     /// Colours that can wait: made from the place of each pixel, some letting what is under them
     /// be seen, and nothing outside `rect`.
@@ -381,7 +509,7 @@ mod tests {
                         raster.polygon(&[[x0, y0], [x0 + 0.6 * w, y0 + 0.1 * h], [x0 + 0.2 * w, y0 + 0.7 * h]]);
                         (lim, raster.finish(FillRule::NonZero))
                     };
-                    fills.push(Listed { cov: Arc::new(cov), lim, shader: wave, alpha: if solid || i == 0 { 1.0 } else { 0.6 } });
+                    fills.push(Listed { cov: Arc::new(cov), lim, shader: wave, alpha: if solid || i == 0 { 1.0 } else { 0.6 }, smask: None });
                 }
                 out.push(Cell { rect, edge: cov, fills });
             }
@@ -544,6 +672,144 @@ mod tests {
         let mut c = Canvas::listing(rect);
         assert!(c.take_listed().is_some_and(|f| f.is_empty()));
         assert!(Canvas::of_listed(rect, Vec::new()).layers[0].px.iter().all(|&v| v == 0.0));
+    }
+
+    /// A soft mask over `rect` less a margin, that lets through all, some or nothing in turns, and
+    /// half beyond.
+    fn veil(rect: IRect) -> Arc<SoftMask> {
+        let r = IRect { x0: rect.x0 + 7, y0: rect.y0 + 5, x1: rect.x1 - 9, y1: rect.y1 - 4 };
+        let data = (0..r.width() as usize * r.height() as usize).map(|i| [0.0, 0.25, 1.0, 0.625][(i * 7 + i / 13) % 4]).collect();
+        Arc::new(SoftMask { rect: r, data, outside: 0.5 })
+    }
+
+    /// A shape with no edge along the pixels, inside `lim`.
+    fn slanted(raster: &mut Raster, lim: IRect, k: f64) -> Cov {
+        raster.begin(lim);
+        let (x, y, w, h) = (lim.x0 as f64, lim.y0 as f64, lim.width() as f64, lim.height() as f64);
+        raster.polygon(&[[x + 0.3 + k, y + 0.4], [x + w - 0.6, y + 0.1 * h + k], [x + 0.8 * w, y + h - 0.3], [x + 0.1 * w, y + 0.7 * h]]);
+        raster.finish(FillRule::NonZero)
+    }
+
+    /// Fills `count` times inside `within`, all with paint that can wait: colours for each pixel,
+    /// with a soft mask or with none, and plain colours through the mask; all the clip, a shape
+    /// that shares its edges and one that does not; through a clip of whole pixels and through
+    /// one that is not.
+    fn veiled(c: &mut Canvas, within: IRect, mask: &Arc<SoftMask>, count: usize) {
+        let mut raster = Raster::new();
+        let through = Clip::rect(within).intersect(slanted(&mut raster, IRect { x0: within.x0 + 30, y0: within.y0 + 8, x1: within.x1 - 60, y1: within.y1 - 11 }, 3.0));
+        for i in 0..count {
+            let k = i as i32;
+            let lim = IRect { x0: within.x0 + 5 * k, y0: within.y0 + 2 * k, x1: within.x1 - 11 * k, y1: within.y1 - 3 * k };
+            let wave: Arc<dyn Shader> = Arc::new(Wave { rect: lim, k: i as u32, solid: i % 2 == 0, shows: i % 3 == 0 });
+            let src = if i % 4 == 3 { Source::Solid([0.2, 0.9, 0.4]) } else { Source::Shader(&wave) };
+            let p = Paint { src, alpha: [1.0, 0.5][i % 2], blend: Blend::Normal, smask: (i != 1).then_some(mask) };
+            let clip = if i % 3 == 2 { through.clone() } else { Clip::rect(lim) };
+            match i % 3 {
+                0 => c.fill_clip(&clip, &p),
+                1 => c.fill_mask(Mask::Cov(slanted(&mut raster, lim, 1.5)), &clip, &p),
+                _ => c.fill_mask(Mask::Lone(slanted(&mut raster, lim, 0.0)), &clip, &p),
+            }
+        }
+    }
+
+    #[test]
+    fn fills_through_a_soft_mask_wait_as_the_others_do() {
+        let rect = IRect { x0: 4, y0: -3, x1: 700, y1: 277 };
+        let mask = veil(rect);
+        let mut direct = Canvas::transparent(rect);
+        veiled(&mut direct, rect, &mask, 7);
+        // Something of every kind of them is there.
+        assert!(direct.layers[0].px.chunks_exact(4).filter(|p| p[3] > 0.0 && p[3] < 1.0).count() > 1000);
+        let mut c = Canvas::listing(rect);
+        veiled(&mut c, rect, &mask, 7);
+        assert!(c.layers[0].px.is_empty());
+        let fills = c.take_listed().expect("put off");
+        assert_eq!(fills.len(), 7);
+        assert_eq!(fills.iter().filter(|f| f.smask.is_some()).count(), 6);
+        assert!(same(&Canvas::of_listed(rect, fills).layers[0].px, &direct.layers[0].px));
+        // As the one cell of a pattern they are the same pixels, made a few rows at a time.
+        let mut c = Canvas::listing(rect);
+        veiled(&mut c, rect, &mask, 7);
+        let got = Tiles::new(rect, true, vec![Cell { rect, edge: Cov::rect(rect), fills: c.take_listed().unwrap() }]);
+        let want = LayerShader::from_premul(rect, direct.layers[0].px.clone());
+        for y in rect.y0..rect.y1 {
+            same_row(&want, &got, rect, y, rect.y1);
+        }
+        let mut held = 0;
+        got.holds(&mut |_, bytes| held += bytes);
+        assert!(held >= std::mem::size_of_val(&mask.data[..]));
+        // A plain colour with no mask is painted when it comes, and so is all that waited.
+        for mask_last in [false, true] {
+            let last = |c: &mut Canvas| {
+                let p = Paint { src: Source::Solid([1.0, 0.25, 0.0]), alpha: 0.7, blend: Blend::Normal, smask: mask_last.then_some(&mask) };
+                c.fill_mask(Mask::Cov(slanted(&mut Raster::new(), rect, 9.0)), &Clip::rect(rect), &p);
+            };
+            let (mut c, mut direct) = (Canvas::listing(rect), Canvas::transparent(rect));
+            veiled(&mut c, rect, &mask, 4);
+            veiled(&mut direct, rect, &mask, 4);
+            last(&mut c);
+            last(&mut direct);
+            let fills = c.take_listed();
+            assert_eq!(fills.is_some(), mask_last);
+            let px = match fills {
+                Some(fills) => Canvas::of_listed(rect, fills).layers.remove(0).px,
+                None => c.layers.remove(0).px,
+            };
+            assert!(same(&px, &direct.layers[0].px), "{mask_last}");
+        }
+    }
+
+    /// The values of a soft mask made a few rows at a time from its group painted alone, as its
+    /// paint or as its pixels, are those of painting the group on what the mask has behind it and
+    /// reading that.
+    #[test]
+    fn the_values_of_a_soft_mask_are_those_of_its_group_painted() {
+        // Small enough for one thread, and large enough for all of them.
+        for rect in [IRect { x0: -6, y0: 3, x1: 150, y1: 90 }, IRect { x0: 4, y0: -3, x1: 1300, y1: 577 }] {
+            let lim = IRect { x0: rect.x0 + 9, y0: rect.y0 + 4, x1: rect.x1 - 13, y1: rect.y1 - 7 };
+            let mask = veil(lim);
+            let mut raster = Raster::new();
+            let shaped = Clip::rect(lim).intersect(slanted(&mut raster, lim, 2.0));
+            let square = |v: f32| v * v;
+            let plain = |v: f32| v;
+            let cases: [(Option<[f32; 3]>, &Clip, &(dyn Fn(f32) -> f32 + Sync)); 4] =
+                [(Some([0.2, 0.5, 0.9]), &Clip::rect(lim), &plain), (Some([1.0, 1.0, 1.0]), &shaped, &square), (None, &Clip::rect(lim), &square), (None, &shaped, &plain)];
+            for (backdrop, clip, apply) in cases {
+                // The way of a canvas: the backdrop, the group on it, and the values read from that.
+                let mut c = Canvas::transparent(rect);
+                if let Some(b) = backdrop {
+                    for p in c.layers[0].px.chunks_exact_mut(4) {
+                        p.copy_from_slice(&[b[0], b[1], b[2], 1.0]);
+                    }
+                }
+                c.push_group(lim, true, false, false);
+                veiled(&mut c, lim, &mask, 6);
+                c.pop_group(clip, 1.0, Blend::Normal, None);
+                let want: Vec<f32> = c.layers[0]
+                    .px
+                    .chunks_exact(4)
+                    .map(|p| apply(if backdrop.is_some() { 0.3 * p[0] + 0.59 * p[1] + 0.11 * p[2] } else { p[3] }.clamp(0.0, 1.0)))
+                    .collect();
+                assert!(want.iter().any(|&v| v > 0.3) && want.iter().any(|&v| v < 0.2));
+                // The group alone, as its pixels.
+                let mut alone = Canvas::transparent(rect);
+                veiled(&mut alone, lim, &mask, 6);
+                let through = alone.resolve_clip(clip, lim);
+                assert_eq!(through.is_some(), !clip.is_rect());
+                let got = mask_values(rect, lim, &Alone::Painted(&alone.layers[0]), through.as_deref(), backdrop, apply);
+                assert!(same(&got, &want), "painted {rect:?} {backdrop:?}");
+                // And as the paint it is of.
+                let mut alone = Canvas::listing(rect);
+                veiled(&mut alone, lim, &mask, 6);
+                let fills = alone.take_listed().expect("put off");
+                let got = mask_values(rect, lim, &Alone::Waits(&fills), through.as_deref(), backdrop, apply);
+                assert!(same(&got, &want), "waiting {rect:?} {backdrop:?}");
+                // A group that reaches nothing leaves what was behind.
+                let got = mask_values(rect, IRect::EMPTY, &Alone::Waits(&[]), None, backdrop, apply);
+                let behind = apply(backdrop.map_or(0.0, |b| (0.3 * b[0] + 0.59 * b[1] + 0.11 * b[2]).clamp(0.0, 1.0)));
+                assert!(got.len() == want.len() && got.iter().all(|v| v.to_bits() == behind.to_bits()));
+            }
+        }
     }
 
     /// A fill with a colour for each pixel is the same whether the threads share its rows or one

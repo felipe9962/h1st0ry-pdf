@@ -1,18 +1,21 @@
 //! Images. The samples come from h1-image already averaged over the pixels they cover; here they are
 //! placed on the page: upright ones pixel by pixel, the rest through a texture.
 
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use h1_core::geom::{IRect, Matrix, Rect};
 use h1_core::object::{Dict, Object, Stream};
 use h1_core::path::Path;
 use h1_core::raster::FillRule;
-use h1_image::Image;
+use h1_image::{Image, Rows, Straight};
 
 use super::Interp;
 use crate::canvas::{Paint, Shader, Source};
 use crate::content::ContentLexer;
-use crate::tex::{LayerShader, Tex};
+use crate::tape::BAND_VALUES;
+use crate::tex::{LayerShader, OPAQUE, Tex};
 
 /// Images remembered between uses.
 const MAX_IMAGES: usize = 4096;
@@ -86,6 +89,122 @@ impl Shader for TexView {
                 o.fill(0.0);
             }
         }
+    }
+}
+
+/// An image whose rows run along those of the device, drawn from its samples as its rows are asked
+/// for, a few at a time: its pixels are never all held, and they are those of a [`LayerShader`] made
+/// of the whole of it.
+struct ImageRows {
+    rect: IRect,
+    rows: Rows,
+    /// What tells it from every other there has been.
+    id: u64,
+    /// As that of a [`LayerShader`].
+    solid: OnceLock<IRect>,
+}
+
+/// The rows of an image that a thread made last: those of the band that it is painting.
+#[derive(Default)]
+struct Kept {
+    /// Whose they are; nobody's at zero.
+    id: u64,
+    y0: i32,
+    y1: i32,
+    px: Vec<f32>,
+}
+
+thread_local! {
+    static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
+}
+
+/// Images drawn by rows so far.
+static DRAWN: AtomicU64 = AtomicU64::new(0);
+
+impl ImageRows {
+    fn new(rect: IRect, rows: Rows) -> ImageRows {
+        ImageRows { rect, rows, id: DRAWN.fetch_add(1, Ordering::Relaxed) + 1, solid: OnceLock::new() }
+    }
+
+    /// The part of `rect` left when the rows and columns at its edges that let something be seen
+    /// through them are taken away.
+    fn solid(&self) -> IRect {
+        *self.solid.get_or_init(|| {
+            let r = self.rect;
+            let (across, down) = self.rows.covers();
+            let (w, h) = (across.len(), down.len());
+            if w == 0 || h == 0 {
+                return IRect::EMPTY;
+            }
+            let hides = |x: usize, y: usize| (across[x] * down[y]) as f32 >= OPAQUE;
+            let (mx, my) = (w / 2, h / 2);
+            let (Some(x0), Some(y0)) = ((0..w).find(|&x| hides(x, my)), (0..h).find(|&y| hides(mx, y))) else {
+                return IRect::EMPTY;
+            };
+            let x1 = (x0..w).rev().find(|&x| hides(x, my)).map_or(x0, |x| x + 1);
+            let y1 = (y0..h).rev().find(|&y| hides(mx, y)).map_or(y0, |y| y + 1);
+            // The opacity of a pixel is that of its column times that of its row: where the least
+            // of the ones and the least of the others make a pixel that hides, every pixel does.
+            let least = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min);
+            if ((least(&across[x0..x1]) * least(&down[y0..y1])) as f32) < OPAQUE {
+                return IRect::EMPTY;
+            }
+            IRect { x0: r.x0 + x0 as i32, y0: r.y0 + y0 as i32, x1: r.x0 + x1 as i32, y1: r.y0 + y1 as i32 }
+        })
+    }
+}
+
+impl Shader for ImageRows {
+    fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
+        let (id, bytes) = self.rows.held();
+        note(id, bytes);
+    }
+
+    fn hides(&self, r: IRect) -> bool {
+        let s = self.solid();
+        !r.is_empty() && r.x0 >= s.x0 && r.y0 >= s.y0 && r.x1 <= s.x1 && r.y1 <= s.y1
+    }
+
+    fn light(&self) -> bool {
+        true
+    }
+
+    fn show(&self, y: i32, x0: i32, n: usize, until: i32, with: &mut dyn FnMut(&[f32])) -> bool {
+        let r = &self.rect;
+        if y < r.y0 || y >= r.y1 || x0 < r.x0 || n > (r.x1 - x0).max(0) as usize {
+            return false;
+        }
+        let w = r.width() as usize;
+        KEPT.with(|k| {
+            let k = &mut *k.borrow_mut();
+            if k.id != self.id || y < k.y0 || y >= k.y1 {
+                // The rows that are to be asked for, and no more of them than a band of the tape has.
+                let most = (BAND_VALUES as usize / (4 * w)).max(1) as i32;
+                let end = until.min(r.y1).min(y.saturating_add(most)).max(y + 1);
+                k.id = 0;
+                k.px.resize((end - y) as usize * w * 4, 0.0);
+                self.rows.draw((y - r.y0) as usize..(end - r.y0) as usize, &mut k.px);
+                (k.id, k.y0, k.y1) = (self.id, y, end);
+            }
+            let at = ((y - k.y0) as usize * w + (x0 - r.x0) as usize) * 4;
+            with(&k.px[at..at + n * 4]);
+        });
+        true
+    }
+
+    fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
+        let r = &self.rect;
+        let n = out.len() / 4;
+        let (a, b) = (x0.max(r.x0), x0.saturating_add(n as i32).min(r.x1));
+        if y < r.y0 || y >= r.y1 || a >= b {
+            out.fill(0.0);
+            return;
+        }
+        let (from, to) = ((a - x0) as usize * 4, (b - x0) as usize * 4);
+        out[..from].fill(0.0);
+        out[to..].fill(0.0);
+        let mid = &mut out[from..to];
+        self.show(y, a, (b - a) as usize, i32::MAX, &mut |src| mid.copy_from_slice(src));
     }
 }
 
@@ -175,6 +294,7 @@ impl Interp<'_> {
     }
 
     fn paint_image(&mut self, img: &Image) {
+        let _p = h1_core::prof!("image");
         self.clock();
         if img.width == 0 || img.height == 0 {
             return;
@@ -198,7 +318,7 @@ impl Interp<'_> {
         if across || turned {
             if let Some(sh) = self.image_upright(img, &m, region, turned) {
                 let clip = self.t.gs.clip.intersect_rect(region);
-                self.image_ink(img, Arc::new(sh), |me, p| me.t.canvas.fill_clip(&clip, p));
+                self.image_ink(img, sh, |me, p| me.t.canvas.fill_clip(&clip, p));
             }
         } else if let Some(sh) = self.image_view(img, &m, region) {
             let mut edge = Path::new();
@@ -261,7 +381,7 @@ impl Interp<'_> {
 
     /// An image whose rows run along the rows of the device, or along its columns (`turned`): every
     /// pixel of `region` gets the exact mean of what it covers.
-    fn image_upright(&mut self, img: &Image, m: &Matrix, region: IRect, turned: bool) -> Option<LayerShader> {
+    fn image_upright(&mut self, img: &Image, m: &Matrix, region: IRect, turned: bool) -> Option<Arc<dyn Shader>> {
         // Device x and y each depend on one image axis: `k` pixels a sample, from `o`.
         let (kx, ky) = if turned { (m.c, m.b) } else { (m.a, m.d) };
         let span = |k: f64, o: f64, lo: i32, hi: i32| {
@@ -273,7 +393,12 @@ impl Interp<'_> {
         let (w, h) = (region.width() as u32, region.height() as u32);
         let fill = self.t.gs.fill.rgb;
         let (src, pw, ph) = if turned { ([ya, xa, yb, xb], h, w) } else { ([xa, ya, xb, yb], w, h) };
-        let pm = img.render(self.doc, src, pw, ph, fill, self.deadline)?;
+        // The pixels of one that stands as its samples lie need not be put in another order.
+        let by_rows = !turned && kx > 0.0 && ky > 0.0;
+        let pm = match img.render_straight(self.doc, src, pw, ph, fill, by_rows, self.deadline)? {
+            Straight::Rows(rows) => return Some(Arc::new(ImageRows::new(region, rows))),
+            Straight::Pixels(pm) => pm,
+        };
         let (w, h, pw, ph) = (w as usize, h as usize, pw as usize, ph as usize);
         let mut data = pm.data;
         if turned || kx < 0.0 || ky < 0.0 {
@@ -289,7 +414,7 @@ impl Interp<'_> {
             data = out;
         }
         let _ = ph;
-        Some(LayerShader::from_premul(region, data))
+        Some(Arc::new(LayerShader::new(region, data)))
     }
 
     /// An image at any angle: the part of it that shows, as a texture at about the resolution of the

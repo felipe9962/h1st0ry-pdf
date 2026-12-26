@@ -5,12 +5,14 @@
 use std::sync::{Arc, OnceLock};
 
 use h1_core::geom::{IRect, Matrix};
+use h1_core::sys::{SharedMut, pool};
 
 use crate::canvas::Shader;
+use crate::tape::{BAND_VALUES, PARTS_WORTH};
 
 /// The least alpha taken for opaque: sums of parts that make a whole fall short of it by their
 /// rounding, and no further.
-const OPAQUE: f32 = 1.0 - 1e-5;
+pub(crate) const OPAQUE: f32 = 1.0 - 1e-5;
 
 /// A premultiplied RGBA texture stored as a summed-area table, so the mean
 /// over any axis-aligned box costs the same whatever its size. That is what
@@ -350,17 +352,20 @@ pub struct LayerShader {
 impl LayerShader {
     /// From premultiplied pixels.
     pub fn from_premul(rect: IRect, mut px: Vec<f32>) -> LayerShader {
-        for p in px.chunks_exact_mut(4) {
-            let a = p[3];
-            if a > 1e-6 {
-                let k = 1.0 / a;
-                p[0] = (p[0] * k).min(1.0);
-                p[1] = (p[1] * k).min(1.0);
-                p[2] = (p[2] * k).min(1.0);
-                p[3] = a.min(1.0);
-            } else {
-                p.fill(0.0);
-            }
+        // Whole pixels to a part, and no pixel asks anything of another.
+        let part = BAND_VALUES as usize;
+        let parts = px.len().div_ceil(part);
+        if parts < PARTS_WORTH {
+            h1_core::simd::unpremultiply(&mut px);
+        } else {
+            let shared = SharedMut::new(&mut px[..]);
+            pool().run(parts, |i| {
+                // SAFETY: the parts are disjoint ranges of the pixels.
+                let all = unsafe { shared.get() };
+                let a = i * part;
+                let b = (a + part).min(all.len());
+                h1_core::simd::unpremultiply(&mut all[a..b]);
+            });
         }
         LayerShader::new(rect, px)
     }
@@ -403,6 +408,21 @@ impl Shader for LayerShader {
     fn hides(&self, r: IRect) -> bool {
         let s = self.solid();
         !r.is_empty() && r.x0 >= s.x0 && r.y0 >= s.y0 && r.x1 <= s.x1 && r.y1 <= s.y1
+    }
+
+    fn show(&self, y: i32, x0: i32, n: usize, _until: i32, with: &mut dyn FnMut(&[f32])) -> bool {
+        let r = &self.rect;
+        if y < r.y0 || y >= r.y1 || x0 < r.x0 || n > (r.x1 - x0).max(0) as usize {
+            return false;
+        }
+        let at = ((y - r.y0) as usize * r.width() as usize + (x0 - r.x0) as usize) * 4;
+        match self.data.get(at..at + n * 4) {
+            Some(row) => {
+                with(row);
+                true
+            }
+            None => false,
+        }
     }
 
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {

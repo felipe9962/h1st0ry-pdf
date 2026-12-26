@@ -25,6 +25,9 @@ pub(super) const SSAA_MAX_W: usize = 4096;
 /// Active-chain threshold above which a crossing region switches from exact-x sorting (`O(N log N)`)
 /// to the tiled subpixel winding buffer with exact signed-area control variate.
 pub(super) const SSAA_MIN_CHAINS: usize = 5120;
+/// A group that has gathered more chains than this that start or end inside the row takes the rest
+/// of the row.
+const INNER_MOST: u32 = 64;
 /// Total chain count above which dense shapes switch directly to the tiled subpixel winding buffer.
 pub(super) const SSAA_HUGE_SHAPE: usize = 65536;
 /// Rows processed per dense chunk (keeps fixed-point active edges and tile buffers in L2 cache).
@@ -56,6 +59,12 @@ impl Heights {
     pub(super) fn new(strips: usize) -> Heights {
         let most = if strips <= FEW_STRIPS { 2 * FEW_STRIPS } else { MAX_HEIGHTS };
         Heights { n: 0, most, y: [0.0; 2 * FEW_STRIPS] }
+    }
+
+    /// Starts again, for so many chains.
+    fn restart(&mut self, strips: usize) {
+        self.n = 0;
+        self.most = if strips <= FEW_STRIPS { 2 * FEW_STRIPS } else { MAX_HEIGHTS };
     }
 
     /// Takes a chain end, if it lies inside the row `y..yn`. False once there are too many.
@@ -118,39 +127,139 @@ pub(super) struct DenseScratch {
     cov: Vec<f32>,
 }
 
-/// Paints the row from [`Scratch::strips`], which holds the chains in their original order. The row
-/// is cut at the heights where a chain starts or ends, and bands whose chains cross are halved a
-/// few times; rows of many chains with ends at very many heights are sampled on uniform bands.
-pub(super) fn bands(cx: &Ctx, ws: &mut Scratch, y: f64) {
-    let yn = y + 1.0;
-    let mut heights = Heights::new(ws.strips.len());
-    if cx.bands != 0 || !ws.strips.iter().all(|s| heights.add(s.top, y, yn) && heights.add(s.bot, y, yn)) {
-        let nb = if cx.bands != 0 { cx.bands } else { dense_bands(ws.strips.len()) };
-        let h = 1.0 / nb as f64;
-        for sb in 0..nb {
-            let ya = y + sb as f64 * h;
-            let yb = if sb + 1 == nb { yn } else { y + (sb + 1) as f64 * h };
-            band(cx, ws, ya, yb, 0, true);
+/// Where the part of a chain between the heights `ya` and `yb` lies from left to right. `v` holds
+/// its points from the last one at or above `ya` on.
+#[inline]
+fn extent(v: &[[f64; 2]], ya: f64, yb: f64) -> [f64; 2] {
+    let x = if v[0][1] < ya { x_at(v[0], v[1], ya) } else { v[0][0] };
+    let (mut lo, mut hi) = (x, x);
+    for w in v.windows(2) {
+        let (p, q) = (w[0], w[1]);
+        let x = if q[1] > yb { x_at(p, q, yb) } else { q[0] };
+        lo = lesser(lo, x);
+        hi = greater(hi, x);
+        if q[1] >= yb {
+            break;
         }
-    } else {
-        // How often a band whose chains cross may be halved.
-        let levels = match ws.strips.len() {
-            0..=64 => 3,
-            65..=4096 => 2,
-            4097..=65536 => 1,
-            _ => 0,
-        };
-        // Between two of these heights the set of chains is constant and the sweep is exact (as
-        // long as they do not cross).
-        let mut ya = y;
-        for &e in &heights.y[..heights.n] {
-            if e - ya > 1e-9 {
-                band(cx, ws, ya, e, levels, false);
-                ya = e;
+    }
+    [lo, hi]
+}
+
+/// Counts that the winding number changes by `d` from the height `h` on. Changes that undo each
+/// other leave nothing behind.
+#[inline]
+fn step(steps: &mut Vec<(f64, i32)>, h: f64, d: i32) {
+    match steps.iter().position(|s| s.0 == h) {
+        Some(i) => {
+            steps[i].1 += d;
+            if steps[i].1 == 0 {
+                steps.swap_remove(i);
             }
         }
-        if yn > ya {
-            band(cx, ws, ya, yn, levels, false);
+        None => steps.push((h, d)),
+    }
+}
+
+/// Paints the row from [`Scratch::strips`], which holds the chains in their original order.
+///
+/// The chains are taken in groups, from left to right by where each starts: one ends where
+/// everything so far lies to the left of all the rest and, at every height of the row, leaves the
+/// winding number as it found it. What such a group covers is then its own business, and so is
+/// how it has to be cut. A group is cut at the
+/// heights where one of its chains starts or ends, and where chains cross inside one of those
+/// bands they are swept again in each half of it, a few times; groups of many chains with ends
+/// at very many heights are sampled on uniform bands. A caller that asks for bands gets them, for
+/// the whole row.
+pub(super) fn bands(cx: &Ctx, ws: &mut Scratch, y: f64) {
+    let yn = y + 1.0;
+    let n = ws.strips.len();
+    let mut heights = Heights::new(n);
+    if cx.bands != 0 {
+        std::mem::swap(&mut ws.strips, &mut ws.part);
+        uniform(cx, ws, y, 0, n, cx.bands);
+        std::mem::swap(&mut ws.strips, &mut ws.part);
+    } else {
+        let (cx0, wf) = (cx.clip.x0 as f64, cx.clip.width() as f64);
+        let Scratch { strips, verts, part, isles, spans, lows, group_of, bounds, steps, keys_tmp, .. } = ws;
+        // From left to right, by where each starts.
+        isles.clear();
+        spans.clear();
+        for (i, s) in strips.iter().enumerate() {
+            let span = extent(&verts[s.v0 as usize..s.v1 as usize], y, yn);
+            let k = (((span[0] - cx0).clamp(-1.0, wf + 1.0) + 1.0) * cx.scale) as u64;
+            isles.push(k << 32 | i as u64);
+            spans.push(span);
+        }
+        sort_keys(isles, keys_tmp);
+        lows.clear();
+        lows.resize(n, 0.0);
+        let mut low = f64::INFINITY;
+        for (k, l) in isles.iter().zip(lows.iter_mut()).rev() {
+            low = lesser(low, spans[*k as u32 as usize][0]);
+            *l = low;
+        }
+        group_of.clear();
+        group_of.resize(n, 0);
+        bounds.clear();
+        steps.clear();
+        // Of the group being gathered: its chains, how many of them start or end inside the row
+        // and what those that come from above it add to the winding number. And how far right
+        // everything so far reaches, and where the chain before this one starts.
+        let (mut size, mut inner, mut above) = (0u32, 0u32, 0i32);
+        let mut reach = f64::NEG_INFINITY;
+        let mut last = u64::MAX;
+        for (&k, &low) in isles.iter().zip(lows.iter()) {
+            let i = k as u32 as usize;
+            // Chains that start at the same place stay together: the order they came in must not
+            // show.
+            let fresh = k >> 32 != last;
+            last = k >> 32;
+            if fresh && size > 0 && reach <= low && above == 0 && steps.is_empty() && inner <= INNER_MOST {
+                bounds.push(size);
+                size = 0;
+                inner = 0;
+            }
+            let s = &strips[i];
+            group_of[i] = bounds.len() as u32;
+            size += 1;
+            reach = greater(reach, spans[i][1]);
+            if inner <= INNER_MOST {
+                let d = 1 - 2 * (s.id & 1) as i32;
+                if s.top > y {
+                    step(steps, s.top, d);
+                } else {
+                    above += d;
+                }
+                if s.bot < yn {
+                    step(steps, s.bot, -d);
+                }
+                inner += (s.top > y || s.bot < yn) as u32;
+            }
+        }
+        bounds.push(size);
+        if bounds.len() == 1 {
+            std::mem::swap(&mut ws.strips, &mut ws.part);
+            group(cx, ws, &mut heights, y, 0, n);
+            std::mem::swap(&mut ws.strips, &mut ws.part);
+        } else {
+            // Every group together, its chains in the order they came in.
+            let mut at = 0;
+            for b in bounds.iter_mut() {
+                at += std::mem::replace(b, at);
+            }
+            part.clear();
+            part.resize(n, strips[0]);
+            for (s, &g) in strips.iter().zip(group_of.iter()) {
+                let to = &mut bounds[g as usize];
+                part[*to as usize] = *s;
+                *to += 1;
+            }
+            let mut a = 0;
+            for g in 0..ws.bounds.len() {
+                let b = ws.bounds[g] as usize;
+                group(cx, ws, &mut heights, y, a, b);
+                a = b;
+            }
         }
     }
     // Turn the accumulated row into runs.
@@ -1852,97 +1961,193 @@ pub(super) fn accum_subrow_i32_scalar<const SX: usize>(
     wind
 }
 
-fn band(cx: &Ctx, ws: &mut Scratch, ya: f64, yb: f64, levels: u32, renorm: bool) {
+/// Paints the chains `a..b` of [`Scratch::part`], on which nothing else in the row bears.
+fn group(cx: &Ctx, ws: &mut Scratch, heights: &mut Heights, y: f64, a: usize, b: usize) {
+    let yn = y + 1.0;
+    heights.restart(b - a);
+    if !ws.part[a..b].iter().all(|s| heights.add(s.top, y, yn) && heights.add(s.bot, y, yn)) {
+        uniform(cx, ws, y, a, b, dense_bands(b - a));
+        return;
+    }
+    // How often chains that cross inside a band may be swept again in its halves.
+    let levels = match b - a {
+        0..=64 => 3,
+        65..=4096 => 2,
+        4097..=65536 => 1,
+        _ => 0,
+    };
+    // Between two of these heights the set of chains is constant and the sweep is exact (as
+    // long as they do not cross).
+    let mut ya = y;
+    for &e in &heights.y[..heights.n] {
+        if e - ya > 1e-9 {
+            band(cx, ws, a, b, ya, e, levels, false);
+            ya = e;
+        }
+    }
+    if yn > ya {
+        band(cx, ws, a, b, ya, yn, levels, false);
+    }
+}
+
+/// Samples the chains `a..b` of [`Scratch::part`] on `nb` bands of the same height.
+fn uniform(cx: &Ctx, ws: &mut Scratch, y: f64, a: usize, b: usize, nb: u32) {
+    let h = 1.0 / nb as f64;
+    for sb in 0..nb {
+        let ya = y + sb as f64 * h;
+        let yb = if sb + 1 == nb { y + 1.0 } else { y + (sb + 1) as f64 * h };
+        band(cx, ws, a, b, ya, yb, 0, true);
+    }
+}
+
+/// Sort key of the chain `i` of `strips` in the band `ya..yb`: its mean x there, then its position
+/// and its direction. With `check`, where it is at both ends of the band is noted too.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn key_of(cx: &Ctx, strips: &mut [Strip], verts: &[[f64; 2]], xt: &mut [f64], xb: &mut [f64], i: usize, ya: f64, yb: f64, check: bool) -> u64 {
     let cx0 = cx.clip.x0 as f64;
     let wf = cx.clip.width() as f64;
-    let ym = 0.5 * (ya + yb);
-    let check = levels > 0 && yb - ya > 1e-6;
-    let Scratch { keys, strips, verts, xt, xb, .. } = ws;
-    if check {
-        xt.clear();
-        xt.resize(strips.len(), 0.0);
-        xb.clear();
-        xb.resize(strips.len(), 0.0);
+    let s = &mut strips[i];
+    while s.v0 + 2 < s.v1 && verts[s.v0 as usize + 1][1] <= ya {
+        s.v0 += 1;
     }
-    keys.clear();
-    for (i, s) in strips.iter_mut().enumerate() {
-        if s.top >= ym || s.bot <= ym {
-            continue;
-        }
-        while s.v0 + 2 < s.v1 && verts[s.v0 as usize + 1][1] <= ya {
-            s.v0 += 1;
-        }
-        let v = &verts[s.v0 as usize..s.v1 as usize];
-        let (first, last) = (v[0], v[v.len() - 1]);
-        let (t, b) = (greater(ya, s.top), lesser(yb, s.bot));
-        let mut j = 0;
-        let x = if v[1][1] >= b {
-            x_at(first, v[1], 0.5 * (t + b))
-        } else {
-            let mut sum = 0.0;
-            let mut xa = if first[1] < t { x_at(first, v[1], t) } else { first[0] };
-            let mut y = t;
-            loop {
-                let (p0, p1) = (v[j], v[j + 1]);
-                if p1[1] >= b {
-                    sum += (xa + x_at(p0, p1, b)) * (b - y);
-                    break;
-                }
-                sum += (xa + p1[0]) * (p1[1] - y);
-                xa = p1[0];
-                y = p1[1];
-                if j + 2 >= v.len() {
-                    break;
-                }
-                j += 1;
-            }
-            if b > t { 0.5 * sum / (b - t) } else { xa }
-        } - cx0;
-        let k = ((x.clamp(-1.0, wf + 1.0) + 1.0) * cx.scale) as u64;
-        keys.push((k << 32) | (i as u64) << 1 | (s.id & 1) as u64);
-        if check {
-            let at_t = if s.top >= ya { first[0] } else { x_at(first, v[1], ya) };
-            let at_b = if s.bot <= yb {
-                last[0]
-            } else {
-                while j + 2 < v.len() && v[j + 1][1] < yb {
-                    j += 1;
-                }
-                x_at(v[j], v[j + 1], yb)
-            };
-            xt[i] = (at_t - cx0).clamp(-1.0, wf + 1.0);
-            xb[i] = (at_b - cx0).clamp(-1.0, wf + 1.0);
-        }
-    }
-    sort_keys(&mut ws.keys, &mut ws.keys_tmp);
-    if check {
-        let eps = 2.0 / cx.scale;
-        let (mut pt, mut pb) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-        let mut crossing = false;
-        for &k in &ws.keys {
-            let i = (k as u32 >> 1) as usize;
-            let (t, b) = (ws.xt[i], ws.xb[i]);
-            if t < pt - eps || b < pb - eps {
-                crossing = true;
+    let v = &verts[s.v0 as usize..s.v1 as usize];
+    let (first, last) = (v[0], v[v.len() - 1]);
+    let (t, b) = (greater(ya, s.top), lesser(yb, s.bot));
+    let mut j = 0;
+    let x = if v[1][1] >= b {
+        x_at(first, v[1], 0.5 * (t + b))
+    } else {
+        let mut sum = 0.0;
+        let mut xa = if first[1] < t { x_at(first, v[1], t) } else { first[0] };
+        let mut y = t;
+        loop {
+            let (p0, p1) = (v[j], v[j + 1]);
+            if p1[1] >= b {
+                sum += (xa + x_at(p0, p1, b)) * (b - y);
                 break;
             }
-            pt = pt.max(t);
-            pb = pb.max(b);
+            sum += (xa + p1[0]) * (p1[1] - y);
+            xa = p1[0];
+            y = p1[1];
+            if j + 2 >= v.len() {
+                break;
+            }
+            j += 1;
         }
-        if crossing {
-            band(cx, ws, ya, ym, levels - 1, renorm);
-            band(cx, ws, ym, yb, levels - 1, renorm);
-            return;
-        }
+        if b > t { 0.5 * sum / (b - t) } else { xa }
+    } - cx0;
+    let k = ((x.clamp(-1.0, wf + 1.0) + 1.0) * cx.scale) as u64;
+    if check {
+        let at_t = if s.top >= ya { first[0] } else { x_at(first, v[1], ya) };
+        let at_b = if s.bot <= yb {
+            last[0]
+        } else {
+            while j + 2 < v.len() && v[j + 1][1] < yb {
+                j += 1;
+            }
+            x_at(v[j], v[j + 1], yb)
+        };
+        xt[i] = (at_t - cx0).clamp(-1.0, wf + 1.0);
+        xb[i] = (at_b - cx0).clamp(-1.0, wf + 1.0);
     }
-    let Scratch { keys, strips, verts, acc, touched, .. } = ws;
+    (k << 32) | (i as u64) << 1 | (s.id & 1) as u64
+}
+
+/// Adds the area to the right of a chain inside the band `ya..yb`, times `sign`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn lay(acc: &mut [f64], touched: &mut [u64], v: &[[f64; 2]], s: &Strip, cx0: f64, wf: f64, ya: f64, yb: f64, sign: f64, renorm: bool) {
     let mut line = |xa: f64, xb: f64, d: f64| {
         if let Some((a, b)) = acc_line(acc, wf, xa, xb, d) {
             mark(touched, a, b);
         }
     };
-    let mut wind = 0i32;
-    for &k in keys.iter() {
+    if renorm {
+        if s.top > ya {
+            let x = v[0][0] - cx0;
+            line(x, x, (s.top - ya) * sign);
+        }
+        if s.bot < yb {
+            let x = v[v.len() - 1][0] - cx0;
+            line(x, x, (yb - s.bot) * sign);
+        }
+    }
+    for p in v.windows(2) {
+        let (p0, p1) = (p[0], p[1]);
+        if p0[1] >= yb {
+            break;
+        }
+        if p1[1] > p0[1] && p1[1] > ya {
+            let (mut x0, mut y0, mut x1, mut y1) = (p0[0], p0[1], p1[0], p1[1]);
+            if y0 < ya {
+                x0 = x_at(p0, p1, ya);
+                y0 = ya;
+            }
+            if y1 > yb {
+                x1 = x_at(p0, p1, yb);
+                y1 = yb;
+            }
+            line(x0 - cx0, x1 - cx0, (y1 - y0) * sign);
+        }
+    }
+}
+
+/// Whether, taken in the order of `keys`, some chain lies to the left of one before it at an end
+/// of the band: they cross.
+#[inline]
+fn tangled(keys: &[u64], xt: &[f64], xb: &[f64], eps: f64) -> bool {
+    let (mut pt, mut pb) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &k in keys {
+        let i = (k as u32 >> 1) as usize;
+        let (t, b) = (xt[i], xb[i]);
+        if t < pt - eps || b < pb - eps {
+            return true;
+        }
+        pt = greater(pt, t);
+        pb = greater(pb, b);
+    }
+    false
+}
+
+/// Sweeps the chains `a..b` of [`Scratch::part`] in the band `ya..yb`.
+#[allow(clippy::too_many_arguments)]
+fn band(cx: &Ctx, ws: &mut Scratch, a: usize, b: usize, ya: f64, yb: f64, levels: u32, renorm: bool) {
+    let ym = 0.5 * (ya + yb);
+    let check = levels > 0 && yb - ya > 1e-6;
+    let Scratch { keys, part, verts, xt, xb, .. } = ws;
+    let strips = &mut part[a..b];
+    if check && xt.len() < strips.len() {
+        xt.resize(strips.len(), 0.0);
+        xb.resize(strips.len(), 0.0);
+    }
+    keys.clear();
+    for i in 0..strips.len() {
+        if strips[i].top < ym && strips[i].bot > ym {
+            keys.push(key_of(cx, strips, verts, xt, xb, i, ya, yb, check));
+        }
+    }
+    sweep(cx, ws, a, b, 0, ya, yb, levels, renorm, 0);
+}
+
+/// Sweeps, in the band `ya..yb`, the chains whose keys are `ws.keys[from..]`, to the left of which
+/// the winding number is `wind`. They are sorted by their mean x there and the winding number is
+/// tracked from left to right; the chains at which the fill rule flips bound the filled region and
+/// the area to their right is accumulated analytically.
+#[allow(clippy::too_many_arguments)]
+fn sweep(cx: &Ctx, ws: &mut Scratch, a: usize, b: usize, from: usize, ya: f64, yb: f64, levels: u32, renorm: bool, mut wind: i32) {
+    if from == 0 {
+        sort_keys(&mut ws.keys, &mut ws.keys_tmp);
+    } else {
+        sort_some(&mut ws.keys[from..]);
+    }
+    if levels > 0 && yb - ya > 1e-6 && tangled(&ws.keys[from..], &ws.xt, &ws.xb, 2.0 / cx.scale) {
+        return knots(cx, ws, a, b, from, ya, yb, levels, renorm, wind);
+    }
+    let (cx0, wf) = (cx.clip.x0 as f64, cx.clip.width() as f64);
+    let Scratch { keys, part, verts, acc, touched, .. } = ws;
+    let strips = &part[a..b];
+    for &k in keys[from..].iter() {
         let d = 1 - 2 * (k & 1) as i32;
         let (i0, i1) = (cx.inside(wind), cx.inside(wind + d));
         wind += d;
@@ -1950,36 +2155,106 @@ fn band(cx: &Ctx, ws: &mut Scratch, ya: f64, yb: f64, levels: u32, renorm: bool)
             continue;
         }
         let s = &strips[(k as u32 >> 1) as usize];
-        let v = &verts[s.v0 as usize..s.v1 as usize];
-        let sign = if i1 { 1.0 } else { -1.0 };
-        if renorm {
-            if s.top > ya {
-                let x = v[0][0] - cx0;
-                line(x, x, (s.top - ya) * sign);
+        lay(acc, touched, &verts[s.v0 as usize..s.v1 as usize], s, cx0, wf, ya, yb, if i1 { 1.0 } else { -1.0 }, renorm);
+    }
+}
+
+/// The top bit of a sort key, which the keys themselves leave free: set on the first chain of a lot.
+const LOT: u64 = 1 << 63;
+
+/// [`sweep`] for sorted chains some of which cross. They are taken in lots: one ends where
+/// everything so far lies, all along the band, to the left of all the rest. A lot whose chains
+/// cross is swept again in each half of the band; the others are swept as they are.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn knots(cx: &Ctx, ws: &mut Scratch, a: usize, b: usize, from: usize, ya: f64, yb: f64, levels: u32, renorm: bool, mut wind: i32) {
+    let (cx0, wf) = (cx.clip.x0 as f64, cx.clip.width() as f64);
+    let eps = 2.0 / cx.scale;
+    let end = ws.keys.len();
+    {
+        let Scratch { keys, part, verts, hull, lows, .. } = ws;
+        let strips = &part[a..b];
+        if hull.len() < strips.len() {
+            hull.resize(strips.len(), [0.0; 2]);
+        }
+        lows.clear();
+        lows.resize(end - from, 0.0);
+        let mut low = f64::INFINITY;
+        for (k, l) in keys[from..].iter().zip(lows.iter_mut()).rev() {
+            let i = (*k as u32 >> 1) as usize;
+            let s = &strips[i];
+            hull[i] = extent(&verts[s.v0 as usize..s.v1 as usize], greater(ya, s.top), yb);
+            low = lesser(low, hull[i][0]);
+            *l = low;
+        }
+        let mut reach = f64::NEG_INFINITY;
+        let mut last = u64::MAX;
+        for (k, &low) in keys[from..].iter_mut().zip(lows.iter()) {
+            // Chains at the same place in the order stay together.
+            let x = *k >> 32;
+            if x != last && reach <= low {
+                *k |= LOT;
             }
-            if s.bot < yb {
-                let x = v[v.len() - 1][0] - cx0;
-                line(x, x, (yb - s.bot) * sign);
+            last = x;
+            reach = greater(reach, hull[(*k as u32 >> 1) as usize][1]);
+        }
+    }
+    let ym = 0.5 * (ya + yb);
+    let mut p = from;
+    while p < end {
+        let mut q = p + 1;
+        while q < end && ws.keys[q] & LOT == 0 {
+            q += 1;
+        }
+        if q > p + 1 && tangled(&ws.keys[p..q], &ws.xt, &ws.xb, eps) {
+            for (ta, tb) in [(ya, ym), (ym, yb)] {
+                let tm = 0.5 * (ta + tb);
+                let check = levels > 1 && tb - ta > 1e-6;
+                let Scratch { keys, part, verts, xt, xb, .. } = ws;
+                let strips = &mut part[a..b];
+                for j in p..q {
+                    let i = (keys[j] as u32 >> 1) as usize;
+                    if strips[i].top < tm && strips[i].bot > tm {
+                        let key = key_of(cx, strips, verts, xt, xb, i, ta, tb, check);
+                        keys.push(key);
+                    }
+                }
+                sweep(cx, ws, a, b, end, ta, tb, levels - 1, renorm, wind);
+                ws.keys.truncate(end);
+            }
+            for j in p..q {
+                wind += 1 - 2 * (ws.keys[j] & 1) as i32;
+            }
+        } else {
+            let Scratch { keys, part, verts, acc, touched, .. } = ws;
+            let strips = &part[a..b];
+            for &k in keys[p..q].iter() {
+                let d = 1 - 2 * (k & 1) as i32;
+                let (i0, i1) = (cx.inside(wind), cx.inside(wind + d));
+                wind += d;
+                if i0 != i1 {
+                    let s = &strips[(k as u32 >> 1) as usize];
+                    lay(acc, touched, &verts[s.v0 as usize..s.v1 as usize], s, cx0, wf, ya, yb, if i1 { 1.0 } else { -1.0 }, renorm);
+                }
             }
         }
-        for p in v.windows(2) {
-            let (p0, p1) = (p[0], p[1]);
-            if p0[1] >= yb {
-                break;
-            }
-            if p1[1] > p0[1] && p1[1] > ya {
-                let (mut x0, mut y0, mut x1, mut y1) = (p0[0], p0[1], p1[0], p1[1]);
-                if y0 < ya {
-                    x0 = x_at(p0, p1, ya);
-                    y0 = ya;
-                }
-                if y1 > yb {
-                    x1 = x_at(p0, p1, yb);
-                    y1 = yb;
-                }
-                line(x0 - cx0, x1 - cx0, (y1 - y0) * sign);
-            }
+        p = q;
+    }
+}
+
+/// Sorts the keys of a few chains.
+fn sort_some(keys: &mut [u64]) {
+    if keys.len() > 24 {
+        return keys.sort_unstable();
+    }
+    for i in 1..keys.len() {
+        let k = keys[i];
+        let mut j = i;
+        while j > 0 && keys[j - 1] > k {
+            keys[j] = keys[j - 1];
+            j -= 1;
         }
+        keys[j] = k;
     }
 }
 

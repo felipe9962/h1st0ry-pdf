@@ -125,6 +125,23 @@ pub struct Scratch {
     /// The cuts from left to right.
     pub(super) order: Vec<u32>,
     pub(super) strips: Vec<Strip>,
+    /// The strips again, those of each group together and in their order.
+    pub(super) part: Vec<Strip>,
+    /// Where every strip starts in the row and its position, from left to right.
+    pub(super) isles: Vec<u64>,
+    /// Left and right ends of every strip in the row.
+    pub(super) spans: Vec<[f64; 2]>,
+    /// How far left the chains from each one on reach, in the order they are being taken.
+    pub(super) lows: Vec<f64>,
+    /// The group of every strip.
+    pub(super) group_of: Vec<u32>,
+    /// Where the strips of every group end in `part`.
+    pub(super) bounds: Vec<u32>,
+    /// What the chains of the group being gathered add to the winding number, by the height
+    /// inside the row from which they do.
+    pub(super) steps: Vec<(f64, i32)>,
+    /// Left and right ends of every strip of the group in the band being cut again.
+    pub(super) hull: Vec<[f64; 2]>,
     /// Points of the strips.
     pub(super) verts: Vec<[f64; 2]>,
     pub(super) keys: Vec<u64>,

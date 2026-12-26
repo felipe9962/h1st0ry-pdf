@@ -107,6 +107,7 @@ impl Renderer {
         if side == 0 || side > MAX_SIDE {
             return Err(Error::new("image side out of range"));
         }
+        let _p = h1_core::prof!("page");
         crate::clip::new_page();
         let page = self.doc.page(index)?;
         let mut bx = page.crop_box.intersect(&page.media_box);

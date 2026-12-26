@@ -61,6 +61,9 @@ const PARTS: usize = 4;
 const UNIT_RESOURCES: usize = 4096;
 /// What follows where a line begins, if it is all there is to stroke.
 const DOT: [u32; 2] = [op::LINE as u32 | 2 << 8 | NUMERIC, op::STROKE as u32 | NUMERIC];
+/// The same for a point that is closed and stroked, written in its two ways.
+const SPOT: [u32; 2] = [op::CLOSE as u32 | NUMERIC, op::STROKE as u32 | NUMERIC];
+const SPOT_SHORT: [u32; 1] = [op::CLOSE_STROKE as u32 | NUMERIC];
 
 /// The content of a page on its way in.
 #[derive(Default)]
@@ -1360,6 +1363,16 @@ impl Interp<'_> {
                         {
                             oi += DOT.len();
                             vi += 2;
+                            continue;
+                        }
+                        if n == 2
+                            && let Some(spot) = [&SPOT[..], &SPOT_SHORT[..]].into_iter().find(|s| ops[oi..].starts_with(s))
+                            && self.t.path.is_empty()
+                            && self.t.pending_clip.is_none()
+                            && self.lazy.is_empty()
+                            && self.stroke_dot(Point::new(f(a[0]), f(a[1])), Point::new(f(a[0]), f(a[1])))
+                        {
+                            oi += spot.len();
                             continue;
                         }
                         self.t.path.move_to(f(a[n - 2]), f(a[n - 1]));

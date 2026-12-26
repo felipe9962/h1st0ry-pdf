@@ -1327,3 +1327,55 @@ fn jbig2() {
         }
     }
 }
+
+/// An image kept to draw its pixels as they are asked for gives, whichever rows are asked for and
+/// however many at a time, those of all its pixels drawn at once, value for value; and the opacity
+/// of each is that of its column times that of its row.
+#[test]
+fn rows_drawn_as_they_are_asked_for() {
+    let mut rng = Rng(0x0715);
+    let fill = [0.2, 0.4, 0.9];
+    let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let mut kept = 0;
+    for case in 0..120 {
+        let (iw, ih) = (1 + rng.below(12), 1 + rng.below(12));
+        let (nc, cs) = [(1, "DeviceGray"), (3, "DeviceRGB")][rng.below(2)];
+        let doc = document(&[(format!("/Width {iw}/Height {ih}/BitsPerComponent 8/ColorSpace/{cs}"), rng.bytes(iw * ih * nc))]);
+        let img = load(&doc, 0).unwrap();
+        // Larger and smaller than the image, and across its borders.
+        let (w, h) = (1 + rng.below(iw * 9), 1 + rng.below(ih * 9));
+        let src = rng.rect(iw, ih);
+        let what = format!("{case}: {iw}x{ih} {src:?} {w}x{h}");
+        let Some(Straight::Pixels(whole)) = img.render_straight(&doc, src, w as u32, h as u32, fill, false, None) else { panic!("{what}") };
+        let rows = match img.render_straight(&doc, src, w as u32, h as u32, fill, true, None) {
+            Some(Straight::Rows(rows)) => rows,
+            Some(Straight::Pixels(p)) => {
+                assert!(same(&p.data, &whole.data), "{what}");
+                continue;
+            }
+            None => panic!("{what}"),
+        };
+        kept += 1;
+        assert_eq!(rows.size(), (w, h), "{what}");
+        assert!(iw * ih * nc < w * h * 16, "{what}");
+        let draw = |a: usize, b: usize| {
+            let mut out = vec![7.0f32; (b - a) * w * 4];
+            rows.draw(a..b, &mut out);
+            assert!(same(&out, &whole.data[a * w * 4..b * w * 4]), "{what}: rows {a}..{b}");
+        };
+        draw(0, h);
+        for y in (0..h).rev() {
+            draw(y, y + 1);
+        }
+        for _ in 0..8 {
+            let a = rng.below(h);
+            draw(a, a + 1 + rng.below(h - a));
+        }
+        let (across, down) = rows.covers();
+        assert_eq!((across.len(), down.len()), (w, h), "{what}");
+        for (i, p) in whole.data.chunks_exact(4).enumerate() {
+            assert_eq!(((across[i % w] * down[i / w]) as f32).to_bits(), p[3].to_bits(), "{what}: pixel {i}");
+        }
+    }
+    assert!(kept > 40, "{kept}");
+}

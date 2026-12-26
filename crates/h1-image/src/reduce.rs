@@ -58,7 +58,11 @@ impl Axis {
                 let last = v1.ceil().min(end as f64);
                 let n = (last - first) as u32;
                 let s = if n == 1 {
-                    Span { i: first as u32, n, w0: v1 - v0, w1: 0.0 }
+                    // A cell inside one sample, and wholly on the image, takes of it what a cell
+                    // measures: all of them the same, as they are, and not each what is left of
+                    // taking one of its edges from the other.
+                    let whole = e0 >= 0.0 && e1 <= extent;
+                    Span { i: first as u32, n, w0: if whole { step } else { v1 - v0 }, w1: 0.0 }
                 } else {
                     Span { i: first as u32, n, w0: first + 1.0 - v0, w1: v1 - (last - 1.0) }
                 };
@@ -196,6 +200,8 @@ pub struct Partial {
     /// The last row of the image that it needs has been added, and so has the first.
     pub first: bool,
     pub last: bool,
+    /// Output rows after `j` that are this one over again: made of the same, in the same measure.
+    pub again: usize,
 }
 
 /// Adds up rows given in order, and hands over the output rows as they are completed.
@@ -243,7 +249,7 @@ impl<'g> Reducer<'g> {
         while self.j < self.end {
             let s = self.g.y.spans[self.j];
             if s.i + s.n <= y {
-                self.close(false, emit);
+                self.close(false, 0, emit);
                 continue;
             }
             if s.i > y {
@@ -278,8 +284,19 @@ impl<'g> Reducer<'g> {
             if k + 1 < s.n {
                 break;
             }
-            self.close(true, emit);
+            // An image enlarged has rows of pixels inside one row of samples: one after another,
+            // and all alike.
+            let again = if s.n == 1 { self.alike() } else { 0 };
+            self.close(true, again, emit);
         }
+    }
+
+    /// How many output rows after the current one take the same of the same samples, and cover
+    /// as much.
+    fn alike(&self) -> usize {
+        let y = &self.g.y;
+        let (s, cov) = (y.spans[self.j], y.cov[self.j]);
+        (self.j + 1..self.end).take_while(|&t| y.spans[t] == s && y.cov[t] == cov).count()
     }
 
     fn add_columns(&mut self, row: Row<'_>, len: usize) {
@@ -322,23 +339,24 @@ impl<'g> Reducer<'g> {
         }
     }
 
-    /// Hands over the current output row, if anything was added to it, and goes on to the next.
-    fn close(&mut self, last: bool, emit: &mut dyn FnMut(Partial)) {
+    /// Hands over the current output row, if anything was added to it, for itself and for the `again`
+    /// after it that are the same, and goes on to the next.
+    fn close(&mut self, last: bool, again: usize, emit: &mut dyn FnMut(Partial)) {
         self.flush();
         if self.rows > 0.0 {
             let n = self.sums.len();
             let sums = std::mem::replace(&mut self.sums, vec![0.0; n]);
-            emit(Partial { j: self.j, sums, rows: self.rows, first: self.first, last });
+            emit(Partial { j: self.j, sums, rows: self.rows, first: self.first, last, again });
         }
         self.rows = 0.0;
         self.first = false;
-        self.j += 1;
+        self.j += 1 + again;
     }
 
     /// No more rows: hands over what is left.
     pub fn finish(&mut self, emit: &mut dyn FnMut(Partial)) {
         if self.j < self.end {
-            self.close(false, emit);
+            self.close(false, 0, emit);
         }
     }
 }

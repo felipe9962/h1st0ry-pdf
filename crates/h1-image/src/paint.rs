@@ -5,6 +5,7 @@ use crate::reduce::{Axis, Grid, Partial, Reducer, Row, edge};
 use crate::source::{Role, Samples};
 use std::marker::PhantomData;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What the opacity of a sample comes from when there is one for each sample of the image.
@@ -33,7 +34,7 @@ enum Mode<'a> {
 /// The image laid under the output grid, with all that is needed to work out any of its pixels.
 pub struct Painter<'a> {
     base: &'a Samples<'a>,
-    grid: Grid,
+    grid: Arc<Grid>,
     mode: Mode<'a>,
     fill: [f32; 3],
 }
@@ -131,11 +132,21 @@ impl<'a> Painter<'a> {
             x: Axis::new(x0, x1, w as usize, base.extent[0], base.shift),
             y: Axis::new(y0, y1, h as usize, base.extent[1].min(base.rows() as f64), base.shift),
         };
+        Painter::laid(base, Arc::new(grid), fill)
+    }
+
+    /// The image under a grid that a painter of it has laid already: nothing of it is worked out again.
+    pub fn laid(base: &'a Samples<'a>, grid: Arc<Grid>, fill: [f32; 3]) -> Painter<'a> {
         let mode = match base.role {
             Role::Stencil { inverted } => Mode::Stencil { inverted },
             _ => Mode::Opaque(base.conv.format()),
         };
         Painter { base, grid, mode, fill }
+    }
+
+    /// The grid, to lay it under another painter of the same image.
+    pub fn grid(&self) -> Arc<Grid> {
+        self.grid.clone()
     }
 
     /// Opacity from a mask over the same rectangle: its pixels are black.
@@ -519,7 +530,7 @@ impl Crosser<'_> {
         if self.rows > 0.0 {
             let n = self.sums.len();
             let sums = std::mem::replace(&mut self.sums, vec![0.0; n]);
-            emit(Partial { j: self.j, sums, rows: self.rows, first: self.first, last });
+            emit(Partial { j: self.j, sums, rows: self.rows, first: self.first, last, again: 0 });
         }
         self.at = self.y.ends[self.j] as usize;
         self.rows = 0.0;
@@ -532,8 +543,12 @@ impl Crosser<'_> {
 pub struct Canvas<'a> {
     p: &'a Painter<'a>,
     out: *mut f32,
+    /// The row of the pixmap that `out` begins with.
+    first: usize,
     /// Rows already painted, or being so.
     taken: Vec<AtomicBool>,
+    /// Colours are left as they are, and not times their opacity.
+    straight: bool,
     borrow: PhantomData<&'a mut [f32]>,
 }
 
@@ -545,19 +560,63 @@ impl<'a> Canvas<'a> {
     pub fn new(p: &'a Painter<'a>, out: &'a mut [f32]) -> Canvas<'a> {
         let (w, h) = p.size();
         assert_eq!(out.len(), 4 * w * h);
-        let taken = (0..h).map(|_| AtomicBool::new(false)).collect();
-        Canvas { p, out: out.as_mut_ptr(), taken, borrow: PhantomData }
+        Canvas::part(p, 0, out)
     }
 
-    /// Paints an output row whose sums are complete. Each one is painted once.
+    /// A part of the pixmap: the rows from `first` on that `out` has room for, and no others.
+    pub fn part(p: &'a Painter<'a>, first: usize, out: &'a mut [f32]) -> Canvas<'a> {
+        let n = 4 * p.size().0;
+        let rows = if n == 0 { 0 } else { out.len() / n };
+        assert_eq!(out.len(), n * rows);
+        let taken = (0..rows).map(|_| AtomicBool::new(false)).collect();
+        Canvas { p, out: out.as_mut_ptr(), first, taken, straight: false, borrow: PhantomData }
+    }
+
+    /// With every colour as it is, and not times its opacity: each row is turned as soon as it is
+    /// painted, by whoever paints it.
+    pub fn straight(mut self, straight: bool) -> Canvas<'a> {
+        self.straight = straight;
+        self
+    }
+
+    /// Paints an output row whose sums are complete, and those after it that are the same. Each one
+    /// is painted once.
     pub fn put(&self, part: &Partial) {
-        if self.taken[part.j].swap(true, Ordering::Relaxed) {
-            return;
-        }
         let n = 4 * self.p.size().0;
-        // SAFETY: the buffer has `taken.len()` rows of `n` values and is borrowed for as long as `self`
-        // lives; rows do not overlap, and only one thread gets to take each.
-        let row = unsafe { std::slice::from_raw_parts_mut(self.out.add(part.j * n), n) };
-        self.p.finish(part, row);
+        // One that was painted here, to copy the others from.
+        let mut done: Option<*const f32> = None;
+        for j in part.j..=part.j + part.again {
+            // The rows of another part of the pixmap are not painted here.
+            let Some(t) = j.checked_sub(self.first).filter(|&t| t < self.taken.len()) else { continue };
+            if self.taken[t].swap(true, Ordering::Relaxed) {
+                continue;
+            }
+            // SAFETY: the buffer has `taken.len()` rows of `n` values and is borrowed for as long as
+            // `self` lives; rows do not overlap, and only one thread gets to take each.
+            let row = unsafe { std::slice::from_raw_parts_mut(self.out.add(t * n), n) };
+            match done {
+                // SAFETY: that row is another one, was taken and written whole by this call, and
+                // nobody else writes to it.
+                Some(from) => row.copy_from_slice(unsafe { std::slice::from_raw_parts(from, n) }),
+                None => {
+                    self.p.finish(part, row);
+                    if self.straight {
+                        h1_core::simd::unpremultiply(row);
+                    }
+                    done = Some(row.as_ptr());
+                }
+            }
+        }
+    }
+
+    /// Leaves with nothing on them the rows that nothing was painted on, whatever they had.
+    pub fn blank_rest(&self) {
+        let n = 4 * self.p.size().0;
+        for (t, taken) in self.taken.iter().enumerate() {
+            if !taken.swap(true, Ordering::Relaxed) {
+                // SAFETY: as in `put`: the row is one of the buffer, and was nobody's until now.
+                unsafe { std::slice::from_raw_parts_mut(self.out.add(t * n), n) }.fill(0.0);
+            }
+        }
     }
 }

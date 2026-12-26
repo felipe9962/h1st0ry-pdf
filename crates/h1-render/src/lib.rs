@@ -17,6 +17,7 @@ pub mod shade;
 mod speck;
 pub mod tape;
 pub mod tex;
+mod tiles;
 pub mod textpage;
 
 pub use page::{Fine, Rendered, Renderer};

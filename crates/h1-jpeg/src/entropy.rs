@@ -15,7 +15,7 @@ use crate::upsample::{ImageLayout, RowEmitter};
 const MID_GRAY: u8 = 128;
 
 /// Outcome of resynchronizing at a restart marker.
-enum ResyncAction {
+pub(crate) enum ResyncAction {
     /// Resume decoding at MCU index `next_mcu` with predictors and `eobrun` reset.
     ContinueAt(usize),
     /// Stop decoding the current scan (EOI, next scan, DNL, or EOF).
@@ -25,7 +25,7 @@ enum ResyncAction {
 /// Checks for the expected restart marker immediately after finishing MCU `cur_mcu`.
 /// Returns `ResyncAction::ContinueAt(next_mcu)` (normally `cur_mcu + 1`, or further if
 /// an interval was skipped) or `ResyncAction::StopScan`.
-fn check_restart_boundary(
+pub(crate) fn check_restart_boundary(
     reader: &mut BitReader<'_>,
     restart_interval: u32,
     cur_mcu: usize,
@@ -66,7 +66,7 @@ fn check_restart_boundary(
 }
 
 /// Attempts to resynchronize to the next RSTn marker after a corrupt or truncated block.
-fn resync_after_error(
+pub(crate) fn resync_after_error(
     reader: &mut BitReader<'_>,
     restart_interval: u32,
     cur_mcu: usize,
@@ -105,7 +105,7 @@ fn resync_after_error(
 /// Decodes one sequential 8x8 block (DC + AC) and dequantizes into `coeffs` in natural order.
 /// Returns `Ok(dc_only)`.
 #[inline]
-fn decode_sequential_block(
+pub(crate) fn decode_sequential_block(
     reader: &mut BitReader<'_>,
     dc_table: &HuffmanTable,
     ac_table: &HuffmanTable,
@@ -173,7 +173,7 @@ pub struct ScanOutcome {
 }
 
 /// Validates and extracts per-scan-component tables for sequential decoding.
-fn resolve_sequential_tables<'a>(
+pub(crate) fn resolve_sequential_tables<'a>(
     frame: &FrameHeader,
     scan: &ScanHeader,
     dc_tables: &'a [Option<HuffmanTable>; 4],

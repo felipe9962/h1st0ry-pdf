@@ -1,9 +1,8 @@
 # Avisos de terceros
 
-El código de H1st0ry PDF es propio y se publica con licencia MIT o Apache-2.0, a elegir
-([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)). No enlaza ninguna biblioteca de
-terceros: solo la biblioteca estándar de Rust. El binario sí lleva dentro estos datos ajenos, cada
-uno con su licencia:
+El código de H1st0ry PDF es propio y se publica con licencia Apache-2.0 ([LICENSE](LICENSE)), con el
+aviso de autoría de [NOTICE](NOTICE). No enlaza ninguna biblioteca de terceros: solo la biblioteca
+estándar de Rust. El binario sí lleva dentro estos datos ajenos, cada uno con su licencia:
 
 | Qué | Para qué | Licencia |
 |---|---|---|

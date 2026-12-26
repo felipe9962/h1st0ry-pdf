@@ -10,6 +10,7 @@ use super::bands::{DenseScratch, Heights, MAX_HEIGHTS, SSAA_CHUNK_ROWS, SSAA_HUG
 use super::direct::{direct, glide, sort_cuts};
 use crate::cov::Cov;
 use crate::geom::IRect;
+use crate::sys::give_up;
 
 /// A y-monotone piece of the outline.
 #[derive(Clone, Copy)]
@@ -27,6 +28,12 @@ pub(super) struct Chain {
 
 /// Chains per entry of [`Ctx::reach`].
 pub(super) const REACH: usize = 64;
+
+/// A shape of more chains than this asks whether time is out before its rows are begun, and any
+/// shape after so many chains crossed by its rows between them: often enough for a page to end
+/// about when it should, and seldom enough to cost nothing.
+const ASK_CHAINS: usize = 1024;
+const ASK_TOIL: usize = 1 << 14;
 
 /// An outline ready to be swept.
 pub(super) struct Ctx<'a> {
@@ -301,6 +308,86 @@ fn strips_of_live(cx: &Ctx, ws: &mut Scratch, y: f64) {
     }
 }
 
+/// How many rows from `y` on, short of `y1`, nothing crosses but vertical lines that go through
+/// all of them: every one of those rows is the same as the first. Nothing if they are not two at
+/// least.
+pub(super) fn upright(cx: &Ctx, y: i32, y1: i32) -> i32 {
+    let yf = y as f64;
+    let mut end = y1;
+    // The run of a chain alive at the top of the row, down to where it turns or ends.
+    let run = |c: &Chain| -> Option<f64> {
+        let (start, last) = (c.start as usize, c.end as usize);
+        let at = start + 1 + cx.pts[start + 1..last].partition_point(|p| p[1] <= yf);
+        let x = cx.pts[at - 1][0];
+        let mut to = at;
+        if cx.pts[to][0] != x {
+            return None;
+        }
+        while to < last && cx.pts[to + 1][0] == x {
+            to += 1;
+        }
+        Some(cx.pts[to][1])
+    };
+    let next = cx.chains.partition_point(|c| c.top < yf);
+    for (i, block) in cx.chains[..next].chunks(REACH).enumerate() {
+        if cx.reach.get(i).is_none_or(|&r| r > yf) {
+            for c in block.iter().filter(|c| c.bot > yf) {
+                // One that starts in the row is among them where they are in order of rows alone.
+                let low = if c.top > yf { c.top } else { run(c).unwrap_or(yf) };
+                end = end.min(low.floor() as i32);
+                if end < y + 2 {
+                    return 0;
+                }
+            }
+        }
+    }
+    for c in &cx.chains[next..] {
+        if c.top >= end as f64 {
+            break;
+        }
+        if c.bot <= yf {
+            continue;
+        }
+        let low = if c.top > yf { c.top } else { run(c).unwrap_or(yf) };
+        end = end.min(low.floor() as i32);
+        if end < y + 2 {
+            return 0;
+        }
+    }
+    end - y
+}
+
+/// Rows `y0..y1` of a shape with very many chains, a few at a time, into `ws.out`.
+fn chunks(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
+    // Chunks that go without asking whether their rows are all the same, and how many the next
+    // time they are not adds.
+    let (mut wait, mut pause) = (0u32, 1u32);
+    let mut y = y0;
+    while y < y1 {
+        // Out of time: the rest is left bare.
+        if give_up() {
+            ws.out.skip_rows(y1 - y);
+            return;
+        }
+        if wait == 0 {
+            let same = upright(cx, y, y1);
+            if same >= 2 {
+                ssaa_chunk(cx, ws, y, y + 1);
+                ws.out.repeat_row(same - 1);
+                y += same;
+                pause = 1;
+                continue;
+            }
+            wait = pause;
+            pause = (2 * pause).min(32);
+        }
+        wait -= 1;
+        let end = (y + SSAA_CHUNK_ROWS as i32).min(y1);
+        ssaa_chunk(cx, ws, y, end);
+        y = end;
+    }
+}
+
 /// Rasterises rows `y0..y1` into `ws.out` (exactly that many rows come out).
 pub(super) fn rows(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
     let chains = cx.chains;
@@ -315,13 +402,16 @@ pub(super) fn rows(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
         ws.touched.resize((w + 3) / 64 + 1, 0);
     }
     ws.out.restart(y0);
+    // A shape may take longer alone than there is for the page: the time is asked every so much
+    // work, and once it is out the rows that are left are left bare.
+    if chains.len() > ASK_CHAINS && give_up() {
+        ws.out.skip_rows(y1 - y0);
+        ws.dirty = false;
+        return;
+    }
+    let mut toil = 0usize;
     if cx.bands == 0 && w <= SSAA_MAX_W && chains.len() > SSAA_HUGE_SHAPE {
-        let mut cy = y0;
-        while cy < y1 {
-            let cy1 = (cy + SSAA_CHUNK_ROWS as i32).min(y1);
-            ssaa_chunk(cx, ws, cy, cy1);
-            cy = cy1;
-        }
+        chunks(cx, ws, y0, y1);
         ws.dirty = false;
         return;
     }
@@ -334,12 +424,7 @@ pub(super) fn rows(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
             if cx.reach.get(i).is_none_or(|&r| r > y0f) {
                 alive += block.iter().filter(|c| c.bot > y0f).count();
                 if alive > SSAA_MIN_CHAINS {
-                    let mut cy = y0;
-                    while cy < y1 {
-                        let cy1 = (cy + SSAA_CHUNK_ROWS as i32).min(y1);
-                        ssaa_chunk(cx, ws, cy, cy1);
-                        cy = cy1;
-                    }
+                    chunks(cx, ws, y0, y1);
                     ws.dirty = false;
                     return;
                 }
@@ -370,12 +455,7 @@ pub(super) fn rows(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
             next += 1;
         }
         if cx.bands == 0 && w <= SSAA_MAX_W && ws.live.len() > SSAA_MIN_CHAINS {
-            let mut cy = y;
-            while cy < y1 {
-                let cy1 = (cy + SSAA_CHUNK_ROWS as i32).min(y1);
-                ssaa_chunk(cx, ws, cy, cy1);
-                cy = cy1;
-            }
+            chunks(cx, ws, y, y1);
             ws.dirty = false;
             return;
         }
@@ -384,6 +464,15 @@ pub(super) fn rows(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) {
             ws.out.skip_rows(ny - y);
             y = ny;
             continue;
+        }
+        toil += ws.live.len();
+        if toil >= ASK_TOIL {
+            toil = 0;
+            if give_up() {
+                ws.out.skip_rows(y1 - y);
+                ws.dirty = false;
+                return;
+            }
         }
         let few = ws.live.len() <= FEW;
         if cx.bands == 0 && (few || wait == 0) {

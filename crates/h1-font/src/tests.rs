@@ -452,3 +452,42 @@ fn embedded_type1() {
     assert_eq!(handles(), handles());
     exercise(&f);
 }
+
+/// A string taken a piece at a time gives the characters that it gives whole, whatever the size
+/// of the pieces, and every piece takes some of it.
+#[test]
+fn a_string_in_pieces_is_the_string() {
+    fn pieces(f: &Font, text: &[u8], most: usize) -> Vec<Glyph> {
+        let (mut all, mut rest) = (Vec::new(), text);
+        while !rest.is_empty() {
+            let before = all.len();
+            let taken = f.decode_some(rest, most, &mut all);
+            assert!(taken > 0 && taken <= rest.len() && all.len() - before <= most, "{taken} of {}", rest.len());
+            rest = &rest[taken..];
+        }
+        all
+    }
+    let two = format!(
+        "3 0 obj<<{TYPE0}/Encoding/Identity-H/DescendantFonts[6 0 R]>>endobj\n\
+         6 0 obj<</Type/Font/Subtype/CIDFontType2/BaseFont/X/FontDescriptor 4 0 R/CIDToGIDMap/Identity/DW 900\
+         /W[36[667 700] 40 41 555]>>endobj\n"
+    );
+    let (_d, two) = load(&[two.as_bytes(), &descriptor(4, 4, "/FontFile2 5 0 R"), &stream(5, "", SANS)]);
+    let (_d, one) = load(&[b"3 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n"]);
+    let (_d, three) = load(&[
+        b"3 0 obj<</Type/Font/Subtype/Type3/FontMatrix[.01 0 0 .01 0 0]/FontBBox[0 0 100 100]/FirstChar 65/LastChar 66\
+          /Widths[80 40]/Encoding<</Differences[65/sq/none]>>/CharProcs<</sq 4 0 R>>>>endobj\n",
+        &stream(4, "", b"80 0 0 0 80 80 d1 0 0 80 80 re f"),
+    ]);
+    let long: Vec<u8> = (0..10_001u32).map(|i| (i * 37 % 251) as u8).collect();
+    // The last has a lone byte at its end.
+    let texts: [&[u8]; 4] = [b"", b"Hello, world", &long, &[0, 36, 0, 37, 0, 40, 0, 50, 0xff, 0xff, 0]];
+    for f in [&one, &two, &three] {
+        for text in texts {
+            let whole = format!("{:?}", show(f, text));
+            for most in [1, 2, 3, 7, 4096, usize::MAX] {
+                assert_eq!(format!("{:?}", pieces(f, text, most)), whole, "{} bytes by {most}", text.len());
+            }
+        }
+    }
+}

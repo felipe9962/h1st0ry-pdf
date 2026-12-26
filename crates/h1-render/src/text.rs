@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use h1_core::geom::{IRect, Matrix};
+use h1_core::later::Later;
 use h1_core::object::{Dict, Name, Object};
 use h1_core::path::Path;
 use h1_core::raster::FillRule;
 use h1_core::stroke::{dashes_many, stroke_into, stroke_parts};
-use h1_font::{Font, Glyph, NO_GLYPH};
+use h1_font::{Font, Glyph, NO_GLYPH, PIECE};
 
 use super::{Cat, Interp, Res, Together, args, lod, num};
 use crate::canvas::{Clip, Mask};
@@ -101,9 +102,25 @@ struct Show {
     reach: f64,
     /// Outlines to stroke, in user space.
     outline_path: Path,
-    /// The rasteriser holds glyphs to fill.
+    /// There are glyphs to fill…
     filling: bool,
+    /// … and these are their outlines.
+    later: Later,
 }
+
+impl Show {
+    /// About how many bytes the shapes of the outlines that wait to be painted will be.
+    fn gathered(&self) -> usize {
+        self.later.bytes().saturating_add(self.outline_path.pts.len().saturating_mul(STROKED_POINT))
+    }
+}
+
+/// About how many bytes the shapes of the outlines that a text operator gathers may be before it
+/// paints them: a string can hold more letters than there is memory for, and what it has gathered
+/// is then painted as it goes. A page full of letters that one operator shows is well under it.
+const MOST_GATHERED: usize = 64 << 20;
+/// About how many bytes of the shape of a stroke each point of its path makes.
+const STROKED_POINT: usize = 384;
 
 /// A piece of what a text operator shows: a string, or a shift of the text position in thousandths.
 pub(super) enum Bit<'a> {
@@ -286,6 +303,8 @@ impl<'a> Interp<'a> {
             self.t.gs.clip = Clip::rect(IRect::EMPTY);
             return;
         }
+        // The letters of a text object can be as many as a file cares to write.
+        let within = h1_core::sys::limit(self.deadline);
         if let Some(clip) = self.t.gs.clip.intersect_path(&path, &Matrix::IDENTITY, FillRule::NonZero, lim) {
             self.t.gs.clip = clip;
         } else {
@@ -293,6 +312,9 @@ impl<'a> Interp<'a> {
             path.fill_into(&Matrix::IDENTITY, &mut self.raster);
             let cov = self.raster.finish(FillRule::NonZero);
             self.t.gs.clip = self.t.gs.clip.intersect(cov);
+        }
+        if within.passed() {
+            self.stopped = true;
         }
     }
 
@@ -362,7 +384,7 @@ impl<'a> Interp<'a> {
         } else {
             0.0
         };
-        Some(Show { ts, font, vertical, type3, lim, limf: lim.to_rect(), visible, fill, stroke, clip, ctm, reach, outline_path: Path::new(), filling: false })
+        Some(Show { ts, font, vertical, type3, lim, limf: lim.to_rect(), visible, fill, stroke, clip, ctm, reach, outline_path: Path::new(), filling: false, later: Later::new(lim, FillRule::NonZero) })
     }
 
     /// Text whose em is smaller than a pixel is laid as the ink of its glyphs: shows `bits` that
@@ -405,22 +427,37 @@ impl<'a> Interp<'a> {
                 }
             };
             if tiny.font.simple().is_some() {
-                for &b in s {
-                    let c = &tiny.codes[usize::from(b)];
-                    let c = if c.stamp == tiny.stamp { *c } else { self.learn_tiny(&mut tiny, b) };
-                    self.tiny_glyph(&c, &mut ink, x + along * ta, y + along * tb);
-                    along += c.advance;
+                for piece in s.chunks(PIECE) {
+                    for &b in piece {
+                        let c = &tiny.codes[usize::from(b)];
+                        let c = if c.stamp == tiny.stamp { *c } else { self.learn_tiny(&mut tiny, b) };
+                        self.tiny_glyph(&c, &mut ink, x + along * ta, y + along * tb);
+                        along += c.advance;
+                    }
+                    if piece.len() == PIECE && self.out_of_time() {
+                        break;
+                    }
                 }
             } else {
                 let mut glyphs = std::mem::take(&mut self.glyphs);
-                glyphs.clear();
-                tiny.font.decode(s, &mut glyphs);
-                for g in &glyphs {
-                    let c = self.tiny_code(&tiny, g);
-                    self.tiny_glyph(&c, &mut ink, x + along * ta, y + along * tb);
-                    along += c.advance;
+                let mut rest = s;
+                while !rest.is_empty() {
+                    glyphs.clear();
+                    let taken = tiny.font.decode_some(rest, PIECE, &mut glyphs);
+                    for g in &glyphs {
+                        let c = self.tiny_code(&tiny, g);
+                        self.tiny_glyph(&c, &mut ink, x + along * ta, y + along * tb);
+                        along += c.advance;
+                    }
+                    rest = &rest[taken.min(rest.len())..];
+                    if taken == 0 || !rest.is_empty() && self.out_of_time() {
+                        break;
+                    }
                 }
                 self.glyphs = glyphs;
+            }
+            if self.stopped {
+                break;
             }
         }
         self.lay_ink(&mut ink);
@@ -532,9 +569,29 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// Paints what a text operator gathered. Its shape may take longer alone than there is for the
+    /// page, like that of a path: what makes it stops short when the time is out, and the page
+    /// stops there.
     fn show_end(&mut self, cx: Show) {
+        let within = h1_core::sys::limit(self.deadline);
+        self.paint_shown(cx);
+        if within.passed() {
+            self.stopped = true;
+        }
+    }
+
+    fn paint_shown(&mut self, cx: Show) {
         let stroke = !cx.outline_path.is_empty();
-        let fill = if cx.filling { Some(self.letters()) } else { None };
+        let mut fill = None;
+        if cx.filling {
+            if !stroke && self.leaves_for_later() {
+                // Nothing else is painted with them: their shape can wait.
+                self.paint_later(cx.later);
+            } else {
+                cx.later.feed(&mut self.raster);
+                fill = Some(self.letters());
+            }
+        }
         // Letters filled and stroked are one object too, like a path.
         let how = if fill.is_some() && stroke { self.together(&cx.ctm) } else { Together::Apart };
         let both = if how == Together::Group { self.begin_both(self.inked(&cx.outline_path, &cx.ctm, cx.lim)) } else { None };
@@ -587,12 +644,35 @@ impl<'a> Interp<'a> {
             return self.record(cx, s);
         }
         let _p = h1_core::prof!("text.show");
+        let mut glyphs = std::mem::take(&mut self.glyphs);
+        let mut rest = s;
+        // A piece at a time: a string can be longer than there is memory for all its characters,
+        // or time to show them.
+        while !rest.is_empty() {
+            glyphs.clear();
+            let taken = cx.font.decode_some(rest, PIECE, &mut glyphs);
+            rest = &rest[taken.min(rest.len())..];
+            self.show_glyphs(cx, &glyphs);
+            if cx.gathered() >= MOST_GATHERED {
+                let Some(fresh) = self.show_begin() else { break };
+                self.show_end(std::mem::replace(cx, fresh));
+                // And painted now: more of the same is on its way.
+                if let Some(tape) = self.t.canvas.tape() {
+                    tape.press();
+                }
+            }
+            if taken == 0 || !rest.is_empty() && self.out_of_time() {
+                break;
+            }
+        }
+        self.glyphs = glyphs;
+    }
+
+    /// Shows characters of one string.
+    fn show_glyphs(&mut self, cx: &mut Show, glyphs: &[Glyph]) {
         let (fs, th) = (cx.ts.size, cx.ts.h_scale);
         let (vertical, visible, clip, fill, stroke) = (cx.vertical, cx.visible, cx.clip, cx.fill, cx.stroke);
-        let mut glyphs = std::mem::take(&mut self.glyphs);
-        glyphs.clear();
-        cx.font.decode(s, &mut glyphs);
-        for g in &glyphs {
+        for g in glyphs {
             if g.glyph != NO_GLYPH && (visible || clip) {
                 let (ox, oy) = if vertical { (-(g.v_origin[0] as f64) * fs * th, -(g.v_origin[1] as f64) * fs) } else { (0.0, 0.0) };
                 let local = Matrix::new(fs * th * g.x_scale as f64, 0.0, 0.0, fs, ox, oy + cx.ts.rise);
@@ -602,20 +682,17 @@ impl<'a> Interp<'a> {
                         let font = cx.font.clone();
                         self.type3_glyph(&font, g.glyph, &user);
                     }
-                } else if let Some(outline) = cx.font.outline(g.glyph) {
+                } else if let Some((outline, bounds)) = cx.font.outline_in(g.glyph) {
                     let dev = user.then(&cx.ctm);
                     if dev.is_finite() && !outline.is_empty() {
-                        let b = dev.transform_rect(&outline.bounds());
+                        let b = dev.transform_rect(&bounds);
                         if clip {
                             self.text.clip_used = true;
                         }
                         if b.intersects(&cx.limf) {
                             if fill {
-                                if !cx.filling {
-                                    self.raster.begin(cx.lim);
-                                    cx.filling = true;
-                                }
-                                outline.fill_into(&dev, &mut self.raster);
+                                cx.filling = true;
+                                cx.later.add(outline.clone(), dev, &b);
                             }
                             if clip {
                                 self.text.clip.append(&outline, &dev);
@@ -641,7 +718,12 @@ impl<'a> Interp<'a> {
                 tm.f = f;
             }
         }
-        self.glyphs = glyphs;
+    }
+
+    /// Whether the page stops here, asked between the pieces of a string that is very long.
+    fn out_of_time(&mut self) -> bool {
+        self.clock();
+        self.stopped
     }
 
     /// Runs the procedure of a Type 3 glyph; `user` takes the glyph's text-space unit square

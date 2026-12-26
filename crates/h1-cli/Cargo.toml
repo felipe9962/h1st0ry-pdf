@@ -1,6 +1,8 @@
 [package]
 name = "h1st0ry"
 description = "H1st0ry PDF: lector de PDF y adaptador de pdf-arena"
+authors = ["felipe9962"]
+repository = "https://github.com/felipe9962/h1st0ry-pdf"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

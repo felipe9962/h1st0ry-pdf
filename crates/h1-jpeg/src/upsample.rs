@@ -482,6 +482,31 @@ fn emit_color_row(color_mode: ColorMode, planes: &[&[u8]], out: &mut [u8]) {
     }
 }
 
+/// Where the rows of pixels go, one after another.
+pub trait RowSink {
+    fn put(&mut self, row: &[u8]);
+}
+
+impl RowSink for Vec<u8> {
+    fn put(&mut self, row: &[u8]) {
+        self.extend_from_slice(row);
+    }
+}
+
+/// Rows written one after another into room that is already there; one that does not fit is cut.
+pub struct Slab<'a> {
+    pub rest: &'a mut [u8],
+}
+
+impl RowSink for Slab<'_> {
+    fn put(&mut self, row: &[u8]) {
+        let n = row.len().min(self.rest.len());
+        let (head, tail) = std::mem::take(&mut self.rest).split_at_mut(n);
+        head.copy_from_slice(&row[..n]);
+        self.rest = tail;
+    }
+}
+
 /// Stateful MCU-row emitter that performs upsampling (with 1-row lookbehind for fancy
 /// vertical 2x filtering) and color conversion into the destination RGB/Gray/CMYK buffer.
 pub struct RowEmitter {
@@ -569,8 +594,34 @@ impl RowEmitter {
         self.layout.out_height.unwrap_or(usize::MAX)
     }
 
+    /// Sets the emitter as it stands after `seen` MCU rows (one at least) have been fed to a new
+    /// one: `last` is the last of them and `before` the one before it, when there is one. The rows
+    /// it gives from then on are the ones that one would give.
+    pub fn prime<S: AsRef<[u8]>>(&mut self, seen: usize, before: Option<&[S]>, last: &[S]) {
+        self.mcu_rows_seen = seen;
+        self.has_pending = false;
+        if !self.layout.needs_v_lookbehind {
+            self.rows_emitted = (seen * self.layout.mcu_out_h).min(self.max_rows());
+            return;
+        }
+        // The last two rows of pixels of each MCU row wait for the next one.
+        self.rows_emitted = (seen * self.layout.mcu_out_h).saturating_sub(2).min(self.max_rows());
+        if self.rows_emitted >= self.max_rows() {
+            return;
+        }
+        // With one row of samples to an MCU row, the row above the last is the one before.
+        if self.layout.mcu_out_h / 2 < 2
+            && let Some(before) = before
+        {
+            self.save_tail(before);
+            self.has_pending = true;
+        }
+        self.save_tail(last);
+        self.has_pending = true;
+    }
+
     /// Feeds one decoded MCU row (component strips) and emits ready output rows.
-    pub fn push_mcu_row(&mut self, strips: &[Vec<u8>], output: &mut Vec<u8>) {
+    pub fn push_mcu_row<S: AsRef<[u8]>, O: RowSink>(&mut self, strips: &[S], output: &mut O) {
         if self.rows_emitted >= self.max_rows() {
             return;
         }
@@ -619,9 +670,24 @@ impl RowEmitter {
         // Save the last chroma row `ch - 1` (output rows `mcu_out_h - 2` and `mcu_out_h - 1`)
         // as pending until the next MCU row (or `finish()`) arrives.
         if self.rows_emitted < self.max_rows() {
+            self.save_tail(strips);
+            self.has_pending = true;
+        } else {
+            self.has_pending = false;
+        }
+
+        self.mcu_rows_seen += 1;
+    }
+
+    /// Keeps of an MCU row what its last two rows of pixels are made of: they are given when the
+    /// next one comes, or at the end.
+    fn save_tail<S: AsRef<[u8]>>(&mut self, strips: &[S]) {
+        let mcu_out_h = self.layout.mcu_out_h;
+        let ch = mcu_out_h / 2;
+        {
             let out_w = self.layout.out_width;
             for (ci, cl) in self.layout.comps.iter().enumerate() {
-                let strip = &strips[ci];
+                let strip = strips[ci].as_ref();
                 if matches!(cl.kind, UpsampleKind::H1V2 | UpsampleKind::H2V2) {
                     let row_w = self.saved_curr[ci].len();
                     let last_off = (ch - 1) * cl.strip_stride;
@@ -664,15 +730,10 @@ impl RowEmitter {
                     }
                 }
             }
-            self.has_pending = true;
-        } else {
-            self.has_pending = false;
         }
-
-        self.mcu_rows_seen += 1;
     }
 
-    fn push_no_lookbehind(&mut self, strips: &[Vec<u8>], output: &mut Vec<u8>) {
+    fn push_no_lookbehind<S: AsRef<[u8]>, O: RowSink>(&mut self, strips: &[S], output: &mut O) {
         let mcu_out_h = self.layout.mcu_out_h;
         let mcu_out_w = self.layout.mcu_out_w;
         let out_w = self.layout.out_width;
@@ -684,7 +745,7 @@ impl RowEmitter {
             }
             for ci in 0..nc {
                 let cl = self.layout.comps[ci];
-                let strip = &strips[ci];
+                let strip = strips[ci].as_ref();
                 match cl.kind {
                     UpsampleKind::Direct => {}
                     UpsampleKind::H2V1 => {
@@ -709,25 +770,25 @@ impl RowEmitter {
                 let cl = self.layout.comps[ci];
                 slices[ci] = if cl.kind == UpsampleKind::Direct {
                     let off = ly * cl.strip_stride;
-                    &strips[ci][off..off + out_w]
+                    &strips[ci].as_ref()[off..off + out_w]
                 } else {
                     &self.up_rows[ci]
                 };
             }
             emit_color_row(self.layout.color_mode, &slices[..nc], &mut self.row_out);
-            output.extend_from_slice(&self.row_out);
+            output.put(&self.row_out);
             self.rows_emitted += 1;
         }
     }
 
-    fn emit_v2_half_row(
+    fn emit_v2_half_row<S: AsRef<[u8]>, O: RowSink>(
         &mut self,
-        strips: &[Vec<u8>],
+        strips: &[S],
         cr: usize,
         is_upper: bool,
         global_cr: usize,
         valid_ch: usize,
-        output: &mut Vec<u8>,
+        output: &mut O,
     ) {
         let ly = 2 * cr + usize::from(!is_upper);
         let out_w = self.layout.out_width;
@@ -737,7 +798,7 @@ impl RowEmitter {
 
         for ci in 0..nc {
             let cl = self.layout.comps[ci];
-            let strip = &strips[ci];
+            let strip = strips[ci].as_ref();
             match cl.kind {
                 UpsampleKind::Direct => {}
                 UpsampleKind::H2V1 => {
@@ -803,17 +864,17 @@ impl RowEmitter {
             let cl = self.layout.comps[ci];
             slices[ci] = if cl.kind == UpsampleKind::Direct {
                 let off = ly * cl.strip_stride;
-                &strips[ci][off..off + out_w]
+                &strips[ci].as_ref()[off..off + out_w]
             } else {
                 &self.up_rows[ci]
             };
         }
         emit_color_row(self.layout.color_mode, &slices[..nc], &mut self.row_out);
-        output.extend_from_slice(&self.row_out);
+        output.put(&self.row_out);
         self.rows_emitted += 1;
     }
 
-    fn emit_pending_pair(&mut self, next_strips: Option<&[Vec<u8>]>, output: &mut Vec<u8>) {
+    fn emit_pending_pair<S: AsRef<[u8]>, O: RowSink>(&mut self, next_strips: Option<&[S]>, output: &mut O) {
         let nc = self.layout.num_components;
         let valid_ch = self
             .layout
@@ -839,7 +900,7 @@ impl RowEmitter {
                         } else if pending_global_cr + 1 >= valid_ch {
                             curr
                         } else if let Some(ns) = next_strips {
-                            &ns[ci][..curr.len()]
+                            &ns[ci].as_ref()[..curr.len()]
                         } else {
                             curr
                         };
@@ -853,7 +914,7 @@ impl RowEmitter {
                         } else if pending_global_cr + 1 >= valid_ch {
                             curr
                         } else if let Some(ns) = next_strips {
-                            &ns[ci][..curr.len()]
+                            &ns[ci].as_ref()[..curr.len()]
                         } else {
                             curr
                         };
@@ -873,15 +934,15 @@ impl RowEmitter {
                 };
             }
             emit_color_row(self.layout.color_mode, &slices[..nc], &mut self.row_out);
-            output.extend_from_slice(&self.row_out);
+            output.put(&self.row_out);
             self.rows_emitted += 1;
         }
     }
 
     /// Flushes any pending bottom lookbehind rows (clamping `below` to `curr`).
-    pub fn finish(&mut self, output: &mut Vec<u8>) {
+    pub fn finish<O: RowSink>(&mut self, output: &mut O) {
         if self.has_pending && self.rows_emitted < self.max_rows() {
-            self.emit_pending_pair(None, output);
+            self.emit_pending_pair::<Vec<u8>, O>(None, output);
         }
         self.has_pending = false;
     }

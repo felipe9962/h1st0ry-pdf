@@ -35,6 +35,9 @@ pub struct Limits {
     pub max_pixels: u64,
     /// Bytes in use at one time, output included.
     pub max_alloc_bytes: usize,
+    /// When to give up, however little is left to do: nobody waits for the picture after that.
+    /// It is looked at between tiles.
+    pub until: Option<std::time::Instant>,
 }
 
 impl Default for Limits {
@@ -43,6 +46,7 @@ impl Default for Limits {
         Self {
             max_pixels: 1 << 28,
             max_alloc_bytes: 2 << 30,
+            until: None,
         }
     }
 }
@@ -188,6 +192,9 @@ fn decode_as(data: &[u8], reduce: u8, limits: &Limits, plain: bool) -> Result<De
     for (tile_idx, tile_parts) in (0u32..).zip(&tiles) {
         if tile_parts.is_empty() {
             continue;
+        }
+        if limits.until.is_some_and(|until| std::time::Instant::now() >= until) {
+            return Err(Error::LimitExceeded("time"));
         }
         budget.reset_memory(tile_memory);
         let packed_tile = || {

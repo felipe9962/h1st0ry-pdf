@@ -141,6 +141,35 @@ fn page_tree_in_a_circle() {
     }
 }
 
+/// A page that names the same content a hundred times: together it is not held whole by whoever
+/// says how much it is ready to hold, and stream by stream it is all there.
+#[test]
+fn content_named_again_and_again() {
+    let piece = format!("{}0 0 1 1 re f", " ".repeat(1 << 16));
+    for (times, whole) in [(100usize, false), (3, true), (1, true)] {
+        let mut f = Pdf::new();
+        let contents = if times == 1 { "5 0 R".to_string() } else { format!("[{}]", "5 0 R ".repeat(times)) };
+        let entries = [
+            (1, f.obj(1, "<</Type/Catalog/Pages 2 0 R>>")),
+            (2, f.obj(2, "<</Type/Pages/Count 1/Kids[4 0 R]>>")),
+            (4, f.obj(4, &format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 7 9]/Contents {contents}>>"))),
+            (5, f.obj(5, &format!("<</Length {}>>\nstream\n{piece}\nendstream", piece.len()))),
+        ];
+        let at = f.xref(&entries, "/Root 1 0 R/Size 6");
+        let doc = Document::from_bytes(f.end(at)).unwrap();
+        let page = doc.page(0).unwrap();
+        let all = doc.page_content(&page);
+        let lines = if times == 1 { 0 } else { times };
+        assert_eq!(all.len(), times * piece.len() + lines);
+        assert_eq!(doc.page_content_streams(&page).len(), times);
+        // As much as two of the pieces: the streams before the last come to more only in the first.
+        let within = doc.page_content_within(&page, 2 * piece.len() + 2);
+        assert_eq!(within.is_some(), whole, "{times} times");
+        assert!(within.is_none_or(|w| w == all), "{times} times");
+        assert!(doc.page_content_within(&page, usize::MAX).is_some_and(|w| w == all));
+    }
+}
+
 /// Trailers, objects and pages with a string that is never closed: each one goes on to the end.
 #[test]
 fn strings_without_end() {

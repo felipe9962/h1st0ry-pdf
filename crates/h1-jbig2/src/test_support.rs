@@ -36,6 +36,7 @@ pub fn big_budget() -> Budget {
     Budget::new(&Limits {
         max_pixels: 1 << 28,
         max_alloc_bytes: 1 << 30,
+        until: None,
     })
 }
 

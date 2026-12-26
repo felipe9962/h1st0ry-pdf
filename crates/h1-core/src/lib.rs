@@ -6,6 +6,7 @@ pub mod error;
 pub mod filters;
 pub mod geom;
 pub mod inflate;
+pub mod later;
 pub mod lexer;
 pub mod meta;
 pub mod object;

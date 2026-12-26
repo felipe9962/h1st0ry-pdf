@@ -2,6 +2,6 @@
 name = "h1-cff"
 version = "0.1.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 description = "CFF (Type 1C / CIDFontType0C) and PostScript Type 1 font parser and outline extractor"
 

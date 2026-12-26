@@ -2,6 +2,9 @@
 
 # H1st0ry PDF
 
+Creado por [felipe9962](https://github.com/felipe9962) · licencia [Apache-2.0](LICENSE), con el aviso de
+autoría de [NOTICE](NOTICE).
+
 Un lector de PDF escrito desde cero en Rust: analizador, intérprete, fuentes, imágenes, color,
 transparencia y rasterizador propios, **sin ninguna dependencia** (solo la biblioteca estándar) y sin
 MuPDF, PDFium ni Poppler por debajo. Un único binario estático que funciona igual en x86-64 y en ARM64
@@ -146,8 +149,8 @@ Algunas ideas del motor:
 - **Un segundo pase más fino cuando hace falta.** La cobertura por píxel no basta cuando muchos bordes
   distintos caen en los mismos píxeles (tramas de guiones, figuras encajadas). El motor lo mide
   mientras dibuja y, si pasa, repite la página a 4 × 4 y la reduce, salvo que el trabajo que cuenta (no
-  el reloj) diga que saldría demasiado cara. Como red de seguridad, si los dos pases pasan de 40 s se
-  queda con el primero.
+  el reloj) diga que saldría demasiado cara. Como red de seguridad, si el segundo pase no acaba
+  dentro del tiempo de la página (sin plazo, si los dos pasan de 40 s) se queda con el primero.
 - **Niveles de detalle**: lo que queda muy por debajo del píxel (trazos finísimos, glifos diminutos,
   mosaicos microscópicos) se integra como tinta en vez de dibujarse pieza a pieza, con el mismo
   resultado medio; también bajo un recorte, de una figura o de varias encadenadas, que deja pasar de
@@ -170,11 +173,36 @@ Algunas ideas del motor:
 - **Nunca abortar, y acabar siempre**: límites de memoria y de tiempo, y cada página se dibuja a salvo
   de los pánicos de las demás. Una página que no se acaba de leer en su plazo se entrega con lo que
   dio tiempo a leer, pintado, y lo dice (`"parcial":true` en su línea), igual que en el visor: mejor
-  media página que ninguna.
+  media página que ninguna. El plazo se mira también dentro de una sola figura o de un solo trazo
+  que pidan horas. Y la memoria se cuenta: el programa lleva la cuenta de los bloques grandes que
+  están vivos, y un fichero puede nombrar una fuente, un formulario, una máscara o una imagen
+  distintos en cada operador, megas en el fichero y gigas en memoria. Cuando una página ha tomado
+  2 GB más de los que había al empezarla (128 MB por hilo donde hay más de 16, hasta 4 GB) suelta
+  lo que se puede volver a hacer y pinta lo que lleva leído, y sigue con el mismo dibujo; si lo que
+  tiene en uso pasa del doble, se entrega como está, parcial. Lo que se pinta fuera de orden y espera su turno tiene su propio tope: pasado, la
+  página se lee en orden. El contenido de una página tampoco se tiene entero cuando abulta: una
+  página puede nombrar miles de veces el mismo flujo de unos KB que se infla en megas, y entonces
+  se lee flujo a flujo, con lo que se descodifica por adelantado contado en bytes y no en flujos; y
+  los filtros de un flujo dan entre todos lo que podría dar uno solo, no cada uno otro tanto. El
+  plazo llega también dentro de una imagen: un JPEG progresivo puede traer cientos de pasadas sobre
+  toda la imagen en unos KB, y los descodificadores de JPEG, JPEG 2000 y JBIG2 miran el reloj entre
+  pasadas, entre teselas y según trabajan, y lo que no llega a tiempo no se pinta a medias. Los
+  flujos de objetos que se tienen descodificados se sueltan con lo demás cuando la página anda
+  justa de memoria. Tampoco un operador solo se lleva la página: una cadena de texto puede tener
+  cientos de millones de letras en un fichero de un KB, y se muestra a trozos de unos miles, con
+  el reloj y la memoria mirados entre uno y otro y lo reunido pintado según viene, de modo que ni
+  las letras ni sus contornos están nunca todos en memoria; y tras un operando que ocupa megas se
+  mira el reloj sin esperar a que toque. Y queda un último recurso para lo que no mire el reloj:
+  si una página no ha acabado 8 segundos después de su tiempo para leerse y pintarse, hay vivos
+  más de 12 GB en bloques grandes, o el sistema cuenta al programa más de 16 GB en uso además del
+  fichero, el programa acaba con un error en su línea (`"error":"no se acaba a tiempo"`,
+  `"pide demasiada memoria"`) en vez de quedarse colgado.
 
 Variables de entorno del adaptador: `H1ST0RY_FINO=nunca|siempre` quita o fuerza el segundo pase,
-`H1ST0RY_TRAZA=1` cuenta en la salida de errores si lo hubo y `H1ST0RY_PLAZO=segundos` cambia el
-plazo para leer cada página (`0`: el que haga falta).
+`H1ST0RY_TRAZA=1` cuenta en la salida de errores si lo hubo y la memoria que llegó a tener viva, y
+`H1ST0RY_PLAZO=segundos` cambia el plazo para leer cada página (24 si no se dice; `0`: el que haga
+falta). Pasado el plazo, lo leído se pinta durante otro tanto, 6 segundos como mucho. Abrir el
+documento sale del tiempo de la primera página que se dibuja.
 
 ## Medidas
 
@@ -196,5 +224,18 @@ Las notas de verdad son las que mida la arena en su máquina y con su semilla.
 
 ## Licencia
 
-MIT o Apache-2.0, a elegir. Los datos de terceros que van en el binario (fuentes y CMaps) están en
-[NOTICE.md](NOTICE.md).
+H1st0ry PDF lo ha creado y lo mantiene [felipe9962](https://github.com/felipe9962). Se publica con la
+licencia [Apache-2.0](LICENSE): puedes usarlo, cambiarlo y redistribuirlo, también dentro de otro
+programa y con otro nombre, con las condiciones de su sección 4:
+
+- dar una copia de la licencia;
+- decir, en los ficheros que cambies, que los has cambiado;
+- conservar los avisos de autoría del código, y
+- llevar una copia legible del aviso de [NOTICE](NOTICE), que dice de quién es y de dónde viene, en tu
+  propio NOTICE, en tu documentación o donde tu programa muestre los avisos de terceros.
+
+Los nombres «H1st0ry» y «H1st0ry PDF» no entran en la licencia más que para decir de dónde viene una
+obra derivada. `h1st0ry --version` y el cuadro de datos del documento del visor llevan ese mismo crédito.
+
+Las versiones hasta la 0.1.7 se publicaron con licencia MIT o Apache-2.0, a elegir, y así siguen. Los
+datos de terceros que van en el binario (fuentes y CMaps) están en [TERCEROS.md](TERCEROS.md).

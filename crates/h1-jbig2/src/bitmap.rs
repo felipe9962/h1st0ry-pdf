@@ -399,6 +399,7 @@ mod tests {
         let budget = Budget::new(&Limits {
             max_pixels: 1_000_000,
             max_alloc_bytes: 1_000_000,
+            until: None,
         });
         // Leaves about 4 units for each of the million pixels.
         budget.spend(1 << 26).unwrap();

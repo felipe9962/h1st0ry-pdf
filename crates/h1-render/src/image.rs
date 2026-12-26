@@ -98,6 +98,9 @@ impl Shader for TexView {
 struct ImageRows {
     rect: IRect,
     rows: Rows,
+    /// Whether its columns run from the right of the device to the left, and whether its rows run
+    /// from the bottom up: the rows that are drawn are then put the other way round.
+    back: (bool, bool),
     /// What tells it from every other there has been.
     id: u64,
     /// As that of a [`LayerShader`].
@@ -122,8 +125,8 @@ thread_local! {
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 impl ImageRows {
-    fn new(rect: IRect, rows: Rows) -> ImageRows {
-        ImageRows { rect, rows, id: DRAWN.fetch_add(1, Ordering::Relaxed) + 1, solid: OnceLock::new() }
+    fn new(rect: IRect, rows: Rows, back: (bool, bool)) -> ImageRows {
+        ImageRows { rect, rows, back, id: DRAWN.fetch_add(1, Ordering::Relaxed) + 1, solid: OnceLock::new() }
     }
 
     /// The part of `rect` left when the rows and columns at its edges that let something be seen
@@ -149,6 +152,10 @@ impl ImageRows {
             if ((least(&across[x0..x1]) * least(&down[y0..y1])) as f32) < OPAQUE {
                 return IRect::EMPTY;
             }
+            // Counted so far as the image has them; on the device from the other end when it is
+            // the other way round.
+            let (x0, x1) = if self.back.0 { (w - x1, w - x0) } else { (x0, x1) };
+            let (y0, y1) = if self.back.1 { (h - y1, h - y0) } else { (y0, y1) };
             IRect { x0: r.x0 + x0 as i32, y0: r.y0 + y0 as i32, x1: r.x0 + x1 as i32, y1: r.y0 + y1 as i32 }
         })
     }
@@ -183,7 +190,22 @@ impl Shader for ImageRows {
                 let end = until.min(r.y1).min(y.saturating_add(most)).max(y + 1);
                 k.id = 0;
                 k.px.resize((end - y) as usize * w * 4, 0.0);
-                self.rows.draw((y - r.y0) as usize..(end - r.y0) as usize, &mut k.px);
+                let (a, b) = ((y - r.y0) as usize, (end - r.y0) as usize);
+                let h = r.height() as usize;
+                self.rows.draw(if self.back.1 { h - b..h - a } else { a..b }, &mut k.px);
+                match self.back {
+                    (false, false) => {}
+                    // Every pixel the other way round is both at once.
+                    (true, true) => k.px.as_chunks_mut::<4>().0.reverse(),
+                    (true, false) => k.px.chunks_exact_mut(w * 4).for_each(|row| row.as_chunks_mut::<4>().0.reverse()),
+                    (false, true) => {
+                        let n = b - a;
+                        for i in 0..n / 2 {
+                            let (head, tail) = k.px.split_at_mut((n - 1 - i) * w * 4);
+                            head[i * w * 4..][..w * 4].swap_with_slice(&mut tail[..w * 4]);
+                        }
+                    }
+                }
                 (k.id, k.y0, k.y1) = (self.id, y, end);
             }
             let at = ((y - k.y0) as usize * w + (x0 - r.x0) as usize) * 4;
@@ -264,22 +286,24 @@ impl Interp<'_> {
         if self.hidden() {
             return;
         }
-        let known = if s.id.num != 0 { self.cache.images.get(&s.id).cloned() } else { None };
+        let known = if s.id.num != 0 { self.cache.image(&s.id) } else { None };
         let img = match known {
             Some(i) => i,
             None => {
                 let i = Image::load(self.doc, s, self.res.as_deref()).map(Arc::new);
                 if s.id.num != 0 {
-                    if self.cache.images.len() >= MAX_IMAGES {
-                        self.cache.images.clear();
-                    }
-                    self.cache.images.insert(s.id, i.clone());
+                    self.cache.keep_image(s.id, i.clone(), MAX_IMAGES);
                 }
                 i
             }
         };
         if let Some(img) = img {
             self.paint_image(&img);
+            if s.id.num != 0 {
+                self.cache.weigh_image(&s.id, img.kept());
+            }
+            // Its samples are made as it is painted, and one whose time ran out meanwhile is not.
+            self.clock();
         }
     }
 
@@ -290,6 +314,7 @@ impl Interp<'_> {
         }
         if let Some(img) = Image::load_inline(self.doc, &dict, data, self.res.as_deref()) {
             self.paint_image(&img);
+            self.clock();
         }
     }
 
@@ -393,10 +418,11 @@ impl Interp<'_> {
         let (w, h) = (region.width() as u32, region.height() as u32);
         let fill = self.t.gs.fill.rgb;
         let (src, pw, ph) = if turned { ([ya, xa, yb, xb], h, w) } else { ([xa, ya, xb, yb], w, h) };
-        // The pixels of one that stands as its samples lie need not be put in another order.
-        let by_rows = !turned && kx > 0.0 && ky > 0.0;
+        // The pixels of one whose rows are rows of the device can be made as they are asked for,
+        // whichever way they run.
+        let by_rows = !turned;
         let pm = match img.render_straight(self.doc, src, pw, ph, fill, by_rows, self.deadline)? {
-            Straight::Rows(rows) => return Some(Arc::new(ImageRows::new(region, rows))),
+            Straight::Rows(rows) => return Some(Arc::new(ImageRows::new(region, rows, (kx < 0.0, ky < 0.0)))),
             Straight::Pixels(pm) => pm,
         };
         let (w, h, pw, ph) = (w as usize, h as usize, pw as usize, ph as usize);

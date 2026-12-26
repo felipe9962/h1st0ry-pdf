@@ -845,6 +845,20 @@ impl Canvas {
         }
     }
 
+    /// Paints, through the clip, letters whose shape is still to be worked out: a canvas that
+    /// records leaves that for when it is played.
+    pub fn fill_later(&mut self, later: h1_core::later::Later, clip: &Clip, p: &Paint<'_>) {
+        match &mut self.tape {
+            Some(t) => t.later(later, clip, p),
+            None => {
+                if let Some(mut s) = later.make(&mut h1_core::raster::Raster::new()) {
+                    s.lone = true;
+                    self.fill_mask(Mask::Shape(s), clip, p);
+                }
+            }
+        }
+    }
+
     /// Paints a mask through the clip.
     pub fn fill_mask(&mut self, m: Mask, clip: &Clip, p: &Paint<'_>) {
         match (&mut self.tape, m) {

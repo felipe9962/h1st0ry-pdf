@@ -1105,7 +1105,7 @@ fn compare_samples(streams: &[(String, Vec<u8>)], flat: &Flat, tol: f64) {
 
 #[test]
 fn jpeg() {
-    let limits = h1_jpeg::Limits { max_pixels: 1 << 20, max_alloc_bytes: 1 << 24 };
+    let limits = h1_jpeg::Limits { max_pixels: 1 << 20, max_alloc_bytes: 1 << 24, until: None };
     let rgb = sample!("h1-jpeg", "rgb_444.jpg").to_vec();
     let grey = sample!("h1-jpeg", "gray.jpg").to_vec();
     let ycck = sample!("h1-jpeg", "adobe_ycck.jpg").to_vec();
@@ -1132,7 +1132,7 @@ fn jpeg() {
 
 #[test]
 fn jpeg_2000() {
-    let limits = h1_jpx::Limits { max_pixels: 1 << 20, max_alloc_bytes: 1 << 26 };
+    let limits = h1_jpx::Limits { max_pixels: 1 << 20, max_alloc_bytes: 1 << 26, until: None };
     let decode = |d: &[u8]| h1_jpx::decode(d, 0, &limits).unwrap();
     // The colour space may be missing, and then it is that of the codestream.
     for (data, cs) in [

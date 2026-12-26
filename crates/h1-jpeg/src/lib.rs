@@ -6,14 +6,21 @@
 //! and progressive Huffman (SOF2) JPEG images per ITU-T T.81, JFIF 1.02, Adobe TN 5116,
 //! and PDF `/DCTDecode` color transform rules.
 
+mod abreast;
 mod entropy;
 mod huffman;
 mod idct;
 mod marker;
 mod upsample;
 
-use std::fmt;
+#[cfg(test)]
+mod tests;
 
+use std::fmt;
+use std::time::Instant;
+
+pub use crate::abreast::Each;
+use crate::abreast::{Plan, decode_sequential_abreast};
 use crate::entropy::{
     CoeffPlane, decode_progressive_scan, decode_sequential_scan_into_planes,
     decode_sequential_streaming,
@@ -36,6 +43,18 @@ const MID_GRAY: u8 = 128;
 pub struct Limits {
     pub max_pixels: u64,
     pub max_alloc_bytes: usize,
+    /// When to give up, however little is left to do: nobody waits for the picture after that.
+    /// It is looked at between scans, and a file may have hundreds over the whole picture.
+    pub until: Option<Instant>,
+}
+
+impl Limits {
+    fn late(&self) -> Result<(), Error> {
+        match self.until {
+            Some(until) if Instant::now() >= until => Err(Error::LimitExceeded("time")),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Default for Limits {
@@ -43,6 +62,7 @@ impl Default for Limits {
         Self {
             max_pixels: 1u64 << 28,
             max_alloc_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB
+            until: None,
         }
     }
 }
@@ -266,6 +286,39 @@ pub fn decode(
     scale_denom: u8,
     limits: &Limits,
 ) -> Result<Decoded, Error> {
+    decode_with(data, color_transform, scale_denom, limits, None)
+}
+
+/// [`decode`], with what does not have to be done in order shared out among `width` threads by
+/// `each`, which calls a function with every number below another and returns when all the calls
+/// have. The pixels are those of [`decode`], and so is what is refused.
+pub fn decode_abreast(
+    data: &[u8],
+    color_transform: Option<bool>,
+    scale_denom: u8,
+    limits: &Limits,
+    width: usize,
+    each: Each<'_>,
+) -> Result<Decoded, Error> {
+    decode_with(data, color_transform, scale_denom, limits, Some(Share { width, each, room: None }))
+}
+
+/// Whom the work is shared out among.
+#[derive(Clone, Copy)]
+struct Share<'a> {
+    width: usize,
+    each: Each<'a>,
+    /// MCU rows to keep at a time whatever the image is like: the tests ask for it.
+    room: Option<usize>,
+}
+
+fn decode_with(
+    data: &[u8],
+    color_transform: Option<bool>,
+    scale_denom: u8,
+    limits: &Limits,
+    share: Option<Share<'_>>,
+) -> Result<Decoded, Error> {
     if !matches!(scale_denom, 1 | 2 | 4 | 8) {
         return Err(Error::InvalidParameter(
             "scale_denom must be 1, 2, 4, or 8",
@@ -441,6 +494,38 @@ pub fn decode(
             (max_mcu_rows, 0, max_out_bytes)
         };
 
+        // The same pixels with the work shared out, when there is someone to share it with, enough
+        // of it, and room for what is kept meanwhile.
+        if let Some(share) = share
+            && frame.height > 0
+            && let Some(plan) = Plan::new(&frame, &first_scan, &layout, max_mcu_rows, share.width, share.room)
+            && let Some(kept) = plan.bytes()
+            && initial_out_bytes.checked_add(kept).is_some_and(|all| all <= limits.max_alloc_bytes)
+        {
+            let mut output = vec![0u8; initial_out_bytes];
+            decode_sequential_abreast(
+                data,
+                pos,
+                &frame,
+                &first_scan,
+                &dc_tables,
+                &ac_tables,
+                &qtables,
+                restart_interval,
+                &layout,
+                max_mcu_rows,
+                &plan,
+                share.each,
+                &mut output,
+            )?;
+            return Ok(Decoded {
+                width: layout.out_width as u32,
+                height: frame.height.div_ceil(u32::from(scale_denom)),
+                components: nc as u8,
+                data: output,
+            });
+        }
+
         let mut output = Vec::with_capacity(initial_out_bytes);
 
         let mut emitter = RowEmitter::new(layout.clone());
@@ -580,6 +665,7 @@ pub fn decode(
 
         loop {
             scan_count += 1;
+            limits.late()?;
             let outcome = decode_sequential_scan_into_planes(
                 data,
                 pos,
@@ -691,6 +777,7 @@ pub fn decode(
 
     loop {
         scan_count += 1;
+        limits.late()?;
         let outcome = match decode_progressive_scan(
             data,
             pos,

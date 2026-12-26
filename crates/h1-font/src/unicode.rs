@@ -7,7 +7,7 @@ use crate::cmap::{CMap, Code, Ordering, cid_to_unicode};
 use crate::encoding::{Base, Encoding};
 use crate::rangemap::RangeMap;
 use crate::substitute::{Kind as Look, Substitute, Traits};
-use crate::{Font, Glyph, Kind, NO_GLYPH, data, faces, names};
+use crate::{Font, Glyph, Kind, NO_GLYPH, PIECE, data, faces, names};
 use h1_core::doc::Document;
 use h1_core::object::{Dict, Object};
 use std::collections::HashMap;
@@ -66,28 +66,37 @@ impl FontText {
     /// with the text it stands for: "" when nothing in the file tells, several letters for a
     /// ligature.
     pub fn decode(&self, font: &Font, text: &[u8], mut f: impl FnMut(&Glyph, &str)) {
-        let mut glyphs = Vec::with_capacity(text.len());
-        font.decode(text, &mut glyphs);
+        // A piece at a time: a string can be longer than there is memory for all its characters.
+        let mut glyphs = Vec::with_capacity(text.len().min(PIECE));
         let mut buf = String::new();
-        match &font.kind {
-            Kind::Simple(_) | Kind::Type3(..) => {
-                for g in &glyphs {
-                    buf.clear();
-                    self.simple(font, g, &mut buf);
-                    f(g, &buf);
+        let mut text = text;
+        while !text.is_empty() {
+            glyphs.clear();
+            let taken = font.decode_some(text, PIECE, &mut glyphs);
+            match &font.kind {
+                Kind::Simple(_) | Kind::Type3(..) => {
+                    for g in &glyphs {
+                        buf.clear();
+                        self.simple(font, g, &mut buf);
+                        f(g, &buf);
+                    }
+                }
+                Kind::Composite(c) => {
+                    let mut rest = text;
+                    for g in &glyphs {
+                        // The same cut `Font::decode` made; only it knows how long each code was.
+                        let Some(code) = c.cmap.next_code(rest) else { break };
+                        rest = rest.get(usize::from(code.len.max(1))..).unwrap_or(&[]);
+                        buf.clear();
+                        self.composite(font, &c.cmap, code, g, &mut buf);
+                        f(g, &buf);
+                    }
                 }
             }
-            Kind::Composite(c) => {
-                let mut rest = text;
-                for g in &glyphs {
-                    // The same cut `Font::decode` made; only it knows how long each code was.
-                    let Some(code) = c.cmap.next_code(rest) else { break };
-                    rest = rest.get(usize::from(code.len.max(1))..).unwrap_or(&[]);
-                    buf.clear();
-                    self.composite(font, &c.cmap, code, g, &mut buf);
-                    f(g, &buf);
-                }
+            if taken == 0 {
+                break;
             }
+            text = &text[taken.min(text.len())..];
         }
     }
 

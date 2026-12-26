@@ -10,6 +10,7 @@ use streams::{GLOBALS, PAGE_1, PAGE_2, PAGE_3, bytes};
 const SMALL: Limits = Limits {
     max_pixels: 1 << 16,
     max_alloc_bytes: 1 << 20,
+    until: None,
 };
 
 /// Decodes a stream and checks the page, if there is one.

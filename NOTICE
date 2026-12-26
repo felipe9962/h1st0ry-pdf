@@ -1,0 +1,54 @@
+H1st0ry PDF
+Copyright 2026 felipe9962
+
+H1st0ry PDF es un lector de PDF con motor propio, escrito desde cero en
+Rust. Lo ha creado y lo mantiene felipe9962.
+
+    https://github.com/felipe9962/h1st0ry-pdf
+
+Se publica con la Licencia Apache, versión 2.0 (fichero LICENSE). Quien
+distribuya este programa, una parte de él o una obra derivada tiene que,
+según la sección 4 de la licencia:
+
+  - dar con ella una copia de la licencia;
+  - poner en los ficheros que haya cambiado un aviso bien visible de que
+    los ha cambiado;
+  - conservar los avisos de autoría que lleva el código, y
+  - llevar una copia legible de este aviso: en un fichero NOTICE, en la
+    documentación o donde el programa muestre los avisos de terceros.
+
+La licencia no da permiso para usar los nombres «H1st0ry» y «H1st0ry PDF»
+salvo para decir de dónde viene la obra (sección 6).
+
+Este resumen no cambia la licencia: lo que vale es su texto.
+
+----------------------------------------------------------------------
+
+H1st0ry PDF is a PDF reader with its own engine, written from scratch in
+Rust. Created and maintained by felipe9962.
+
+    https://github.com/felipe9962/h1st0ry-pdf
+
+Licensed under the Apache License, Version 2.0 (see the LICENSE file).
+Under section 4 of the licence, whoever distributes this program, a part
+of it or a derivative work must:
+
+  - give recipients a copy of the licence;
+  - mark the files they changed with a prominent notice saying so;
+  - keep the attribution notices the source carries, and
+  - carry a readable copy of this notice: in a NOTICE file, in the
+    documentation or wherever the program displays third-party notices.
+
+The licence grants no permission to use the names "H1st0ry" and
+"H1st0ry PDF" except to say where the work comes from (section 6).
+
+This summary does not change the licence: its text is what counts.
+
+----------------------------------------------------------------------
+
+Los datos de terceros que van dentro del binario (fuentes, CMaps, listas
+de glifos y el diccionario de Brotli) tienen cada uno su licencia: están
+en TERCEROS.md.
+
+Third-party data shipped inside the binary (fonts, CMaps, glyph lists and
+the Brotli dictionary) keep their own licences: see TERCEROS.md.

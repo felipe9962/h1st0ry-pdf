@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
+use std::time::Instant;
 
 use crate::Error;
 
@@ -18,6 +19,8 @@ pub struct Limits {
     pub max_pixels: u64,
     /// Maximum memory held at any one time by the decoder, in bytes, the page included.
     pub max_alloc_bytes: u64,
+    /// When to give up, however little is left to do: nobody waits for the page after that.
+    pub until: Option<Instant>,
 }
 
 /// What the memory allocator needs for an allocation besides its contents, more or less.
@@ -34,9 +37,13 @@ impl Default for Limits {
         Self {
             max_pixels: 1 << 28,
             max_alloc_bytes: 1 << 30,
+            until: None,
         }
     }
 }
+
+/// Work done between two looks at the clock: some thousandths of a second.
+const LOOK: u64 = 1 << 20;
 
 /// Work every stream may use whatever `max_pixels` is, in the units of [`Budget::spend`].
 const BASE_WORK: u64 = 1 << 26;
@@ -46,6 +53,11 @@ struct Inner {
     max_bytes: u64,
     held: Cell<u64>,
     work: Cell<u64>,
+    until: Option<Instant>,
+    /// Work spent since the clock was last looked at.
+    unseen: Cell<u64>,
+    /// The clock said that the time was over.
+    late: Cell<bool>,
 }
 
 /// Shared account of what a call to `decode` has used. Cloning gives another handle to the same account.
@@ -64,6 +76,9 @@ impl Budget {
                     .saturating_mul(4)
                     .saturating_add(BASE_WORK),
             ),
+            until: limits.until,
+            unseen: Cell::new(0),
+            late: Cell::new(false),
         }))
     }
 
@@ -88,6 +103,20 @@ impl Budget {
     /// Takes `units` from the work allowance. One unit is about the time to decode one pixel with
     /// arithmetic coding; what is charged for everything else comes from measuring it.
     pub fn spend(&self, units: u64) -> Result<(), Error> {
+        if let Some(until) = self.0.until {
+            let unseen = self.0.unseen.get().saturating_add(units);
+            if unseen < LOOK {
+                self.0.unseen.set(unseen);
+            } else {
+                self.0.unseen.set(0);
+                if Instant::now() >= until {
+                    // Leave nothing, so that the rest of the stream fails fast too.
+                    self.0.work.set(0);
+                    self.0.late.set(true);
+                    return Err(Error::LimitExceeded("time"));
+                }
+            }
+        }
         match self.0.work.get().checked_sub(units) {
             Some(left) => {
                 self.0.work.set(left);
@@ -99,6 +128,11 @@ impl Budget {
                 Err(Error::LimitExceeded("decoding work"))
             }
         }
+    }
+
+    /// Whether the time was over before the work was: what there is then is not the page.
+    pub fn late(&self) -> bool {
+        self.0.late.get()
     }
 
     /// Fails, without spending anything, if `units` of work could not be spent.
@@ -281,6 +315,7 @@ mod tests {
         Budget::new(&Limits {
             max_pixels,
             max_alloc_bytes,
+            until: None,
         })
     }
 

@@ -671,22 +671,49 @@ fn parallel(cx: &Ctx, b: IRect) -> Cov {
     thread_local! {
         static WORK: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
     }
-    let n = (b.height() as usize).div_ceil(PAR_ROWS);
-    let parts: Vec<std::sync::Mutex<Option<Cov>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-    crate::sys::pool().run(n, |i| {
+    // The rows of each part, and whether they are all the same as its first (see [`sweep::upright`]):
+    // that one is made and the others are it again, however many they are.
+    let mut jobs: Vec<(i32, i32, bool)> = Vec::with_capacity((b.height() as usize).div_ceil(PAR_ROWS));
+    // Parts that go without asking whether their rows are the same, and how many the next time
+    // they are not adds.
+    let (mut wait, mut pause) = (0u32, 1u32);
+    let mut y = b.y0;
+    while y < b.y1 {
+        if wait == 0 {
+            let same = sweep::upright(cx, y, b.y1);
+            if same >= 2 {
+                jobs.push((y, y + same, true));
+                y += same;
+                pause = 1;
+                continue;
+            }
+            wait = pause;
+            pause = (2 * pause).min(32);
+        }
+        wait -= 1;
+        let end = (y + PAR_ROWS as i32).min(b.y1);
+        jobs.push((y, end, false));
+        y = end;
+    }
+    let parts: Vec<std::sync::Mutex<Option<Cov>>> = jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    crate::sys::pool().run(jobs.len(), |i| {
         WORK.with(|cell| {
             let mut ws = cell.borrow_mut();
-            let y0 = b.y0 + (i * PAR_ROWS) as i32;
-            let y1 = (y0 + PAR_ROWS as i32).min(b.y1);
-            sweep::rows(cx, &mut ws, y0, y1);
+            let (y0, y1, same) = jobs[i];
+            if same {
+                sweep::rows(cx, &mut ws, y0, y0 + 1);
+                ws.out.repeat_row(y1 - y0 - 1);
+            } else {
+                sweep::rows(cx, &mut ws, y0, y1);
+            }
             *parts[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(std::mem::take(&mut ws.out));
         });
     });
     let mut out = Cov::new(b.y0);
-    for p in parts {
+    for (p, (y0, y1, _)) in parts.into_iter().zip(&jobs) {
         match p.into_inner().unwrap_or_else(|e| e.into_inner()) {
             Some(c) => out.append(&c),
-            None => out.skip_rows(PAR_ROWS as i32),
+            None => out.skip_rows(y1 - y0),
         }
     }
     out

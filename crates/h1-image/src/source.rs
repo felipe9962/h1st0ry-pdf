@@ -110,6 +110,15 @@ impl<'d> Samples<'d> {
         of(self) == of(other)
     }
 
+    /// Bytes they take.
+    fn bytes(&self) -> usize {
+        let body = match &self.body {
+            Body::Bytes(b) => b.len(),
+            Body::Flate { data, .. } => data.len(),
+        };
+        body + self.alpha.as_ref().map_or(0, |a| a.0.len())
+    }
+
     /// To be shared with later calls, with nothing borrowed, if it takes up to `most` bytes.
     fn keep(self, most: usize) -> Access<'d> {
         let Samples { body, width, height, extent, shift, stride, conv, role, alpha, level } = self;
@@ -433,6 +442,14 @@ impl Layer {
         Some(data)
     }
 
+    /// Bytes of the samples it keeps for the next time they are asked for.
+    pub fn kept(&self) -> usize {
+        match &*lock(&self.cache) {
+            Cache::Full(s) => s.bytes(),
+            _ => 0,
+        }
+    }
+
     /// The samples, to be shown `scale` times smaller. Those that fit are kept for the next time.
     pub fn samples<'d>(&self, doc: &'d Document, scale: f64, deadline: Option<Instant>) -> Option<Access<'d>> {
         let level = self.level_for(doc, scale);
@@ -570,8 +587,9 @@ impl Layer {
         let data = self.run_stages(doc, self.stages.len(), MAX_BYTES, deadline)?;
         let info = h1_jpeg::info(&data).ok();
         let transform = self.codec_params.as_ref().and_then(|d| doc.key_int(d, b"ColorTransform")).map(|v| v != 0);
-        let limits = h1_jpeg::Limits { max_pixels: believable(data.len()), max_alloc_bytes: MAX_BYTES };
-        let out = h1_jpeg::decode(&data, transform, 1 << level, &limits).ok()?;
+        let limits = h1_jpeg::Limits { max_pixels: believable(data.len()), max_alloc_bytes: MAX_BYTES, until: deadline };
+        let pool = h1_core::sys::pool();
+        let out = h1_jpeg::decode_abreast(&data, transform, 1 << level, &limits, pool.width(), &|n, f| pool.run(n, f)).ok()?;
         let nc = out.components as usize;
         let mut bytes = out.data;
         let cs = self.space_for(nc, ColorSpace::device(if nc == 2 { 1 } else { nc }), &mut bytes)?;
@@ -621,7 +639,7 @@ impl Layer {
         use h1_jpx::ColorSpace as Own;
         let data = self.run_stages(doc, self.stages.len(), MAX_BYTES, deadline)?;
         let info = h1_jpx::info(&data).ok()?;
-        let limits = h1_jpx::Limits { max_pixels: believable(data.len()), max_alloc_bytes: 2 * MAX_BYTES };
+        let limits = h1_jpx::Limits { max_pixels: believable(data.len()), max_alloc_bytes: 2 * MAX_BYTES, until: deadline };
         // A palette of the document's replaces the one in the file: the samples are its indices.
         let indexed = matches!(self.cs.as_deref(), Some(ColorSpace::Indexed { .. }));
         let plain = indexed && info.has_palette;
@@ -723,6 +741,7 @@ impl Layer {
         let limits = h1_jbig2::Limits {
             max_pixels: declared.saturating_mul(2).clamp(1 << 24, 1 << 30),
             max_alloc_bytes: MAX_BYTES as _,
+            until: deadline,
         };
         let mut out = h1_jbig2::decode(&data, globals.as_deref(), &limits).ok()?;
         // There 1 is black; in a PDF the filter gives 0 for black.

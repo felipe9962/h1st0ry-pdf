@@ -15,8 +15,9 @@ use std::time::Instant;
 
 use h1_core::cov::Cov;
 use h1_core::geom::IRect;
+use h1_core::later::Later;
 use h1_core::raster::{Raster, Scratch, Shape};
-use h1_core::sys::{SharedMut, pool};
+use h1_core::sys::{SharedMut, limit, pool};
 
 use crate::canvas::{Blend, Canvas, Chain, Clip, Coat, Paint, Shader, SoftMask, Source, dabs, dabs_in, rgb8};
 use crate::clip::{
@@ -36,6 +37,9 @@ const MAX_CMDS: usize = 1 << 17;
 const MAX_BYTES: usize = 384 << 20;
 /// Bytes of images, shadings and masks kept before the tape is played ahead of time.
 const MAX_HELD: usize = 512 << 20;
+/// Shapes left for later that a thread makes at a time (see [`Tape::ripen`]): a handful, since
+/// one may be a line of letters and the next a single one.
+const RIPEN: usize = 8;
 /// Values (pixels × 4) of a band canvas: about what fits in a second-level cache.
 pub(crate) const BAND_VALUES: i32 = 1 << 17;
 /// Parts of that size below which work is not shared out among the threads: waking them costs
@@ -142,8 +146,23 @@ enum Cmd {
     /// A fill and the stroke over it, painted as one object (see [`Canvas::fill_both`]).
     Both { fill: Shape, stroke: Shape, clip: Clip, pens: Box<[Pen; 2]> },
     Area { clip: Clip, pen: Pen },
+    /// A shape still to be made (see [`Tape::later`]). None is left when the bands are painted.
+    Later { later: Box<Unripe>, clip: Clip, pen: Pen },
+    /// What is left of one that came to nothing: no band has it.
+    Gone,
     Push { rect: IRect, isolated: bool, knockout: bool, track_alpha: bool },
     Pop { clip: Clip, alpha: f32, blend: Blend, smask: Option<Arc<SoftMask>> },
+}
+
+/// A shape left for later, and what was counted for it when it was recorded.
+struct Unripe {
+    later: Later,
+    /// Where the paint of the group it was recorded in can reach.
+    rect: IRect,
+    work: u64,
+    bytes: usize,
+    /// Its paint is a plain colour laid the usual way.
+    plain: bool,
 }
 
 pub struct Tape {
@@ -152,6 +171,8 @@ pub struct Tape {
     /// Rows per band.
     rows: i32,
     cmds: Vec<Cmd>,
+    /// The operations whose shape is still to be made, in order.
+    laters: Vec<u32>,
     /// Indices into `cmds` for every band, in order, and its runs of dabs (see `DABS`).
     bins: Vec<Vec<u32>>,
     /// The dabs of every band.
@@ -198,6 +219,12 @@ pub struct Tape {
     /// The buffers behind the paint of the operations recorded, and how many bytes they are.
     buffers: HashSet<usize>,
     holding: usize,
+    /// On a tape that is held, the clips and the buffers it has come to keep since it was last asked
+    /// (see [`Tape::weight`]), which other tapes may keep as well: what tells each from the others,
+    /// and its bytes…
+    fresh: Vec<(usize, usize)>,
+    /// … and how many of `bytes` are of such clips.
+    shared: usize,
     /// The band canvases watch for edges that meet (see `canvas::Probe`).
     watch: bool,
     /// How many met, in the bands painted so far that are not kept.
@@ -334,6 +361,7 @@ impl Tape {
             h,
             rows,
             cmds: Vec::new(),
+            laters: Vec::new(),
             bins: (0..n).map(|_| Vec::new()).collect(),
             dabs: (0..n).map(|_| Vec::new()).collect(),
             stores: Vec::new(),
@@ -357,6 +385,8 @@ impl Tape {
             clips: HashSet::new(),
             buffers: HashSet::new(),
             holding: 0,
+            fresh: Vec::new(),
+            shared: 0,
             watch: false,
             met: AtomicU64::new(0),
             work: 0,
@@ -396,6 +426,14 @@ impl Tape {
         t
     }
 
+    /// What a tape that is held weighs: the bytes of coverage, outlines and marks recorded on it,
+    /// which are its own, and the clips and buffers it has come to keep alive since this was last
+    /// asked, each with something that tells it from the others and its bytes. Those may be kept by
+    /// other tapes as well, and are in memory once.
+    pub fn weight(&mut self) -> (usize, Vec<(usize, usize)>) {
+        (self.bytes.saturating_sub(self.shared) + self.specks.bytes(), std::mem::take(&mut self.fresh))
+    }
+
     /// Whether a tape that is held has grown as long as one that would have been played.
     pub fn long(&self) -> bool {
         // The marks gathered count too on a tape that is held: they are written down one by one.
@@ -427,6 +465,7 @@ impl Tape {
         std::mem::swap(&mut self.specks, &mut other.specks);
         let base = self.cmds.len() as u32;
         self.cmds.append(&mut other.cmds);
+        self.laters.extend(other.laters.iter().map(|k| k + base));
         let first = self.stores.len() as u32 + 1;
         self.stores.append(&mut other.stores);
         for b in 0..self.bins.len() {
@@ -484,6 +523,10 @@ impl Tape {
         self.bytes += other.bytes;
         self.work += other.work;
         self.holding += other.holding;
+        if self.held {
+            self.shared += other.shared;
+            self.fresh.append(&mut other.fresh);
+        }
         self.clips.extend(&other.clips);
         self.nested |= other.nested;
         self.buffers.extend(&other.buffers);
@@ -792,6 +835,10 @@ impl Tape {
                 break;
             }
             self.bytes += n.bytes;
+            if self.held {
+                self.shared += n.bytes;
+                self.fresh.push((n as *const ClipNode as usize, n.bytes));
+            }
             self.work += 4 * n.bytes as u64;
             cur = n.parent.as_deref();
         }
@@ -815,11 +862,22 @@ impl Tape {
     fn note(&mut self, id: usize, bytes: usize) {
         if self.buffers.insert(id) {
             self.holding += bytes;
+            if self.held {
+                self.fresh.push((id, bytes));
+            }
         }
     }
 
     fn ahead(&mut self) {
         if !self.held && self.long() {
+            self.play();
+        }
+    }
+
+    /// Paints what is recorded now, as when the tape has grown long, so that what it keeps alive
+    /// can go. A tape that is held keeps it all the same.
+    pub fn press(&mut self) {
+        if !self.held && !self.cmds.is_empty() {
             self.play();
         }
     }
@@ -868,6 +926,144 @@ impl Tape {
             self.hold_paint(p);
         }
         self.ahead();
+    }
+
+    /// Paints a shape that is still to be worked out and shares no border with anything: letters.
+    /// It is made when the tape is played, by every thread (see [`Tape::ripen`]), and all the rest
+    /// is as if [`Tape::shape`] had been given the shape here.
+    pub fn later(&mut self, later: Later, clip: &Clip, p: &Paint<'_>) {
+        if self.skip(p) {
+            return;
+        }
+        let b = later.bounds().intersect(&clip.rect);
+        let r = self.rect();
+        if b.x0 >= b.x1 || b.y0.max(r.y0) >= b.y1.min(r.y1) || r.x0 >= r.x1 {
+            // No band would have it, but what it counts for is told by the shape.
+            return self.ripe(later, clip, p);
+        }
+        if !clip.is_rect() {
+            Self::warn(p);
+        }
+        let bytes = later.bytes();
+        let before = self.work;
+        self.bytes += bytes;
+        self.effort(b, Some(p), bytes);
+        let plain = matches!(p.src, Source::Solid(_)) && p.blend == Blend::Normal && p.smask.is_none();
+        let unripe = Unripe { later, rect: r, work: self.work - before, bytes, plain };
+        let filed = self.file(b.y0, b.y1, Cmd::Later { later: Box::new(unripe), clip: clip.clone(), pen: Pen::of(p) });
+        debug_assert!(filed, "a shape left for later that no band has");
+        if filed {
+            self.laters.push(self.cmds.len() as u32 - 1);
+            self.hold(clip);
+            self.hold_paint(p);
+        }
+        self.ahead();
+    }
+
+    /// [`Tape::later`] with the shape made here and now.
+    fn ripe(&mut self, later: Later, clip: &Clip, p: &Paint<'_>) {
+        let made = WORK.with(|w| match w.try_borrow_mut() {
+            Ok(mut w) => later.make(&mut w.raster),
+            Err(_) => later.make(&mut Raster::new()),
+        });
+        if let Some(mut shape) = made {
+            shape.lone = true;
+            self.shape(shape, clip, p);
+        }
+    }
+
+    /// Whether it is time to give up, by the clock.
+    /// Does `f`, whose shapes stop short on whatever thread makes them once the time to paint is
+    /// out (see [`Tape::until`]): one shape may take longer alone than there is for the page.
+    fn in_time(&self, f: impl FnOnce()) {
+        let within = limit(self.until);
+        f();
+        if within.passed() {
+            self.late.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn out_of_time(&self) -> bool {
+        if self.until.is_some_and(|t| Instant::now() >= t) {
+            self.late.store(true, Ordering::Relaxed);
+        }
+        self.late.load(Ordering::Relaxed)
+    }
+
+    /// Makes the shapes left for later (see [`Tape::later`]), on every thread, and leaves the tape
+    /// as if each had been recorded made: filed under the bands it does touch and counted for what
+    /// it is. One that comes to nothing, or is not made because time is up, is not painted.
+    fn ripen(&mut self) {
+        if self.laters.is_empty() {
+            return;
+        }
+        let _p = h1_core::prof!("tape.ripen");
+        let laters = std::mem::take(&mut self.laters);
+        let mut made: Vec<Option<Shape>> = Vec::new();
+        made.resize_with(laters.len(), || None);
+        {
+            let shared = SharedMut::new(&mut made[..]);
+            let me = &*self;
+            let laters = &laters[..];
+            me.in_time(|| {
+                pool().run(laters.len().div_ceil(RIPEN), |j| {
+                    if me.out_of_time() {
+                        return;
+                    }
+                    let make = |raster: &mut Raster| {
+                        for i in j * RIPEN..((j + 1) * RIPEN).min(laters.len()) {
+                            if let Cmd::Later { later, .. } = &me.cmds[laters[i] as usize] {
+                                // SAFETY: every `j` is handed out once, so nobody else writes these.
+                                unsafe { shared.get()[i] = later.later.make(raster) };
+                            }
+                        }
+                    };
+                    WORK.with(|w| match w.try_borrow_mut() {
+                        Ok(mut w) => make(&mut w.raster),
+                        Err(_) => make(&mut Raster::new()),
+                    });
+                })
+            });
+        }
+        let rows = self.rows;
+        // The bands each one is taken out of, as (band, operation).
+        let mut gone: Vec<(u32, u32)> = Vec::new();
+        for (&k, shape) in laters.iter().zip(made) {
+            let Cmd::Later { later, clip, pen } = std::mem::replace(&mut self.cmds[k as usize], Cmd::Gone) else { continue };
+            let Unripe { later, rect: r, work, bytes, plain } = *later;
+            self.work = self.work.saturating_sub(work);
+            self.bytes = self.bytes.saturating_sub(bytes);
+            let told = later.bounds().intersect(&clip.rect);
+            let filed = ((told.y0.max(r.y0) / rows) as u32, ((told.y1.min(r.y1) - 1) / rows) as u32);
+            // The bands it stays in: none so far.
+            let mut stays = (1, 0);
+            if let Some(mut shape) = shape {
+                shape.lone = true;
+                let b = shape.bounds().intersect(&clip.rect);
+                debug_assert!(b.is_empty() || told.x0 <= b.x0 && told.y0 <= b.y0 && told.x1 >= b.x1 && told.y1 >= b.y1, "{b:?} is not within {told:?}");
+                if b.x0 < b.x1 {
+                    // What `Tape::shape` counts.
+                    let seen = b.intersect(&r);
+                    let area = if seen.is_empty() { 0 } else { seen.width() as u64 * seen.height() as u64 };
+                    self.bytes += shape.bytes();
+                    self.work += 256 + area * if plain { 1 } else { 8 } + shape.bytes() as u64;
+                    let (y0, y1) = (b.y0.max(r.y0), b.y1.min(r.y1));
+                    if y0 < y1 {
+                        stays = (((y0 / rows) as u32).max(filed.0), (((y1 - 1) / rows) as u32).min(filed.1));
+                        self.cmds[k as usize] = Cmd::Shape { shape, clip, pen };
+                    }
+                }
+            }
+            for band in filed.0..=filed.1 {
+                if band < stays.0 || band > stays.1 {
+                    gone.push((band, k));
+                }
+            }
+        }
+        gone.sort_unstable();
+        for of_band in gone.chunk_by(|a, b| a.0 == b.0) {
+            strike(&mut self.bins[of_band[0].0 as usize], of_band);
+        }
     }
 
     pub fn both(&mut self, fill: Shape, stroke: Shape, clip: &Clip, pf: &Paint<'_>, ps: &Paint<'_>) {
@@ -1684,12 +1880,15 @@ impl Tape {
                     let c = if lim.is_empty() { None } else { clip.cov_in(lim, whole, raster, cw) };
                     canvas.pop_group_with_cov(clip.rect, c, *alpha, *blend, smask.as_ref());
                 }
+                // No band has them once the shapes left for later are made.
+                Cmd::Later { .. } | Cmd::Gone => {}
             }
         }
     }
 
     /// Plays what has been recorded so far on canvases that stay, and forgets it.
     fn play(&mut self) {
+        self.ripen();
         let n = self.bins.len();
         let mut kept = std::mem::take(&mut self.kept);
         if kept.is_empty() {
@@ -1708,16 +1907,18 @@ impl Tape {
         {
             let shared = SharedMut::new(&mut kept[..]);
             let me = &*self;
-            pool().run(n, |i| {
-                if me.bins[i].is_empty() {
-                    return;
-                }
-                // SAFETY: every band index is handed out once, so the canvases are disjoint.
-                let canvas = unsafe { &mut shared.get()[i] };
-                WORK.with(|w| {
-                    let w = &mut *w.borrow_mut();
-                    me.replay(i, canvas, &mut w.ws, &mut w.raster, &mut w.clip, &mut w.seams);
-                });
+            me.in_time(|| {
+                pool().run(n, |i| {
+                    if me.bins[i].is_empty() {
+                        return;
+                    }
+                    // SAFETY: every band index is handed out once, so the canvases are disjoint.
+                    let canvas = unsafe { &mut shared.get()[i] };
+                    WORK.with(|w| {
+                        let w = &mut *w.borrow_mut();
+                        me.replay(i, canvas, &mut w.ws, &mut w.raster, &mut w.clip, &mut w.seams);
+                    });
+                })
             });
         }
         self.kept = kept;
@@ -1740,6 +1941,8 @@ impl Tape {
         self.clips.clear();
         self.buffers.clear();
         self.holding = 0;
+        self.fresh.clear();
+        self.shared = 0;
     }
 
     /// Paints everything and returns the page as 8-bit RGB.
@@ -1753,6 +1956,7 @@ impl Tape {
         let _p = h1_core::prof!("tape.finish");
         debug_assert!(self.ahead_of_all.is_none(), "a tape that is held is for another");
         self.settle();
+        self.ripen();
         let n = self.bins.len();
         let k = if matches!(k, 2 | 4 | 8) && self.w as usize % k == 0 && self.h as usize % k == 0 { k } else { 1 };
         let stride = self.w as usize / k * 3;
@@ -1775,6 +1979,7 @@ impl Tape {
         {
             let shared = SharedMut::new(&mut out[..]);
             let me = &self;
+            let within = limit(me.until);
             pool().run(n, |i| {
                 // SAFETY: the bands are disjoint row ranges of the output.
                 let all = unsafe { shared.get() };
@@ -1802,12 +2007,56 @@ impl Tape {
                     });
                 }
             });
+            if within.passed() {
+                me.late.store(true, Ordering::Relaxed);
+            }
         }
         let met = self.met.load(Ordering::Relaxed) + self.kept.iter().map(|c| c.met()).sum::<u64>();
         let watched = (self.w as u64 * self.h as u64 / 8).max(1);
         let met = (met.saturating_mul(1000) / watched).min(u32::MAX as u64) as u32;
         Painted { rgb: out, met, work: self.work, late: self.late.into_inner() }
     }
+}
+
+/// Takes out of the list of a band the operations `gone`, given as (band, operation) in the order
+/// they are in it. The runs of dabs before and after one of them, which it had parted, are one again.
+fn strike(bin: &mut Vec<u32>, gone: &[(u32, u32)]) {
+    let (mut at, mut to, mut next) = (0, 0, 0);
+    // Where the run of dabs written last ends, if nothing has been written after it, and whether
+    // an operation has been taken out since.
+    let (mut run, mut parted) = (None, false);
+    while at < bin.len() {
+        let k = bin[at];
+        if k & DABS == 0 {
+            if gone.get(next).is_some_and(|g| g.1 == k) {
+                next += 1;
+                parted = run.is_some();
+            } else {
+                bin[to] = k;
+                to += 1;
+                run = None;
+            }
+            at += 1;
+        } else if k & STORE != 0 || at + 1 == bin.len() {
+            bin[to] = k;
+            to += 1;
+            at += 1;
+            run = None;
+        } else {
+            let end = bin[at + 1];
+            if parted && run == Some(k & !DABS) {
+                bin[to - 1] = end;
+            } else {
+                bin[to] = k;
+                bin[to + 1] = end;
+                to += 2;
+            }
+            (run, parted) = (Some(end), false);
+            at += 2;
+        }
+    }
+    debug_assert_eq!(next, gone.len(), "operations to take out that the band has not");
+    bin.truncate(to);
 }
 
 /// What coats that let see what is under them make of it, one over another: each colour comes to
@@ -1895,5 +2144,158 @@ fn reduce(px: &[f32], wide: usize, k: usize, out: &mut [u8]) {
             *v *= scale;
         }
         rgb8(&row, dst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use h1_core::geom::{Matrix, Rect};
+    use h1_core::path::Path;
+    use h1_core::raster::FillRule;
+
+    /// Random numbers (xorshift).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// An outline about the unit square, of lines and curves.
+    fn blob(rng: &mut Rng) -> Path {
+        let mut p = Path::new();
+        let mut at = || (rng.next() * 1.4 - 0.2, rng.next() * 1.4 - 0.2);
+        for _ in 0..1 + (at().0.abs() * 2.0) as usize {
+            let (x, y) = at();
+            p.move_to(x, y);
+            for k in 0..3 + (at().1.abs() * 5.0) as usize {
+                let ((a, b), (c, d), (e, f)) = (at(), at(), at());
+                match k % 3 {
+                    0 => p.line_to(a, b),
+                    1 => p.quad_to(a, b, c, d),
+                    _ => p.cubic_to(a, b, c, d, e, f),
+                }
+            }
+            p.close();
+        }
+        p
+    }
+
+    /// A box that holds the points of `path` once `m` has taken them to the device.
+    fn held(path: &Path, m: &Matrix) -> Rect {
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for p in &path.pts {
+            let q = m.apply(p.x, p.y);
+            (lo, hi) = ([lo[0].min(q.x), lo[1].min(q.y)], [hi[0].max(q.x), hi[1].max(q.y)]);
+        }
+        Rect::new(lo[0], lo[1], hi[0], hi[1])
+    }
+
+    #[test]
+    fn shapes_left_for_later_are_as_if_made_at_once() {
+        let (w, h) = (240, 900);
+        let page = IRect { x0: 0, y0: 0, x1: w, y1: h };
+        // The same things painted twice: the shapes left for later, or made as they come.
+        let paint = |at_once: bool| {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+            let mut tape = Tape::new(w, h);
+            for k in 0..700 {
+                let clip = Clip::rect(if k % 5 == 0 { IRect { x0: 30, y0: 100, x1: 200, y1: 640 } } else { page });
+                let (alpha, blend) = match k % 7 {
+                    0 => (0.5, Blend::Normal),
+                    1 => (1.0, Blend::Multiply),
+                    _ => (1.0, Blend::Normal),
+                };
+                let rgb = [rng.next() as f32, rng.next() as f32, rng.next() as f32];
+                let p = Paint { src: Source::Solid(rgb), alpha, blend, smask: None };
+                let (x, y) = (rng.next() * 280.0 - 20.0, rng.next() * 960.0 - 30.0);
+                // Dabs before it, in rows it may be in or may only be said to be in.
+                tape.under(&Clip::rect(page), Blend::Normal, None);
+                for i in 0..(rng.next() * 6.0) as i32 {
+                    tape.dab(Dab::new(x as i32 + 3 * i, y as i32 + 7 * i, 0.4, rgb));
+                }
+                let mut later = Later::new(clip.rect, if k % 2 == 0 { FillRule::NonZero } else { FillRule::EvenOdd });
+                let size = 2.0 + rng.next() * 40.0;
+                for _ in 0..1 + (rng.next() * 4.0) as usize {
+                    let path = if k % 11 == 3 {
+                        // Comes to nothing: there and back.
+                        let mut p = Path::new();
+                        p.move_to(0.0, 0.0);
+                        p.line_to(1.0, 1.0);
+                        p.close();
+                        p
+                    } else {
+                        blob(&mut rng)
+                    };
+                    let m = Matrix::new(size, rng.next() * 3.0, rng.next() * 3.0, -size, x + rng.next() * 30.0, y + rng.next() * 30.0);
+                    let mut b = held(&path, &m);
+                    if k % 13 == 5 {
+                        // Said to be far taller than it is: it is not in the rows it does not reach.
+                        (b.y0, b.y1) = (b.y0 - 200.0, b.y1 + 300.0);
+                    }
+                    later.add(Arc::new(path), m, &b);
+                }
+                if at_once {
+                    tape.ripe(later, &clip, &p);
+                } else {
+                    tape.later(later, &clip, &p);
+                }
+            }
+            let left = tape.laters.len();
+            (tape.finish_of(1), left)
+        };
+        let ((made, none), (left, some)) = (paint(true), paint(false));
+        assert!(none == 0 && some > 400, "{some} left for later");
+        assert!(made.rgb.iter().filter(|&&v| v < 250).count() > 50_000);
+        assert!(made.rgb == left.rgb);
+        assert_eq!(made.work, left.work);
+    }
+
+    /// A tape that is held tells what it has come to keep alive, each mask once and to whoever
+    /// asks first, with something that tells it from the others: two tapes under the same mask
+    /// tell of the same one, and what a tape appended to another had not told yet, that one tells.
+    #[test]
+    fn a_held_tape_tells_once_what_it_keeps_alive() {
+        let (w, h) = (200, 200);
+        let page = IRect { x0: 0, y0: 0, x1: w, y1: h };
+        let clip = Clip::rect(page);
+        let main = Tape::new(w, h);
+        let mask = |v: f32| Arc::new(SoftMask { rect: page, data: vec![v; (w * h) as usize], outside: 0.0 });
+        let (a, b) = (mask(0.5), mask(0.25));
+        let bytes = (w * h) as usize * size_of::<f32>();
+        let under = |tape: &mut Tape, m: &Arc<SoftMask>| {
+            tape.area(&clip, &Paint { src: Source::Solid([0.2, 0.4, 0.6]), alpha: 1.0, blend: Blend::Normal, smask: Some(m) });
+        };
+        let mut side = main.side();
+        for m in [&a, &a, &b, &a] {
+            under(&mut side, m);
+        }
+        let (_, fresh) = side.weight();
+        assert_eq!(fresh.len(), 2);
+        assert!(fresh.iter().all(|&(_, n)| n == bytes));
+        assert_ne!(fresh[0].0, fresh[1].0);
+        // Told once: nothing new the next time, whatever else is painted under them.
+        under(&mut side, &b);
+        assert!(side.weight().1.is_empty());
+        // Another tape under the first of them tells of the same one.
+        let mut other = main.side();
+        under(&mut other, &a);
+        under(&mut other, &a);
+        assert_eq!(other.weight().1, vec![fresh[0]]);
+        // What a tape had not told when it was appended is told by the one that holds it now.
+        let mut last = main.side();
+        under(&mut last, &b);
+        let mut whole = main.side();
+        whole.append(last);
+        assert_eq!(whole.weight().1, vec![fresh[1]]);
+        // The tape of the page keeps nothing to tell: it is played when it is long.
+        let mut page_tape = Tape::new(w, h);
+        under(&mut page_tape, &a);
+        assert!(page_tape.weight().1.is_empty());
     }
 }

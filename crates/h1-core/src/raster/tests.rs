@@ -1160,3 +1160,142 @@ fn dense_needle_balls_accuracy() {
     assert!(hv_mx < 0.6, "mixed reference self-check failed: {hv_mx}");
     assert!(mad_mx < 4.0, "mixed-orient NZ MAD too high: {mad_mx:.3}");
 }
+
+#[test]
+fn rows_of_upright_lines_are_the_first_of_them() {
+    // A shape with very many chains is made a few rows at a time. Where nothing but vertical lines
+    // cross a stretch of rows from top to bottom, only its first row is made and the others are it
+    // again: the same coverage as making every one.
+    let clip = IRect { x0: 0, y0: 0, x1: 300, y1: 200 };
+    let mut rng = Rng(4242);
+    for (case, even_odd) in [(0, false), (1, false), (2, true), (3, false), (4, false)] {
+        let mut r = Raster::new();
+        r.begin(clip);
+        for i in 0..4000 {
+            let x = rng.range(-5.0, 305.0);
+            let wide = rng.range(0.02, 0.12);
+            let (mut top, mut bot) = (-10.0, 210.0);
+            if case == 1 || case == 4 {
+                // Some begin or end on the way, a few of them at the edge of a row.
+                if i % 97 == 0 {
+                    top = if i % 2 == 0 { rng.range(0.0, 200.0) } else { rng.int(0, 200) as f64 };
+                }
+                if i % 89 == 0 {
+                    bot = if i % 2 == 0 { rng.range(0.0, 200.0) } else { rng.int(0, 200) as f64 };
+                }
+            }
+            if top < bot {
+                if i % 5 == 0 {
+                    // The same sides with a point on the way down.
+                    r.polygon(&[[x, top], [x + wide, top], [x + wide, 0.5 * (top + bot)], [x + wide, bot], [x, bot], [x, 0.3 * (top + bot)]]);
+                } else {
+                    rect(&mut r, x, top, x + wide, bot);
+                }
+            }
+        }
+        if case == 3 || case == 4 {
+            // Something that leans, in the rows from 90 to 110.
+            r.polygon(&[[10.0, 90.3], [200.0, 95.1], [120.0, 110.7]]);
+        }
+        r.close();
+        r.points();
+        let b = r.prepare().unwrap();
+        let cx = Ctx { pts: &r.pts, chains: &r.chains, reach: &r.reach, clip: b, even_odd, bands: 0, scale: key_scale(b.width()) };
+        assert!(cx.chains.len() > bands::SSAA_MIN_CHAINS);
+        match case {
+            0 | 2 => assert_eq!(sweep::upright(&cx, b.y0, b.y1), 200),
+            3 => {
+                assert_eq!(sweep::upright(&cx, 0, b.y1), 90);
+                assert_eq!(sweep::upright(&cx, 90, b.y1), 0);
+                assert_eq!(sweep::upright(&cx, 109, b.y1), 0);
+                assert_eq!(sweep::upright(&cx, 111, b.y1), 89);
+                assert_eq!(sweep::upright(&cx, 198, b.y1), 2);
+                assert_eq!(sweep::upright(&cx, 199, b.y1), 0);
+            }
+            _ => {}
+        }
+        let mut ws = Scratch::default();
+        sweep::rows(&cx, &mut ws, b.y0, b.y1);
+        let got = pixels_of(&ws.out, clip, "rows");
+        let mut each = Scratch::default();
+        each.out.restart(b.y0);
+        let mut y = b.y0;
+        while y < b.y1 {
+            let end = (y + bands::SSAA_CHUNK_ROWS as i32).min(b.y1);
+            bands::ssaa_chunk(&cx, &mut each, y, end);
+            y = end;
+        }
+        let want = pixels_of(&each.out, clip, "chunks");
+        assert!(got.iter().any(|&v| v > 0.0) && got.iter().any(|&v| v < 1.0), "case {case}");
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!(g == w, "case {case} px ({},{}): {g} for {w}", i as i32 % clip.width(), i as i32 / clip.width());
+        }
+        // And one row at a time, which is how the first of a stretch is made.
+        let mut one = Scratch::default();
+        one.out.restart(b.y0);
+        for y in b.y0..b.y1 {
+            bands::ssaa_chunk(&cx, &mut one, y, y + 1);
+        }
+        let single = pixels_of(&one.out, clip, "single rows");
+        for (i, (g, w)) in single.iter().zip(&want).enumerate() {
+            assert!(g == w, "case {case} px ({},{}): {g} alone for {w}", i as i32 % clip.width(), i as i32 / clip.width());
+        }
+        // And shared out among threads, where the stretches are found before the rows are made.
+        let shared = pixels_of(&parallel(&cx, b), clip, "threads");
+        for (i, (g, w)) in shared.iter().zip(&want).enumerate() {
+            assert!(g == w, "case {case} px ({},{}): {g} shared out for {w}", i as i32 % clip.width(), i as i32 / clip.width());
+        }
+    }
+}
+
+#[test]
+fn a_shape_out_of_time_is_left_bare() {
+    use crate::sys::limit;
+    use std::time::{Duration, Instant};
+    // Shapes of many chains ask whether the time of the page is out, and their rows are left bare
+    // from there on: with time to spare, or with no limit, they are what they always were.
+    let clip = IRect { x0: 0, y0: 0, x1: 300, y1: 200 };
+    for many in [false, true] {
+        let mut rng = Rng(77);
+        let mut r = Raster::new();
+        r.begin(clip);
+        for _ in 0..if many { 4000 } else { 700 } {
+            let (x, y) = (rng.range(0.0, 290.0), rng.range(0.0, 190.0));
+            r.polygon(&[[x, y], [x + rng.range(1.0, 9.0), y + rng.range(0.0, 4.0)], [x + rng.range(0.0, 4.0), y + rng.range(1.0, 9.0)]]);
+        }
+        r.close();
+        r.points();
+        let b = r.prepare().unwrap();
+        let cx = Ctx { pts: &r.pts, chains: &r.chains, reach: &r.reach, clip: b, even_odd: false, bands: 0, scale: key_scale(b.width()) };
+        assert!(cx.chains.len() > 1024 && (cx.chains.len() > bands::SSAA_MIN_CHAINS) == many);
+        let mut ws = Scratch::default();
+        sweep::rows(&cx, &mut ws, b.y0, b.y1);
+        let want = pixels_of(&ws.out, clip, "no limit");
+        assert!(want.iter().filter(|&&v| v > 0.0).count() > 10_000);
+        {
+            let far = limit(Some(Instant::now() + Duration::from_secs(3600)));
+            sweep::rows(&cx, &mut ws, b.y0, b.y1);
+            assert!(!far.passed());
+            assert!(pixels_of(&ws.out, clip, "time to spare") == want);
+            assert!(pixels_of(&parallel(&cx, b), clip, "time to spare, threads") == want);
+            assert!(!far.passed());
+        }
+        {
+            let over = limit(Some(Instant::now()));
+            sweep::rows(&cx, &mut ws, b.y0, b.y1);
+            assert!(over.passed());
+            assert_eq!((ws.out.y0, ws.out.y1()), (b.y0, b.y1));
+            assert!(pixels_of(&ws.out, clip, "out of time").iter().all(|&v| v == 0.0));
+        }
+        {
+            let over = limit(Some(Instant::now()));
+            let cov = parallel(&cx, b);
+            assert!(over.passed());
+            assert_eq!((cov.y0, cov.y1()), (b.y0, b.y1));
+            assert!(pixels_of(&cov, clip, "out of time, threads").iter().all(|&v| v == 0.0));
+        }
+        // The scratch is as good as new after it.
+        sweep::rows(&cx, &mut ws, b.y0, b.y1);
+        assert!(pixels_of(&ws.out, clip, "after") == want);
+    }
+}

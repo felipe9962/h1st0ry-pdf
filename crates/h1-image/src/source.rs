@@ -22,6 +22,9 @@ const MAX_BYTES: usize = 1 << 30;
 /// that came out of an image codec.
 const KEEP_PLAIN: usize = STREAMED;
 const KEEP_CODED: usize = 256 << 20;
+/// The most pixels of samples that are decoded before their turn (see [`Layer::wanting`]): they wait
+/// in memory, with those of the other images of the page, for the image to be drawn.
+const AHEAD_PIXELS: u64 = 1 << 24;
 /// Longest row accepted, in components: each thread holds a few unpacked.
 const MAX_ROW: u64 = 1 << 24;
 const MAX_PIXELS: u64 = 1 << 28;
@@ -468,6 +471,23 @@ impl Layer {
         match &*lock(&self.cache) {
             Cache::Full(s) => s.bytes(),
             _ => 0,
+        }
+    }
+
+    /// What there is to decode before the samples can be shown `scale` times smaller, in pixels of
+    /// them, when they are not there and are of those that are kept once they are: what
+    /// [`Layer::samples`] would make now and keep. `None` when there is nothing to make, or what
+    /// there is would not wait in memory, or cannot be made.
+    pub fn wanting(&self, doc: &Document, scale: f64) -> Option<u64> {
+        let level = self.level_for(doc, scale);
+        let pixels = (self.width as u64 * self.height as u64) >> (2 * level);
+        if pixels == 0 || pixels > AHEAD_PIXELS {
+            return None;
+        }
+        match &*lock(&self.cache) {
+            Cache::Empty => Some(pixels),
+            Cache::Full(s) if s.level > level => Some(pixels),
+            _ => None,
         }
     }
 

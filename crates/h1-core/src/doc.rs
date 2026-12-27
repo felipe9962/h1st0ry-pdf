@@ -2127,6 +2127,14 @@ impl Document {
         }
     }
 
+    /// Tells the system that the bytes a stream takes in the file are about to be read (see
+    /// [`FileData::soon`]).
+    pub fn soon(&self, s: &Stream) {
+        if let StreamData::File { offset, len } = &s.data {
+            self.data.soon(*offset, offset.saturating_add(*len));
+        }
+    }
+
     /// How many bytes a stream takes in the file, as they are there: known without decoding it.
     pub fn encoded_len(&self, s: &Stream) -> usize {
         match &s.data {

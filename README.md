@@ -118,7 +118,10 @@ Algunas ideas del motor:
   mientras se dibuja, venga como venga: en un flujo Deflate enorme (que además se descomprime a
   trozos), en miles de flujos pequeños, sin comprimir, con más filtros encima, dentro de un
   formulario o de un grupo de transparencia. Dónde se corta cada trozo no depende de qué hilo llegue
-  antes: la misma página da los mismos píxeles cada vez. Las fuentes que nombra el contenido de una
+  antes: la misma página da los mismos píxeles cada vez. Cuando ese contenido ocupa megabytes en el
+  fichero, al empezar la página se avisa al sistema de que se va a leer entero: un fichero que aún
+  no está en memoria se lee así de un tirón, y no a saltos por donde cada hilo lo toca primero. Las
+  fuentes que nombra el contenido de una
   página se leen a la vez, entre todos los núcleos, antes de ejecutarlo, y un perfil de color que el
   documento nombra en cada página y en cada imagen se lee una vez.
 - **Las imágenes, entre todos los núcleos y al tamaño al que se ven.** Lo que hay en un JPEG entre dos
@@ -135,6 +138,12 @@ Algunas ideas del motor:
   cada píxel toma, como mucho, de dos muestras a lo ancho y de dos a lo alto, lo que suma cada fila
   de muestras se calcula una vez y cada fila de píxeles sale derecha a su sitio, con cada valor
   multiplicado y sumado en el mismo orden que por el camino largo: los mismos píxeles, bit a bit.
+  Las imágenes que dibuja una página se leen todas a la vez antes de dibujar la primera: el contenido
+  que sigue se recorre una vez para saber cuáles son y a qué tamaño las deja su matriz, y cada una la
+  descodifica un hilo. Sale lo mismo que leyéndolas una a una, y todo ocurre dentro del tiempo de la
+  página. Y la imagen que trae una opacidad para cada muestra (una máscara suave o un estarcido en su
+  misma rejilla) se pinta también por filas, cada banda en su hilo, sin hacer antes la imagen entera:
+  los mismos píxeles, bit a bit.
 - **La página, en bloques de memoria aparte.** Una página grande no se pinta en un solo bloque que
   todos los hilos tocan: cada hilo escribe sus filas en bloques suyos, y la página se entrega en
   trozos que van uno detrás de otro y que juntos son, byte a byte, la página en un solo bloque. Cuando
@@ -272,12 +281,13 @@ sorteo:
 
 | Eje | Resultado |
 |---|---|
-| Monstruos | las 16 sesiones de la ronda dentro del límite, con sus testigos y sus figuras sueltas, a 0,13 niveles de media de sus respuestas (la 0.1.10, a 0,20) |
+| Monstruos | las 16 sesiones de la ronda dentro del límite, con sus testigos y sus figuras sueltas, a 0,13 niveles de media de sus respuestas (la 0.1.10, a 0,20), byte a byte como con la 0.1.11 |
 | Conformidad | 99 de 99 |
 | Estabilidad | los 152 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
 | Páginas corrientes | 320 de 320 |
 | PDFs reales (pdf.js) | 790 de las 795 páginas que aquí juzgan MuPDF y Poppler, los dos jueces que hay en esta máquina (la arena, con sus cuatro, dio por buenas a la 0.1.10 las 795) |
-| PDFs de internet | las seis primeras páginas de cada uno de los mil (3376) salen byte a byte como con la 0.1.10, a la que la arena dio por buenas las 2429 que juzga |
+| PDFs de internet | las seis primeras páginas de cada uno de los mil (3376) salen byte a byte como con la 0.1.10 y la 0.1.11; a la 0.1.10 la arena le dio por buenas las 2429 que juzga |
+| Páginas con varias imágenes (1000 px, el menor tiempo de cinco) | una con ocho baja de 57,5 ms con la 0.1.11 a 41,4 ms; otra con siete, de 25,4 a 17,3 ms; una con nueve, de 89,0 a 61,2 ms |
 | Trabajo de CPU en los monstruos de sombreados por función | el oráculo baja de 4,1 s con la 0.1.10 a 1,2 s; el firmamento, de 50 s a 0,6 s; el enigma, de 15,3 s a 7,5 s |
 | ARM64 (binario estático bajo QEMU) | los mismos píxeles que en x86-64 en las 16 sesiones de los monstruos, la gigante entre ellas, sin el segundo pase |
 

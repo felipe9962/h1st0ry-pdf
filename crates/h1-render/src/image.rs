@@ -11,7 +11,7 @@ use h1_core::path::Path;
 use h1_core::raster::FillRule;
 use h1_image::{Image, Rows, Straight};
 
-use super::Interp;
+use super::{Cat, Interp, MAX_SAVED, Res, args};
 use crate::canvas::{Paint, Shader, Source};
 use crate::content::ContentLexer;
 use crate::tape::BAND_VALUES;
@@ -23,6 +23,11 @@ const MAX_IMAGES: usize = 4096;
 const MAX_TEXELS: f64 = 4_194_304.0;
 /// A slant below this many pixels across the whole image counts as none.
 const UPRIGHT: f64 = 1e-3;
+/// How much content after an image is looked through for the others it draws, how many of them
+/// are decoded at once, and the most pixels of samples that are decoded so before they are drawn.
+const IMAGES_SOUGHT_IN: usize = 1 << 18;
+const IMAGES_ABREAST: usize = 64;
+const IMAGES_AHEAD: u64 = 1 << 25;
 /// Rows of the device that one thread puts the way the device runs at a time, of an image that is
 /// turned or mirrored, and the pixels below which one thread does all of them.
 const TURN_ROWS: usize = 32;
@@ -140,7 +145,7 @@ impl ImageRows {
             let r = self.rect;
             let (across, down) = self.rows.covers();
             let (w, h) = (across.len(), down.len());
-            if w == 0 || h == 0 {
+            if w == 0 || h == 0 || self.rows.veiled() {
                 return IRect::EMPTY;
             }
             let hides = |x: usize, y: usize| (across[x] * down[y]) as f32 >= OPAQUE;
@@ -285,13 +290,42 @@ fn inline_len(d: &Dict) -> Option<usize> {
     w.checked_mul(bits)?.div_ceil(8).checked_mul(h)
 }
 
-impl Interp<'_> {
-    pub(super) fn do_image(&mut self, s: &Arc<Stream>) {
-        if self.hidden() {
-            return;
+/// How an image of `iw` by `ih` samples lies on the device through `ctm`: the matrix from its
+/// samples, counted from the top left corner, to the device, and whether its rows run along the
+/// rows of the device, or along its columns.
+fn placed(iw: f64, ih: f64, ctm: &Matrix) -> Option<(Matrix, bool, bool)> {
+    let m = Matrix::new(1.0 / iw, 0.0, 0.0, -1.0 / ih, 0.0, 1.0).then(ctm);
+    if !m.is_finite() {
+        return None;
+    }
+    let across = m.b.abs() * iw < UPRIGHT && m.c.abs() * ih < UPRIGHT && m.a != 0.0 && m.d != 0.0;
+    let turned = m.a.abs() * iw < UPRIGHT && m.d.abs() * ih < UPRIGHT && m.b != 0.0 && m.c != 0.0;
+    Some((m, across, turned))
+}
+
+/// How many samples of an image go into a pixel, along its rows and down its columns, when it
+/// lies along the rows of the device or, `turned`, along its columns.
+fn per_pixel(m: &Matrix, turned: bool) -> [f64; 2] {
+    if turned { [1.0 / m.b.abs(), 1.0 / m.c.abs()] } else { [1.0 / m.a.abs(), 1.0 / m.d.abs()] }
+}
+
+/// Where the last `Do` of `data` ends, if there is one: no image is drawn after that.
+fn last_do(data: &[u8]) -> Option<usize> {
+    let mut end = data.len();
+    while let Some(p) = data[..end].iter().rposition(|&b| b == b'o') {
+        if p > 0 && data[p - 1] == b'D' {
+            return Some(p + 1);
         }
+        end = p;
+    }
+    None
+}
+
+impl Interp<'_> {
+    /// The image of a stream, as it is remembered or read now.
+    fn image_of(&mut self, s: &Arc<Stream>) -> Option<Arc<Image>> {
         let known = if s.id.num != 0 { self.cache.image(&s.id) } else { None };
-        let img = match known {
+        match known {
             Some(i) => i,
             None => {
                 let i = Image::load(self.doc, s, self.res.as_deref()).map(Arc::new);
@@ -300,7 +334,130 @@ impl Interp<'_> {
                 }
                 i
             }
-        };
+        }
+    }
+
+    /// What there is to decode of an image before it is drawn through `ctm`, if it lies along
+    /// the rows or the columns of the device and some of it may show: the image, the samples of
+    /// it to a pixel, the pixels of samples to decode and whether one codec on several threads
+    /// has most of them.
+    fn image_wanting(&mut self, s: &Arc<Stream>, ctm: &Matrix) -> Option<(Arc<Image>, [f64; 2], u64, bool)> {
+        let img = self.image_of(s)?;
+        if img.width == 0 || img.height == 0 || (img.width == 1 && img.height == 1) {
+            return None;
+        }
+        let (m, across, turned) = placed(img.width as f64, img.height as f64, ctm)?;
+        if !across && !turned {
+            return None;
+        }
+        let shown = IRect::covering(&ctm.transform_rect(&Rect::new(0.0, 0.0, 1.0, 1.0))).intersect(&self.t.canvas.rect());
+        if shown.is_empty() {
+            return None;
+        }
+        let per = per_pixel(&m, turned);
+        let (work, threaded) = img.wanting(self.doc, per);
+        (work > 0).then_some((img, per, work, threaded))
+    }
+
+    /// Decodes the images that the content draws from here on, several at once, when the one it is
+    /// about to draw is still to be decoded. Each is otherwise decoded when the content gets to
+    /// it, one after the other: a page of many images spends most of its time there, and most of
+    /// that with threads that have nothing to do.
+    ///
+    /// The content after `lx` is read for what places an image and nothing else, with the matrix
+    /// kept as the page will keep it, so each image is decoded as it will be asked for, and the
+    /// page comes out the same as when they are decoded in turn. Every image is decoded by one
+    /// thread: one that its codec can spread over several, and that is most of the work, is left
+    /// for its turn. It is done whatever threads there are, so that their number changes nothing.
+    pub(super) fn images_ahead(&mut self, first: &Arc<Stream>, lx: &ContentLexer<'_>) {
+        if self.sink.is_some() || first.id.num == 0 {
+            return;
+        }
+        let here = lx.data.as_ptr() as usize + lx.pos;
+        if self.sought.0 <= here && here < self.sought.1 {
+            return;
+        }
+        let ctm = self.t.gs.ctm;
+        let Some(one) = self.image_wanting(first, &ctm) else { return };
+        let rest = &lx.data[lx.pos..(lx.pos + IMAGES_SOUGHT_IN).min(lx.data.len())];
+        let Some(end) = last_do(rest) else { return };
+        let _p = h1_core::prof!("images.ahead");
+        let mut ids = vec![first.id];
+        let mut lot = vec![one];
+        let mut total = lot[0].2;
+        // The state as the page keeps it: the matrices saved from here on, those saved before
+        // that are still to be taken back, and the saves that had no room.
+        let mut ctm = ctm;
+        let mut saved: Vec<Matrix> = Vec::new();
+        let mut below = self.t.saved.len();
+        let mut unsaved = self.t.unsaved;
+        let mut ahead = ContentLexer { data: &lx.data[..lx.pos + end], pos: lx.pos };
+        let mut st: Vec<Object> = Vec::with_capacity(16);
+        while let Some(op) = ahead.next_op(&mut st) {
+            match op {
+                b"q" => {
+                    if below + saved.len() >= MAX_SAVED {
+                        unsaved += 1;
+                    } else {
+                        saved.push(ctm);
+                    }
+                }
+                b"Q" => {
+                    if unsaved > 0 {
+                        unsaved -= 1;
+                    } else if let Some(m) = saved.pop() {
+                        ctm = m;
+                    } else if below > self.t.floor {
+                        below -= 1;
+                        ctm = self.t.saved[below].ctm;
+                    }
+                }
+                b"cm" => {
+                    if let Some(m) = Matrix::from_slice(&args::<6>(&st)) {
+                        ctm = m.then(&ctm);
+                    }
+                }
+                b"Do" => {
+                    if let Some(Object::Name(n)) = st.last()
+                        && let Res::Image(s) = self.lookup(Cat::XObject, n)
+                        && s.id.num != 0
+                        && !ids.contains(&s.id)
+                        && s.dict.get(b"OC").is_none_or(|o| self.layers.visible(self.doc, o))
+                    {
+                        ids.push(s.id);
+                        if let Some(one) = self.image_wanting(&s, &ctm) {
+                            total += one.2;
+                            lot.push(one);
+                        }
+                    }
+                }
+                // What comes after an inline image, or inside content that may not show, is
+                // left for when the page gets there.
+                b"BI" => break,
+                b"BDC" if matches!(st.first(), Some(Object::Name(n)) if n.as_bytes() == b"OC") => break,
+                _ => {}
+            }
+            st.clear();
+            if lot.len() >= IMAGES_ABREAST || total > IMAGES_AHEAD || self.stopped {
+                break;
+            }
+        }
+        self.sought = (here, lx.data.as_ptr() as usize + ahead.pos.max(lx.pos + 1));
+        lot.retain(|one| !(one.3 && one.2 * 2 > total));
+        if lot.len() < 2 || self.stopped {
+            return;
+        }
+        let (doc, deadline) = (self.doc, self.deadline);
+        h1_core::sys::pool().run(lot.len(), |i| lot[i].0.ahead(doc, lot[i].1, deadline));
+        // Decoding them may take long and much room.
+        self.clock();
+    }
+
+    pub(super) fn do_image(&mut self, s: &Arc<Stream>) {
+        if self.hidden() {
+            return;
+        }
+        let img = self.image_of(s);
         if let Some(img) = img {
             self.paint_image(&img);
             if s.id.num != 0 {
@@ -328,13 +485,8 @@ impl Interp<'_> {
         if img.width == 0 || img.height == 0 {
             return;
         }
-        let (iw, ih) = (img.width as f64, img.height as f64);
         let ctm = self.t.gs.ctm;
-        // Samples, counted from the top left corner, to device space.
-        let m = Matrix::new(1.0 / iw, 0.0, 0.0, -1.0 / ih, 0.0, 1.0).then(&ctm);
-        if !m.is_finite() {
-            return;
-        }
+        let Some((m, across, turned)) = placed(img.width as f64, img.height as f64, &ctm) else { return };
         let region = IRect::covering(&ctm.transform_rect(&Rect::new(0.0, 0.0, 1.0, 1.0))).intersect(&self.reach());
         if region.is_empty() {
             return;
@@ -342,8 +494,6 @@ impl Interp<'_> {
         if img.width == 1 && img.height == 1 && !img.has_alpha && self.paint_sample(img, region) {
             return;
         }
-        let across = m.b.abs() * iw < UPRIGHT && m.c.abs() * ih < UPRIGHT && m.a != 0.0 && m.d != 0.0;
-        let turned = m.a.abs() * iw < UPRIGHT && m.d.abs() * ih < UPRIGHT && m.b != 0.0 && m.c != 0.0;
         if across || turned {
             if let Some(sh) = self.image_upright(img, &m, region, turned) {
                 let clip = self.t.gs.clip.intersect_rect(region);
@@ -425,7 +575,7 @@ impl Interp<'_> {
         // The pixels of one whose rows are rows of the device can be made as they are asked for,
         // whichever way they run.
         let by_rows = !turned;
-        let pm = match img.render_straight(self.doc, src, pw, ph, fill, by_rows, self.deadline)? {
+        let pm = match img.render_straight(self.doc, src, pw, ph, fill, per_pixel(m, turned), by_rows, self.deadline)? {
             Straight::Rows(rows) => return Some(Arc::new(ImageRows::new(region, rows, (kx < 0.0, ky < 0.0)))),
             Straight::Pixels(pm) => pm,
         };

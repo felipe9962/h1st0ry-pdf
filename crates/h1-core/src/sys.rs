@@ -174,6 +174,22 @@ mod map {
         }
     }
 
+    /// Tells the system that `len` bytes from `ptr`, inside a mapping of a file, are about to be read.
+    pub fn soon(ptr: *const u8, len: usize) {
+        unsafe extern "C" {
+            fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+        }
+        /// "Will need": the same number on every system named here.
+        const WILL_NEED: i32 = 3;
+        if cfg!(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "freebsd")) {
+            // SAFETY: the bytes are inside a mapping that is alive; advice changes nothing that the
+            // program can see, and one that the system does not take is no failure.
+            unsafe {
+                madvise(ptr as *mut u8, len, WILL_NEED);
+            }
+        }
+    }
+
     /// `len` bytes of zeroed memory that are in no block of the allocator's, if the system gives them.
     pub fn fresh(len: usize) -> Option<*mut u8> {
         let anon = MAP_ANON?;
@@ -208,7 +224,31 @@ impl FileData {
     pub fn from_vec(v: Vec<u8>) -> FileData {
         FileData::Owned(v)
     }
+
+    /// Tells the system that the bytes `from..to` are about to be read, all of them, when they are
+    /// many and the file is mapped: one that is not in memory yet is then read in long runs, and
+    /// not a little at each place where a thread happens to touch it first. It waits for nothing,
+    /// and nothing is read that would not be.
+    pub fn soon(&self, from: usize, to: usize) {
+        #[cfg(unix)]
+        if let FileData::Mapped { ptr, len } = self {
+            // From a multiple of the largest page there is, counted from the start of the mapping,
+            // which is at the start of a page.
+            let (a, b) = (from.min(*len) & !(SOON_FROM - 1), to.min(*len));
+            if b > a && b - a >= SOON_WORTH {
+                // SAFETY: `a` is inside the mapping.
+                map::soon(unsafe { ptr.add(a) }, b - a);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (from, to);
+    }
 }
+
+/// The fewest bytes of a mapped file that the system is told about before they are read, and the
+/// multiple at which what it is told about starts.
+const SOON_WORTH: usize = 1 << 22;
+const SOON_FROM: usize = 1 << 16;
 
 impl Deref for FileData {
     type Target = [u8];

@@ -157,6 +157,7 @@ struct Snap {
     fallback_font: Option<Arc<Font>>,
     next_key: usize,
     base: Matrix,
+    grid: Option<crate::shade::Grid>,
     os: f64,
     dev: f64,
     tiled: f64,
@@ -451,6 +452,7 @@ impl Unit {
         it.res = snap.res;
         it.res_cache = snap.res_cache;
         it.res_keep = snap.res_keep;
+        it.grid = snap.grid;
         it.os = snap.os;
         it.dev = snap.dev;
         it.tiled = snap.tiled;
@@ -1328,6 +1330,7 @@ impl Interp<'_> {
             fallback_font: None,
             next_key: 0,
             base: self.base,
+            grid: self.grid,
             os: self.os,
             dev: self.dev,
             tiled: self.tiled,

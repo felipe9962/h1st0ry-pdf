@@ -10,6 +10,7 @@ use h1_core::sys::abreast;
 
 use crate::canvas::Canvas;
 use crate::interp::{Cache, Feed, Fleet, Interp, Layers, WHOLE_MOST, heavy};
+use crate::shade::Grid;
 use crate::tape::{Painted, Paper, Pixels};
 
 /// Largest image side the renderer accepts.
@@ -150,7 +151,8 @@ impl Renderer {
             _ => Matrix::new(sx, 0.0, 0.0, -sy, -bx.x0 * sx, bx.y1 * sy),
         };
         let begun = Instant::now();
-        let (partial, canvas) = self.draw(&page, w, h, ctm, 1.0, deadline, if self.fine == Fine::Auto { Pass::Watched } else { Pass::Plain });
+        let grid = Grid::of(&bx, page.rotate, wpt.max(hpt), side, ctm);
+        let (partial, canvas) = self.draw(&page, w, h, ctm, 1.0, Some(grid), deadline, if self.fine == Fine::Auto { Pass::Watched } else { Pass::Plain });
         let Painted { mut rgb, met, work, late } = {
             let _p = h1_core::prof!("page.rgb8");
             canvas.into_rgb8_as::<P>(1)
@@ -172,7 +174,7 @@ impl Renderer {
         if again && !partial && (w.max(h) * k) as u64 <= MAX_SIDE as u64 && w * h * k * k <= FINE_PIXELS {
             let _p = h1_core::prof!("page.fine");
             let big = ctm.then(&Matrix::scale(k as f64, k as f64));
-            let (cut, canvas) = self.draw(&page, w * k, h * k, big, k as f64, until, Pass::Fine);
+            let (cut, canvas) = self.draw(&page, w * k, h * k, big, k as f64, None, until, Pass::Fine);
             if !cut {
                 let p = canvas.into_rgb8_as::<P>(k);
                 if !p.late {
@@ -185,9 +187,10 @@ impl Renderer {
     }
 
     /// Draws a page through `ctm` on `w × h` pixels: the whole page or, with the matrix moved, a
-    /// piece of it, each pixel of the device `dev` of these across. Tells whether time ran out.
+    /// piece of it, each pixel of the device `dev` of these across. `grid` tells how the pixels
+    /// lie on the page, when they are the page's own. Tells whether time ran out.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw(&mut self, page: &PageInfo, w: usize, h: usize, ctm: Matrix, dev: f64, deadline: Option<Instant>, pass: Pass) -> (bool, Canvas) {
+    pub(crate) fn draw(&mut self, page: &PageInfo, w: usize, h: usize, ctm: Matrix, dev: f64, grid: Option<Grid>, deadline: Option<Instant>, pass: Pass) -> (bool, Canvas) {
         // Content that is megabytes long is decoded and read on every core while it runs.
         let threads = if self.in_order { 1 } else { abreast() };
         let streams = self.doc.page_content_streams(&page);
@@ -221,6 +224,7 @@ impl Renderer {
             self.cache.drawing += 1;
             let mut it = Interp::new(&self.doc, &mut self.cache, &self.layers, canvas, ctm, deadline);
             it.set_device(dev);
+            it.set_grid(grid);
             it.set_room(live);
             it.set_resources(page.resources.clone());
             it.set_beside(fleet_on);

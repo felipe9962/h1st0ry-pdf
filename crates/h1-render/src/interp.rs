@@ -17,7 +17,7 @@ use crate::canvas::{Blend, Canvas, Clip, Mask, Paint, Shader, SoftMask, Source};
 use crate::color::ColorSpace;
 use crate::content::ContentLexer;
 use crate::function::{Function, MAX_ARITY};
-use crate::shade::{Recent, Shading, keep_few};
+use crate::shade::{Grid, Recent, Shading, keep_few};
 use crate::tex::{LayerShader, Tex, TexShader};
 use crate::tiles::{Alone, Cell, Tiles, lay_cell, mask_values};
 use h1_font::{Font, Glyph};
@@ -484,6 +484,8 @@ pub struct Interp<'a> {
     res_cache: HashMap<(usize, Cat, Name), Res>,
     res_keep: HashMap<usize, Arc<Dict>>,
     shades: Recent,
+    /// How the pixels of the page lie on it, when this draws them.
+    pub(crate) grid: Option<Grid>,
     /// Soft masks rendered a short while ago: many objects in a row may set the same one again.
     masks: VecDeque<Arc<MaskState>>,
     /// Matrix of the content stream being run: where pattern space hangs.
@@ -614,6 +616,7 @@ impl<'a> Interp<'a> {
             res_cache: HashMap::new(),
             res_keep: HashMap::new(),
             shades: Recent::default(),
+            grid: None,
             masks: VecDeque::new(),
             base: ctm,
             depth: 0,
@@ -702,6 +705,11 @@ impl<'a> Interp<'a> {
 
     pub fn canvas_mut(&mut self) -> &mut Canvas {
         &mut self.t.canvas
+    }
+
+    /// Tells how the pixels of the page lie on it.
+    pub fn set_grid(&mut self, grid: Option<Grid>) {
+        self.grid = grid;
     }
 
     /// Tells how many pixels of the target make one of the device, each way.
@@ -1608,7 +1616,7 @@ impl<'a> Interp<'a> {
         let region = self.reach();
         if !region.is_empty() {
             let ctm = self.t.gs.ctm;
-            if let Some(sh) = self.shades.shader(s, &ctm, region, false, self.os > 1.0) {
+            if let Some(sh) = self.shades.shader(s, &ctm, region, false, self.os > 1.0, self.grid.as_ref()) {
                 let mask = self.current_mask();
                 let p = Paint { src: Source::of(&sh), alpha: self.t.gs.fill_alpha, blend: self.t.gs.blend, smask: mask.as_ref() };
                 self.t.canvas.fill_clip(&self.t.gs.clip, &p);
@@ -1882,7 +1890,7 @@ impl<'a> Interp<'a> {
 
     fn pattern_shader(&mut self, pat: &Arc<Pattern>, rgb: [f32; 3], region: IRect) -> Option<Arc<dyn Shader>> {
         match &**pat {
-            Pattern::Shading { shading, matrix } => self.shades.shader(shading, &matrix.then(&self.base), region, true, self.os > 1.0),
+            Pattern::Shading { shading, matrix } => self.shades.shader(shading, &matrix.then(&self.base), region, true, self.os > 1.0, self.grid.as_ref()),
             Pattern::Tiling(t) => self.tiling_shader(t, rgb, region),
         }
     }

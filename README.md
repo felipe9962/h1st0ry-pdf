@@ -143,7 +143,10 @@ Algunas ideas del motor:
   descodifica un hilo. Sale lo mismo que leyéndolas una a una, y todo ocurre dentro del tiempo de la
   página. Y la imagen que trae una opacidad para cada muestra (una máscara suave o un estarcido en su
   misma rejilla) se pinta también por filas, cada banda en su hilo, sin hacer antes la imagen entera:
-  los mismos píxeles, bit a bit.
+  los mismos píxeles, bit a bit. La imagen girada un cuarto de vuelta se guarda como viene, y cada
+  banda toma de ella las filas que le tocan en vez de esperar a la imagen entera ya girada; la que va
+  inclinada suma las muestras que caen en cada píxel tal como están, sin la tabla de sumas que antes
+  se hacía de toda ella. También aquí, los mismos píxeles.
 - **La página, en bloques de memoria aparte.** Una página grande no se pinta en un solo bloque que
   todos los hilos tocan: cada hilo escribe sus filas en bloques suyos, y la página se entrega en
   trozos que van uno detrás de otro y que juntos son, byte a byte, la página en un solo bloque. Cuando
@@ -182,7 +185,13 @@ Algunas ideas del motor:
   por fuente, no por letra. Las muestras de texto que van seguidas con la misma pintura y el mismo
   recorte, y que no tocan ningún píxel de las anteriores, son una sola figura que se deja para los
   hilos que pintan las bandas, en lotes de más o menos los mismos contornos; también las letras
-  trazadas, o rellenas y trazadas.
+  trazadas, o rellenas y trazadas. Una fuente del sistema no se lee entera: se le pide al sistema
+  que muestre el fichero en memoria, y de una colección de cien megabytes solo se llegan a leer las
+  tablas de una cara y los contornos de las letras que salen. Los contornos compactos (CFF) se leen
+  donde están, sin copiar la tabla, sea de una fuente del sistema, de las que van en el binario o de
+  una incrustada. Y una letra que se pide por su nombre se encuentra por la suma de las letras del
+  nombre: la lista de nombres de Adobe lleva su tabla hecha al compilar, y la de cada fuente se hace
+  de una pasada, donde antes se ordenaban sus mil nombres la primera vez que se preguntaba por uno.
 - **Recortes que no se calculan hasta que alguien pinta.** Un recorte solo (o cortado por un rectángulo)
   se aplica con su área exacta; cuando se encadenan varios, la cadena entera se resuelve sobre 8 × 8
   muestras por píxel, así que las figuras que comparten un borde no lo van comiendo una tras otra. Lo
@@ -281,12 +290,13 @@ sorteo:
 
 | Eje | Resultado |
 |---|---|
-| Monstruos | las 16 sesiones de la ronda dentro del límite, con sus testigos y sus figuras sueltas, a 0,13 niveles de media de sus respuestas (la 0.1.10, a 0,20), byte a byte como con la 0.1.11 |
+| Monstruos | las 16 sesiones de la ronda dentro del límite, con sus testigos y sus figuras sueltas, a 0,13 niveles de media de sus respuestas (la 0.1.10, a 0,20), byte a byte como con la 0.1.11 y la 0.1.12 |
 | Conformidad | 99 de 99 |
 | Estabilidad | los 152 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
 | Páginas corrientes | 320 de 320 |
 | PDFs reales (pdf.js) | 790 de las 795 páginas que aquí juzgan MuPDF y Poppler, los dos jueces que hay en esta máquina (la arena, con sus cuatro, dio por buenas a la 0.1.10 las 795) |
-| PDFs de internet | las seis primeras páginas de cada uno de los mil (3376) salen byte a byte como con la 0.1.10 y la 0.1.11; a la 0.1.10 la arena le dio por buenas las 2429 que juzga |
+| PDFs de internet | las seis primeras páginas de cada uno de los mil (3376) salen byte a byte como con la 0.1.10, la 0.1.11 y la 0.1.12; a la 0.1.10 la arena le dio por buenas las 2429 que juzga |
+| Primera página de un documento (1000 px, el menor tiempo de nueve) | la de uno que pide una fuente japonesa sin traerla baja de 15,4 ms con la 0.1.12 a 9,2 ms, y de 70,7 a 10,6 ms con una colección CJK de 117 MB instalada; una con una imagen inclinada unos grados, de 41,9 a 25,4 ms; la suma de las 57 que la arena abre de una en una, de 770 a 734 ms (el menor de cinco) |
 | Páginas con varias imágenes (1000 px, el menor tiempo de cinco) | una con ocho baja de 57,5 ms con la 0.1.11 a 41,4 ms; otra con siete, de 25,4 a 17,3 ms; una con nueve, de 89,0 a 61,2 ms |
 | Trabajo de CPU en los monstruos de sombreados por función | el oráculo baja de 4,1 s con la 0.1.10 a 1,2 s; el firmamento, de 50 s a 0,6 s; el enigma, de 15,3 s a 7,5 s |
 | ARM64 (binario estático bajo QEMU) | los mismos píxeles que en x86-64 en las 16 sesiones de los monstruos, la gigante entre ellas, sin el segundo pase |

@@ -1,10 +1,11 @@
 //! Font programs (embedded, built in or from the system) behind one interface.
 
 use crate::names;
-use h1_cff::{CffFont, Type1Font};
+use h1_cff::{CffFont, Held, Type1Font};
 use h1_core::geom::Matrix;
 use h1_core::path::Path;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 /// Glyph handles keep their upper byte for the font they belong to.
@@ -22,6 +23,27 @@ impl Bytes {
             Bytes::Shared(b) => b,
         }
     }
+
+    /// `part`, a piece of these bytes, kept where it lies: a table of a font file is not copied
+    /// to be read, whether it is a few thousand bytes or the outlines of every letter of a
+    /// language, which are many megabytes.
+    fn hold(&self, part: &[u8]) -> Option<Held> {
+        let range = within(self.get(), part)?;
+        Some(match self {
+            Bytes::Static(b) => {
+                let all: &'static [u8] = b;
+                Held::Fixed(all.get(range)?)
+            }
+            Bytes::Shared(b) => Held::Shared(b.clone(), range),
+        })
+    }
+}
+
+/// Where `part` lies in `whole`, if it is a piece of it.
+fn within(whole: &[u8], part: &[u8]) -> Option<Range<usize>> {
+    let from = (part.as_ptr() as usize).checked_sub(whole.as_ptr() as usize)?;
+    let to = from.checked_add(part.len())?;
+    (to <= whole.len()).then_some(from..to)
 }
 
 /// An sfnt file. The parsed form borrows the bytes, so it can only be kept for static data; for
@@ -99,7 +121,6 @@ pub struct Program {
 impl Program {
     /// Recognizes the format from the data; `None` when nothing can be drawn with it.
     pub fn load(data: Vec<u8>, hint: Hint, length1: Option<usize>, length2: Option<usize>) -> Option<Program> {
-        let data: Arc<[u8]> = data.into();
         let signature = data.get(..4).unwrap_or(&[]);
         let first = match signature {
             [0, 1, 0, 0] | b"true" | b"OTTO" | b"ttcf" => Hint::TrueType,
@@ -107,6 +128,19 @@ impl Program {
             [1, 0..=9, 4..=255, 1..=4] => Hint::Compact,
             _ => hint,
         };
+        // A compact font is its bytes and nothing else: it keeps them as they came. If they are
+        // no such font after all, they come back for the other ways to read them.
+        let data = if first == Hint::Compact {
+            match CffFont::parse_held(Held::Own(data)) {
+                Ok(font) if font.num_glyphs() > 0 => return Program::new(None, Outlines::Cff(Box::new(font))),
+                Ok(font) => font.into_held(),
+                Err((_, held)) => held,
+            }
+        } else {
+            Held::Own(data)
+        };
+        let Held::Own(data) = data else { return None };
+        let data: Arc<[u8]> = data.into();
         let order = match first {
             Hint::TrueType => [Hint::TrueType, Hint::Compact, Hint::Type1],
             Hint::Type1 => [Hint::Type1, Hint::Compact, Hint::TrueType],
@@ -133,19 +167,21 @@ impl Program {
             if sfnt.with(|f| f.has_glyf()) == Some(true) {
                 return Program::new(Some(sfnt), Outlines::Glyf);
             }
-            let cff = sfnt.with(|f| f.table(b"CFF ").and_then(|t| CffFont::parse(t).ok())).flatten()?;
+            let held = sfnt.with(|f| f.table(b"CFF ").and_then(|t| sfnt.data.hold(t))).flatten()?;
+            let cff = CffFont::parse_held(held).ok()?;
             return Program::new(Some(sfnt), Outlines::Cff(Box::new(cff)));
         }
         // OpenType stripped down to little more than its CFF table.
-        let cff = bare_table(data.get(), b"CFF ").and_then(|t| CffFont::parse(t).ok())?;
+        let cff = bare_table(data.get(), b"CFF ").and_then(|t| data.hold(t)).and_then(|h| CffFont::parse_held(h).ok())?;
         Program::new(None, Outlines::Cff(Box::new(cff)))
     }
 
-    fn from_cff(data: &[u8]) -> Option<Program> {
-        let font = CffFont::parse(data).ok().or_else(|| {
+    fn from_cff(data: &Arc<[u8]>) -> Option<Program> {
+        let from = |at: usize| CffFont::parse_held(Held::Shared(data.clone(), at..data.len())).ok();
+        let font = from(0).or_else(|| {
             // Some producers leave stray bytes in front of the header.
             let skip = data.iter().take(1024).skip(1).position(|b| *b == 1)? + 1;
-            CffFont::parse(data.get(skip..)?).ok()
+            from(skip)
         })?;
         Program::new(None, Outlines::Cff(Box::new(font)))
     }
@@ -237,9 +273,18 @@ impl Program {
             return None;
         }
         let map = self.by_unicode.get_or_init(|| {
+            let _p = h1_core::prof!("font.names");
             let mut m = HashMap::new();
             for g in 0..self.num_glyphs().min(1 << 16) {
-                if let Some(u) = self.glyph_name(g).as_deref().and_then(names::to_unicode) {
+                let u = match &self.outlines {
+                    // Read where the font has it written: nearly every name is plain letters.
+                    Outlines::Cff(c) => c.glyph_name_bytes(g).and_then(|b| match std::str::from_utf8(b) {
+                        Ok(name) => names::to_unicode(name),
+                        Err(_) => names::to_unicode(&String::from_utf8_lossy(b)),
+                    }),
+                    _ => self.glyph_name(g).as_deref().and_then(names::to_unicode),
+                };
+                if let Some(u) = u {
                     m.entry(u).or_insert(g);
                 }
             }

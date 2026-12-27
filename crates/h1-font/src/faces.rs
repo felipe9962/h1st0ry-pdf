@@ -276,6 +276,37 @@ mod tests {
         assert!((m - 0.833).abs() < 0.0005);
     }
 
+    /// In every built-in face a name leads to the first glyph that has it, and a character
+    /// without a place in the face's own table to the first glyph whose name stands for it.
+    #[test]
+    fn built_in_glyphs_by_name_and_by_character() {
+        for slot in (FIRST_BUILT_IN..FIRST_BUILT_IN + 12).chain(FIRST_WIDE..FIRST_WIDE + 12) {
+            let f = face(slot).unwrap();
+            let names: Vec<Option<String>> = (0..f.num_glyphs()).map(|g| f.glyph_name(g)).collect();
+            let mut first: HashMap<&str, u32> = HashMap::new();
+            let mut of_character: HashMap<u32, u32> = HashMap::new();
+            for (g, name) in (0u32..).zip(&names) {
+                let Some(name) = name else { continue };
+                first.entry(name).or_insert(g);
+                if let Some(u) = names::to_unicode(name) {
+                    of_character.entry(u).or_insert(g);
+                }
+            }
+            assert!(first.len() > 200, "{slot}");
+            for (name, g) in &first {
+                assert_eq!(f.glyph_by_name(name), Some(*g), "{slot} {name}");
+                assert_eq!(f.glyph_by_name(&format!("{name}?")), None, "{slot} {name}");
+            }
+            if f.is_truetype() {
+                continue;
+            }
+            let in_table = |u: u32| f.sfnt.as_ref().and_then(|s| s.with(|t| t.glyph_for_unicode(u)).flatten()).map(u32::from);
+            for u in (0..0x3100).chain(0xf000..0x10000).chain(0x1d400..0x1d800) {
+                assert_eq!(f.glyph_by_unicode(u), in_table(u).or_else(|| of_character.get(&u).copied()), "{slot} {u:x}");
+            }
+        }
+    }
+
     #[test]
     fn slots_round_trip() {
         for i in 0..SYSTEM_SLOTS {

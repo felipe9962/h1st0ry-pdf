@@ -2,6 +2,7 @@
 
 use std::sync::OnceLock;
 
+use crate::named::Named;
 use crate::reader::{read_i8, read_u16, read_u32};
 
 const POST_V1: u32 = 0x0001_0000;
@@ -12,13 +13,32 @@ const POST_V25: u32 = 0x0002_5000;
 /// (indices 258..=32767).
 const MAX_CUSTOM_NAMES: usize = 32_768 - 258;
 
-type NameToGid<'a> = Box<[(&'a [u8], u16)]>;
+/// The names of the glyphs that have one, in the order of the glyphs, and where each is by name.
+#[derive(Debug)]
+struct NameToGid<'a> {
+    names: Box<[(&'a [u8], u16)]>,
+    named: Named,
+}
+
+impl<'a> NameToGid<'a> {
+    fn new(names: Vec<(&'a [u8], u16)>) -> NameToGid<'a> {
+        let names = names.into_boxed_slice();
+        let named = Named::new(u32::try_from(names.len()).unwrap_or(0), |i| names.get(i as usize).map(|e| e.0));
+        NameToGid { names, named }
+    }
+
+    /// The first glyph of a name.
+    fn find(&self, target: &[u8]) -> Option<u16> {
+        let at = self.named.find(target, |i| self.names.get(i as usize).map(|e| e.0))?;
+        self.names.get(at as usize).map(|e| e.1)
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct PostIndex<'a> {
     /// Lazily parsed Pascal string pool for format 2.0 (`name_idx - 258`).
     custom_names: OnceLock<Box<[&'a [u8]]>>,
-    /// Lazily constructed sorted `(name_bytes, glyph_id)` table for O(log n) `glyph_by_name`.
+    /// Lazily constructed table of the glyphs by name for `glyph_by_name`.
     name_to_gid: OnceLock<NameToGid<'a>>,
 }
 
@@ -48,12 +68,7 @@ impl<'a> PostIndex<'a> {
                 None
             }
             POST_V2 | POST_V25 => {
-                let table = self.name_to_gid.get_or_init(|| self.build_name_map(post));
-                let pos = table.partition_point(|&(k, _)| k < target);
-                table
-                    .get(pos)
-                    .filter(|&&(k, _)| k == target)
-                    .map(|&(_, gid)| gid)
+                self.name_to_gid.get_or_init(|| self.build_name_map(post)).find(target)
             }
             _ => None,
         }
@@ -111,16 +126,16 @@ impl<'a> PostIndex<'a> {
 
     fn build_name_map(&self, post: &'a [u8]) -> NameToGid<'a> {
         let Some(version) = read_u32(post, 0) else {
-            return Box::new([]);
+            return NameToGid::new(Vec::new());
         };
         if post.len() < 34 {
-            return Box::new([]);
+            return NameToGid::new(Vec::new());
         }
         let Some(declared_n) = read_u16(post, 32).map(usize::from) else {
-            return Box::new([]);
+            return NameToGid::new(Vec::new());
         };
 
-        let mut entries: Vec<(&'a [u8], u16)> = match version {
+        let entries: Vec<(&'a [u8], u16)> = match version {
             POST_V2 => {
                 let avail_n = declared_n.min((post.len() - 34) / 2);
                 let pool = self
@@ -161,9 +176,8 @@ impl<'a> PostIndex<'a> {
             _ => Vec::new(),
         };
 
-        // Sort by (name, gid) so partition_point always finds the lowest glyph ID for a name.
-        entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
-        entries.into_boxed_slice()
+        // They are in the order of the glyphs, so the first of a name is its lowest glyph ID.
+        NameToGid::new(entries)
     }
 }
 

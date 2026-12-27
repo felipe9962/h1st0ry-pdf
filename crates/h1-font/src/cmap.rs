@@ -746,6 +746,13 @@ struct Varints<'a>(&'a [u8]);
 
 impl<'a> Varints<'a> {
     fn next(&mut self) -> Option<u32> {
+        // Most numbers are small and take one byte.
+        if let Some((&b, rest)) = self.0.split_first()
+            && b < 0x80
+        {
+            self.0 = rest;
+            return Some(u32::from(b));
+        }
         let mut v = 0u32;
         for shift in (0..35).step_by(7) {
             let (&b, rest) = self.0.split_first()?;
@@ -816,14 +823,15 @@ fn build_packed(dir: &[Packed], index: usize) -> Option<Arc<CMap>> {
         Some(i) if i < index => Some(build_packed(dir, i)?),
         _ => None,
     };
+    let _p = h1_core::prof!("font.cmap");
     let mut r = Varints(p.body);
     let mut spaces = Vec::new();
     for _ in 0..r.next()? {
         spaces.push(CodeSpace::new(r.next()? as u8, r.next()?, r.next()?));
     }
     let mut m = CMap::assemble(p.wmode, spaces, parent);
-    m.notdef = ByLength::build(&unpack_ranges(&mut r)?);
-    m.cids = ByLength::build(&unpack_ranges(&mut r)?);
+    m.notdef = unpack_ranges(&mut r)?;
+    m.cids = unpack_ranges(&mut r)?;
     m.predefined = true;
     m.ordering = Some(p.ordering);
     m.unicode = unicode_form(p.name);
@@ -831,21 +839,27 @@ fn build_packed(dir: &[Packed], index: usize) -> Option<Arc<CMap>> {
     Some(p.built.get_or_init(|| m).clone())
 }
 
-fn unpack_ranges(r: &mut Varints) -> Option<Vec<RawRange<u32>>> {
-    let mut out = Vec::new();
-    for len in 1..=4u8 {
+/// The ranges of a packed CMap, those of each length of code apart and in the order they were
+/// written, which is the order of their codes.
+fn unpack_ranges(r: &mut Varints) -> Option<ByLength<u32>> {
+    let mut maps = ByLength::default();
+    for map in &mut maps.0 {
         let (mut next, mut expect) = (0u32, 0i64);
-        for _ in 0..r.next()? {
+        let count = r.next()? as usize;
+        // A range is three numbers, a byte each at the least.
+        let mut ranges: Vec<(u32, u32, u32)> = Vec::with_capacity(count.min(r.0.len() / 3));
+        for _ in 0..count {
             let lo = next.wrapping_add(r.next()?);
             let hi = lo.wrapping_add(r.next()?);
             let z = i64::from(r.next()?);
             let cid = expect + if z & 1 == 0 { z / 2 } else { -(z + 1) / 2 };
-            out.push((len, lo, hi, u32::try_from(cid).ok()?));
+            ranges.push((lo, hi, u32::try_from(cid).ok()?));
             next = hi.wrapping_add(1);
             expect = cid + i64::from(hi.wrapping_sub(lo)) + 1;
         }
+        *map = RangeMap::build(&ranges);
     }
-    Some(out)
+    Some(maps)
 }
 
 /// Unicode value of a CID of one of Adobe's CJK collections, from the `Uni*` CMaps read backwards.
@@ -862,6 +876,7 @@ pub fn cid_to_unicode(ordering: Ordering, cid: u32) -> Option<u32> {
         Ordering::Korea1 => (3, &[b"UniKS-UTF16-H", b"UniKS-UCS2-H", b"UniKS-UTF16-V"], b"KSCms-UHC-HW-H"),
     };
     let table = TABLES.get(slot)?.get_or_init(|| {
+        let _p = h1_core::prof!("font.cids");
         let mut t: Vec<u32> = Vec::new();
         let mut add = |c: usize, u: u32| {
             if t.len() <= c {
@@ -991,6 +1006,65 @@ mod tests {
         assert_eq!(codes(&gb, &[0xb0, 0xa1]), vec![(0xb0a1, 2, Some(940))]);
         let ks = CMap::by_name(b"UniKS-UTF16-H");
         assert_eq!(codes(&ks, &[0xac, 0x00]), vec![(0xac00, 2, Some(1086))]);
+    }
+
+    /// The ranges of every packed CMap come out as they did when they were first gathered in one
+    /// list, a number at a time, and then told apart by the length of their codes.
+    #[test]
+    fn packed_ranges_either_way() {
+        fn slowly(r: &mut Varints) -> Option<u32> {
+            let mut v = 0u32;
+            for shift in (0..35).step_by(7) {
+                let (&b, rest) = r.0.split_first()?;
+                r.0 = rest;
+                v |= u32::from(b & 0x7f).checked_shl(shift).unwrap_or(0);
+                if b < 0x80 {
+                    return Some(v);
+                }
+            }
+            None
+        }
+        fn gathered(r: &mut Varints) -> Option<Vec<RawRange<u32>>> {
+            let mut out = Vec::new();
+            for len in 1..=4u8 {
+                let (mut next, mut expect) = (0u32, 0i64);
+                for _ in 0..slowly(r)? {
+                    let lo = next.wrapping_add(slowly(r)?);
+                    let hi = lo.wrapping_add(slowly(r)?);
+                    let z = i64::from(slowly(r)?);
+                    let cid = expect + if z & 1 == 0 { z / 2 } else { -(z + 1) / 2 };
+                    out.push((len, lo, hi, u32::try_from(cid).ok()?));
+                    next = hi.wrapping_add(1);
+                    expect = cid + i64::from(hi.wrapping_sub(lo)) + 1;
+                }
+            }
+            Some(out)
+        }
+        let pieces = |m: &ByLength<u32>| -> Vec<Vec<(u32, u32, u32, u32)>> { m.0.iter().map(|m| m.iter().collect()).collect() };
+        let mut ranges = 0;
+        for p in directory() {
+            let (mut old, mut new) = (Varints(p.body), Varints(p.body));
+            for r in [&mut old, &mut new] {
+                for _ in 0..3 * r.next().unwrap() {
+                    r.next().unwrap();
+                }
+            }
+            for _ in 0..2 {
+                let (was, is) = (ByLength::build(&gathered(&mut old).unwrap()), unpack_ranges(&mut new).unwrap());
+                assert_eq!(pieces(&was), pieces(&is), "{:?}", String::from_utf8_lossy(p.name));
+                assert_eq!(old.0, new.0);
+                ranges += pieces(&is).iter().map(Vec::len).sum::<usize>();
+            }
+            assert!(new.0.is_empty());
+        }
+        assert!(ranges > 100_000, "{ranges}");
+        // Cut short anywhere, there is nothing either way.
+        let whole = directory().iter().find(|p| p.name == b"UniJIS-UTF16-H").unwrap().body;
+        for cut in (0..whole.len()).step_by(97) {
+            let (mut old, mut new) = (Varints(&whole[..cut]), Varints(&whole[..cut]));
+            let (was, is) = (gathered(&mut old).map(|r| pieces(&ByLength::build(&r))), unpack_ranges(&mut new).map(|m| pieces(&m)));
+            assert_eq!(was, is, "{cut}");
+        }
     }
 
     #[test]

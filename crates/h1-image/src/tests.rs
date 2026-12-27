@@ -1438,8 +1438,9 @@ fn rows_drawn_as_they_are_asked_for() {
         let (w, h) = (1 + rng.below(iw * 9), 1 + rng.below(ih * 9));
         let src = rng.rect(iw, ih);
         let what = format!("{case}: {iw}x{ih} {src:?} {w}x{h}");
-        let Some(Straight::Pixels(whole)) = img.render_straight(&doc, src, w as u32, h as u32, fill, false, None) else { panic!("{what}") };
-        let rows = match img.render_straight(&doc, src, w as u32, h as u32, fill, true, None) {
+        let per = [(src[2] - src[0]) / w as f64, (src[3] - src[1]) / h as f64];
+        let Some(Straight::Pixels(whole)) = img.render_straight(&doc, src, w as u32, h as u32, fill, per, false, None) else { panic!("{what}") };
+        let rows = match img.render_straight(&doc, src, w as u32, h as u32, fill, per, true, None) {
             Some(Straight::Rows(rows)) => rows,
             Some(Straight::Pixels(p)) => {
                 assert!(same(&p.data, &whole.data), "{what}");
@@ -1532,8 +1533,9 @@ fn enlarged_images_take_the_short_way() {
         let ((x0, x1, w), (y0, y1, h)) = (side(iw), side(ih));
         let src = [x0, y0, x1, y1];
         let what = format!("{case}: {iw}x{ih} of {nc} at {bpc} bits {decode}, {src:?} as {w}x{h}");
-        let Some(Straight::Pixels(whole)) = img.render_straight(&doc, src, w as u32, h as u32, fill, false, None) else { panic!("{what}") };
-        let Some(Straight::Rows(rows)) = img.render_straight(&doc, src, w as u32, h as u32, fill, true, None) else { continue };
+        let per = [(src[2] - src[0]) / w as f64, (src[3] - src[1]) / h as f64];
+        let Some(Straight::Pixels(whole)) = img.render_straight(&doc, src, w as u32, h as u32, fill, per, false, None) else { panic!("{what}") };
+        let Some(Straight::Rows(rows)) = img.render_straight(&doc, src, w as u32, h as u32, fill, per, true, None) else { continue };
         match rows.near() {
             Some(_) => short += 1,
             None => long += 1,
@@ -1559,4 +1561,66 @@ fn enlarged_images_take_the_short_way() {
         assert!(same(&out[..w * 4], &whole.data[(h - 1) * w * 4..]) && out[w * 4..].iter().all(|v| v.to_bits() == 0), "{what}: past the end");
     }
     assert!(short > 200 && long > 10 && edges > 60, "{short} the short way, {long} the long one, {edges} with edges");
+}
+
+/// An image with an opacity for each of its samples is drawn by rows too, the opacity with the
+/// colours: its pixels are those of the whole of it drawn at once, value for value, with a soft
+/// mask of any depth, with a matte and with a stencil. A mask on another grid is not drawn so.
+#[test]
+fn rows_with_their_opacity() {
+    let mut rng = Rng(0x1227);
+    let fill = [0.2, 0.4, 0.9];
+    let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let (mut veiled, mut whole_only, mut see_through) = (0, 0, 0);
+    for case in 0..240 {
+        let (iw, ih) = (1 + rng.below(12), 1 + rng.below(12));
+        let (nc, cs) = [(1, "DeviceGray"), (3, "DeviceRGB")][rng.below(2)];
+        let kind = case % 8;
+        let (mw, mh) = if kind == 7 { (iw + 1, ih + 2) } else { (iw, ih) };
+        let bpc = [8usize, 16, 4, 1][rng.below(4)];
+        let (mask, link, bits) = match kind {
+            0 | 2 | 3 | 7 => (format!("/Width {mw}/Height {mh}/BitsPerComponent {bpc}/ColorSpace/DeviceGray"), "/SMask 4 0 R", bpc),
+            1 => (format!("/Width {mw}/Height {mh}/BitsPerComponent {bpc}/ColorSpace/DeviceGray/Decode[1 0]"), "/SMask 4 0 R", bpc),
+            4 | 5 => {
+                let matte = if nc == 1 { "0.25" } else { "0.25 0.5 1" };
+                (format!("/Width {mw}/Height {mh}/BitsPerComponent {bpc}/ColorSpace/DeviceGray/Matte[{matte}]"), "/SMask 4 0 R", bpc)
+            }
+            _ => (format!("/Width {mw}/Height {mh}/ImageMask true/BitsPerComponent 1"), "/Mask 4 0 R", 1),
+        };
+        let base = format!("/Width {iw}/Height {ih}/BitsPerComponent 8/ColorSpace/{cs}{link}");
+        let doc = document(&[(base, rng.bytes(iw * ih * nc)), (mask, rng.bytes((mw * bits).div_ceil(8) * mh))]);
+        let img = load(&doc, 0).unwrap();
+        let (w, h) = (1 + rng.below(iw * 9), 1 + rng.below(ih * 9));
+        let src = rng.rect(iw, ih);
+        let what = format!("{case}: {iw}x{ih} of {nc}, mask {kind} at {bits} bits, {src:?} as {w}x{h}");
+        let per = [(src[2] - src[0]) / w as f64, (src[3] - src[1]) / h as f64];
+        let Some(Straight::Pixels(whole)) = img.render_straight(&doc, src, w as u32, h as u32, fill, per, false, None) else { panic!("{what}") };
+        let rows = match img.render_straight(&doc, src, w as u32, h as u32, fill, per, true, None) {
+            Some(Straight::Rows(rows)) => rows,
+            Some(Straight::Pixels(p)) => {
+                assert!(same(&p.data, &whole.data), "{what}");
+                whole_only += 1;
+                continue;
+            }
+            None => panic!("{what}"),
+        };
+        assert!(rows.veiled() && kind != 7, "{what}");
+        veiled += 1;
+        see_through += whole.data.chunks_exact(4).any(|p| p[3] > 0.0 && p[3] < 1.0) as usize;
+        assert_eq!(rows.size(), (w, h), "{what}");
+        let draw = |a: usize, b: usize| {
+            let mut out = vec![7.0f32; (b - a) * w * 4];
+            rows.draw(a..b, &mut out);
+            assert!(same(&out, &whole.data[a * w * 4..b * w * 4]), "{what}: rows {a}..{b}");
+        };
+        draw(0, h);
+        for y in (0..h).rev() {
+            draw(y, y + 1);
+        }
+        for _ in 0..8 {
+            let a = rng.below(h);
+            draw(a, a + 1 + rng.below(h - a));
+        }
+    }
+    assert!(veiled > 60 && whole_only > 30 && see_through > 40, "{veiled} by rows, {whole_only} whole, {see_through} seen through");
 }

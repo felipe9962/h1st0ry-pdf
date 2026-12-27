@@ -194,6 +194,11 @@ impl Renderer {
         // Content that is megabytes long is decoded and read on every core while it runs.
         let threads = if self.in_order { 1 } else { abreast() };
         let streams = self.doc.page_content_streams(&page);
+        // Megabytes of it that may not be in memory yet: the system reads them in one go when it
+        // knows that all of them are wanted. A second drawing finds them read.
+        if pass != Pass::Fine {
+            streams.iter().for_each(|s| self.doc.soon(s));
+        }
         let mut piecewise = threads > 1 && heavy(&self.doc, &streams);
         let content = if piecewise {
             Vec::new()

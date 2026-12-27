@@ -516,6 +516,9 @@ pub struct Interp<'a> {
     /// the page is left as it is.
     pub(crate) roomy: usize,
     pub(crate) most: usize,
+    /// The stretch of content, by where it is in memory, already looked through for the images it
+    /// draws (see `images_ahead`).
+    sought: (usize, usize),
     /// Set when the time budget ran out; everything unwinds quietly.
     pub stopped: bool,
     /// Set (with `stopped`) when content run out of order turned out to need what came before it
@@ -637,6 +640,7 @@ impl<'a> Interp<'a> {
             deadline,
             roomy: live.saturating_add(room),
             most: live.saturating_add(room.saturating_mul(2)),
+            sought: (0, 0),
             stopped: false,
             lost: false,
             sink: None,
@@ -1124,6 +1128,7 @@ impl<'a> Interp<'a> {
                         }
                         Res::Image(s) => {
                             if !self.hidden() && s.dict.get(b"OC").is_none_or(|o| self.layers.visible(self.doc, o)) {
+                                self.images_ahead(&s, lx);
                                 self.do_image(&s);
                             }
                         }

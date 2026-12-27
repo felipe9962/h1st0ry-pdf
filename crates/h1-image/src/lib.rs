@@ -20,7 +20,7 @@ use h1_core::sys::pool;
 use near::Near;
 use paint::{Alpha, Canvas, Painter};
 use reduce::Grid;
-use source::{Access, Body, Layer, Role, Samples, expired};
+use source::{Access, Body, Codec, Layer, Role, Samples, expired};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,6 +64,9 @@ pub enum Straight {
 /// [`Pixmap`] of the whole.
 pub struct Rows {
     samples: Arc<Samples<'static>>,
+    /// The opacity of each sample, when a mask of the same size gives it, and how the colours go
+    /// with it.
+    veil: Option<(Arc<Samples<'static>>, Blend)>,
     grid: Arc<Grid>,
     fill: [f32; 3],
     /// The short way to its pixels, if it has one: looked for the first time that they are drawn.
@@ -72,7 +75,15 @@ pub struct Rows {
 
 impl Rows {
     fn near(&self) -> Option<&Near> {
+        if self.veil.is_some() {
+            return None;
+        }
         self.near.get_or_init(|| Near::new(&self.samples, &self.grid)).as_ref()
+    }
+
+    /// Whether the image has an opacity of its own, and what is under it may show through.
+    pub fn veiled(&self) -> bool {
+        self.veil.is_some()
     }
 
     /// Pixels across and down.
@@ -82,15 +93,16 @@ impl Rows {
 
     /// What tells its samples from any others, and the bytes that they take.
     pub fn held(&self) -> (usize, usize) {
-        let bytes = match &self.samples.body {
+        let of = |s: &Samples<'_>| match &s.body {
             Body::Bytes(b) => b.len(),
             Body::Flate { .. } => 0,
         };
-        (Arc::as_ptr(&self.samples) as usize, bytes)
+        (Arc::as_ptr(&self.samples) as usize, of(&self.samples) + self.veil.as_ref().map_or(0, |(m, _)| of(m)))
     }
 
-    /// The fraction of each column of pixels that lies on the image, and that of each row. The image
-    /// lets nothing through, so the opacity of a pixel is that of its column times that of its row.
+    /// The fraction of each column of pixels that lies on the image, and that of each row. Of an
+    /// image that lets nothing through (see [`Rows::veiled`]), the opacity of a pixel is that of its
+    /// column times that of its row.
     pub fn covers(&self) -> (&[f64], &[f64]) {
         (&self.grid.x.cov, &self.grid.y.cov)
     }
@@ -100,6 +112,10 @@ impl Rows {
     pub fn draw(&self, rows: Range<usize>, out: &mut [f32]) {
         let rows = rows.start.min(self.size().1)..rows.end.min(self.size().1);
         let p = Painter::laid(&self.samples, self.grid.clone(), self.fill);
+        let p = match &self.veil {
+            Some((m, blend)) => p.with_alpha(Alpha::Mask(m), *blend),
+            None => p,
+        };
         if let Some(near) = self.near()
             && near.draw(&p, &self.samples, &self.grid, rows.clone(), out)
         {
@@ -201,7 +217,7 @@ impl Image {
         fill: [f32; 3],
         deadline: Option<Instant>,
     ) -> Option<Pixmap> {
-        match self.draw(doc, src, w, h, fill, false, false, deadline)? {
+        match self.draw(doc, src, w, h, fill, None, false, false, deadline)? {
             Straight::Pixels(p) => Some(p),
             Straight::Rows(_) => None,
         }
@@ -210,9 +226,15 @@ impl Image {
     /// [`Image::render`] with the colour of each pixel as it is, and not times its opacity: what
     /// [`h1_core::simd::unpremultiply`] makes of those pixels, made as they are drawn.
     ///
+    /// `per` is how many samples of the image go into a pixel, along its rows and down its columns,
+    /// as whoever places the image knows it: what tells how far a codec may shrink it, whatever
+    /// part of it the rectangle is. The same image placed the same way is decoded the same, whether
+    /// all of it shows or a corner, and [`Image::ahead`] knows what to decode with no more than that.
+    ///
     /// With `by_rows`, of an image and the pixels made from it the lesser is what is kept: an image
-    /// that lets nothing through, has every sample in memory and takes less room there than its
-    /// pixels would is given as it is, to draw the pixels as they are needed.
+    /// that has every sample in memory, its own and those of a mask of the same size if it has one,
+    /// and takes less room there than its pixels would is given as it is, to draw the pixels as
+    /// they are needed.
     #[allow(clippy::too_many_arguments)]
     pub fn render_straight(
         &self,
@@ -221,10 +243,40 @@ impl Image {
         w: u32,
         h: u32,
         fill: [f32; 3],
+        per: [f64; 2],
         by_rows: bool,
         deadline: Option<Instant>,
     ) -> Option<Straight> {
-        self.draw(doc, src, w, h, fill, true, by_rows, deadline)
+        self.draw(doc, src, w, h, fill, Some(per), true, by_rows, deadline)
+    }
+
+    /// How many samples of a layer go into a pixel that takes `per` of the image each way: the
+    /// lesser of the two.
+    fn shrunk(&self, l: &Layer, per: [f64; 2]) -> f64 {
+        let k = [l.width as f64 / self.width as f64, l.height as f64 / self.height as f64];
+        (per[0] * k[0]).min(per[1] * k[1])
+    }
+
+    /// What [`Image::ahead`] would decode for an image drawn with `per` samples to a pixel (see
+    /// [`Image::render_straight`]), in pixels of samples, and whether a codec that works on several
+    /// threads has most of it. Nothing when the samples are there, or are not of those that wait.
+    pub fn wanting(&self, doc: &Document, per: [f64; 2]) -> (u64, bool) {
+        let of = |l: &Layer| l.wanting(doc, self.shrunk(l, per)).unwrap_or(0);
+        let (base, mask) = (of(&self.base), self.mask.as_ref().map_or(0, |m| of(&m.layer)));
+        (base + mask, self.base.codec == Codec::Dct && base > mask)
+    }
+
+    /// Decodes what [`Image::render_straight`] will ask for when the image is drawn with `per`
+    /// samples to a pixel, and leaves it where it will be found: several images can be decoded at
+    /// once, each by one thread, before any of them is drawn. What does not come out is tried again,
+    /// or said, when the image is drawn.
+    pub fn ahead(&self, doc: &Document, per: [f64; 2], deadline: Option<Instant>) {
+        for l in std::iter::once(&self.base).chain(self.mask.as_ref().map(|m| &m.layer)) {
+            let scale = self.shrunk(l, per);
+            if l.wanting(doc, scale).is_some() {
+                let _ = l.samples(doc, scale, deadline);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -235,6 +287,7 @@ impl Image {
         w: u32,
         h: u32,
         fill: [f32; 3],
+        per: Option<[f64; 2]>,
         straight: bool,
         by_rows: bool,
         deadline: Option<Instant>,
@@ -255,9 +308,12 @@ impl Image {
             let k = [s.extent[0] / size[0], s.extent[1] / size[1]];
             [x0 * k[0], y0 * k[1], x1 * k[0], y1 * k[1]]
         };
-        let scale = |l: &Layer| {
-            let k = [l.width as f64 / size[0], l.height as f64 / size[1]];
-            ((x1 - x0) * k[0] / w as f64).min((y1 - y0) * k[1] / h as f64)
+        let scale = |l: &Layer| match per {
+            Some(per) => self.shrunk(l, per),
+            None => {
+                let k = [l.width as f64 / size[0], l.height as f64 / size[1]];
+                ((x1 - x0) * k[0] / w as f64).min((y1 - y0) * k[1] / h as f64)
+            }
         };
         let p_samples = h1_core::prof!("image.samples");
         let access = self.base.samples(doc, scale(&self.base), deadline)?;
@@ -271,15 +327,27 @@ impl Image {
 
         let rect = inside(base);
         if by_rows
-            && self.mask.is_none()
             && let Access::Kept(kept) = &access
             && kept.role == Role::Colour
             && kept.alpha.is_none()
             && kept.conv.key.is_none()
-            && matches!(&kept.body, Body::Bytes(b) if b.len() < len * std::mem::size_of::<f32>())
+            && let Body::Bytes(b) = &kept.body
         {
-            let grid = Painter::new(kept, rect, w, h, fill).grid();
-            return Some(Straight::Rows(Rows { samples: kept.clone(), grid, fill, near: OnceLock::new() }));
+            // A mask with a sample for each of the image's, all of them in memory, goes with it.
+            let veil = match (&self.mask, &mask) {
+                (None, _) => Some((None, 0)),
+                (Some(_), Some((Access::Kept(m), blend))) if m.same_grid(kept) => match &m.body {
+                    Body::Bytes(mb) => Some((Some((m.clone(), *blend)), mb.len())),
+                    Body::Flate { .. } => None,
+                },
+                _ => None,
+            };
+            if let Some((veil, more)) = veil
+                && b.len() + more < len * std::mem::size_of::<f32>()
+            {
+                let grid = Painter::new(kept, rect, w, h, fill).grid();
+                return Some(Straight::Rows(Rows { samples: kept.clone(), veil, grid, fill, near: OnceLock::new() }));
+            }
         }
         let mut out = Pixmap { width: w, height: h, data: zeros(len)? };
         let painter = Painter::new(base, rect, w, h, fill);

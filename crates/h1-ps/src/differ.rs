@@ -702,6 +702,29 @@ fn heavy() {
     }
 }
 
+/// A step that takes the distance between two values, spelled each time in one of the ways that give
+/// the same number to the last bit: the steps are still one loop.
+#[test]
+fn a_distance_spelled_any_way_is_one_loop() {
+    let mut r = Rng(seed() ^ 4321);
+    let ways = ["sub", "exch sub", "sub neg", "exch sub neg"];
+    for _ in 0..times(12) {
+        let (near, k) = (format!("{:.2}", r.range(0.5, 3.0)), format!("{:.3}", r.range(0.6, 0.95)));
+        let mut s = String::from("{ 0 3 1 roll\n");
+        for _ in 0..100 + r.below(500) {
+            let (a, b) = (r.of(&ways), r.of(&ways));
+            s += &format!("2 copy {a} abs {near} lt {{ 2 copy {b} abs 4 -1 roll add 0.5 mul 3 1 roll exch {k} mul 0.1 add exch }} if\n");
+        }
+        s += "pop }";
+        for wild in [false, true] {
+            let xs = points(&mut r, 1500, wild);
+            check(&s, 2, 2, &xs);
+        }
+        let p = Program::parse(s.as_bytes(), 2, 2).map(|p| p.describe()).unwrap_or_default();
+        assert!(p.contains(" loop ") && p.contains(" by 1 "), "{p}");
+    }
+}
+
 /// The documents that the engine was measured with, when they are around.
 #[test]
 #[ignore]

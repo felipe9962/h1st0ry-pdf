@@ -848,6 +848,16 @@ impl Builder {
                 if n.k == Kn::FAbs {
                     return Ok(a);
                 }
+                // |x - y| is |y - x|, to the last bit: both are written one
+                // way, with a constant last and otherwise in the order that
+                // sums and products take.
+                let n = self.g.n[a as usize];
+                let a = if n.k == Kn::FSub && n.fl == 0 && (is_const(self.kn(n.a)) || self.hash[n.a as usize] > self.hash[n.b as usize]) {
+                    let ty = Ty { mz: self.ty(n.b).mz, lo: -n.ty.hi, hi: -n.ty.lo, ..n.ty };
+                    self.less(n.b, n.a, ty)?
+                } else {
+                    a
+                };
                 self.mk(Kn::FAbs, 0, a, NONE, 0, Ty::f(k, lo, hi, t.int, t.nan, false))
             }
             Op::Ceiling | Op::Floor | Op::Round | Op::Truncate => {

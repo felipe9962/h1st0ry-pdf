@@ -203,9 +203,10 @@ Algunas ideas del motor:
   el reloj) diga que saldría demasiado cara. Como red de seguridad, si el segundo pase no acaba
   dentro del tiempo de la página (sin plazo, si los dos pasan de 40 s) se queda con el primero.
 - **Más fino solo donde hace falta.** Un sombreado definido por una función se calcula más fino en
-  los píxeles donde su color se tuerce, y el píxel cuyo color pende de la última cifra de los
-  números que se le dan a la función toma la media de lo que esta responde unas últimas cifras
-  alrededor. Una celda de patrón que se rellena con patrones propios recibe más texeles; un grupo
+  los píxeles donde su color se tuerce, y a la función se le pregunta por el centro de cada píxel
+  hallado por el camino de la página: el sitio del píxel en la página y, de ahí, la matriz del
+  sombreado deshecha (con el inverso exacto de cada escala cuando la matriz es de ejes o de cuartos
+  de vuelta). Una celda de patrón que se rellena con patrones propios recibe más texeles; un grupo
   que solo coloca otros formularios, alguno más de una vez, se compone a cuatro muestras por píxel,
   por tiras; un trozo de una figura muy apretada se muestrea en más líneas por fila de píxeles,
   tantas más cuanto más apretada, y un trazo mucho más fino que el píxel es la misma tinta en la
@@ -271,14 +272,14 @@ sorteo:
 
 | Eje | Resultado |
 |---|---|
-| Monstruos | las 16 sesiones dentro del límite, con sus testigos y sus figuras sueltas |
+| Monstruos | las 16 sesiones de la ronda dentro del límite, con sus testigos y sus figuras sueltas, a 0,13 niveles de media de sus respuestas (la 0.1.10, a 0,20) |
 | Conformidad | 99 de 99 |
-| Estabilidad | los 142 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
+| Estabilidad | los 152 casos hostiles y los 150 ficheros del fuzz sin caerse ni colgarse |
 | Páginas corrientes | 320 de 320 |
-| PDFs reales (pdf.js) | 790 de las 795 páginas que aquí juzgan MuPDF y Poppler, los dos jueces que hay en esta máquina (la arena, con sus cuatro, dio por buenas a la 0.1.8 todas menos una, que desde la 0.1.9 se dibuja) |
-| PDFs de internet (2432 páginas con consenso) | las 2432 salen como en la 0.1.9, sin un bloque distinto, y esa como la 0.1.8, a la que la arena dio todas por buenas |
-| Pasar, abrir y ampliar esas páginas, como en las sesiones interactivas de la arena | la suma de los mejores tiempos de cada página baja de 8535 ms con la 0.1.9 a 7161 ms (un 16 % menos) |
-| ARM64 (binario estático bajo QEMU) | los mismos píxeles que en x86-64 en 19 páginas de los monstruos, la gigante entre ellas, sin el segundo pase |
+| PDFs reales (pdf.js) | 790 de las 795 páginas que aquí juzgan MuPDF y Poppler, los dos jueces que hay en esta máquina (la arena, con sus cuatro, dio por buenas a la 0.1.10 las 795) |
+| PDFs de internet | las seis primeras páginas de cada uno de los mil (3376) salen byte a byte como con la 0.1.10, a la que la arena dio por buenas las 2429 que juzga |
+| Trabajo de CPU en los monstruos de sombreados por función | el oráculo baja de 4,1 s con la 0.1.10 a 1,2 s; el firmamento, de 50 s a 0,6 s; el enigma, de 15,3 s a 7,5 s |
+| ARM64 (binario estático bajo QEMU) | los mismos píxeles que en x86-64 en las 16 sesiones de los monstruos, la gigante entre ellas, sin el segundo pase |
 
 Las notas de verdad son las que mida la arena en su máquina y con su semilla.
 

@@ -628,3 +628,79 @@ fn many_coats_are_all_laid_until_nothing_more_can_show() {
         assert_eq!([at(5, y), at(30, y), at(55, y)], want, "row {y}");
     }
 }
+
+#[test]
+fn function_shadings_keep_their_place_however_their_matrix_and_the_page_are_turned() {
+    // Red is the first input and green the second, so that a pixel tells where it was asked.
+    let matrices: [[f64; 6]; 7] = [
+        [100.0, 0.0, 0.0, 100.0, 0.0, 0.0],
+        [0.0, 100.0, -100.0, 0.0, 100.0, 0.0],
+        [-100.0, 0.0, 0.0, -100.0, 100.0, 100.0],
+        [0.0, -100.0, 100.0, 0.0, 0.0, 100.0],
+        [0.0, 80.0, 125.0, 0.0, -10.0, 5.0],
+        [-90.0, 0.0, 0.0, 110.0, 95.0, -5.0],
+        [80.0, 30.0, -20.0, 90.0, 20.0, -10.0],
+    ];
+    for m in matrices {
+        for rotate in [0, 90, 180, 270] {
+            let body = "{ 0 }";
+            let content = "/S sh";
+            let pdf = format!(
+                "%PDF-1.7
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Rotate {rotate}/Contents 4 0 R\
+/Resources<</Shading<</S 20 0 R>>>>>>endobj
+4 0 obj<</Length {}>>stream
+{content}
+endstream endobj
+10 0 obj<</FunctionType 4/Domain[0 1 0 1]/Range[0 1 0 1 0 1]/Length {}>>stream
+{body}
+endstream endobj
+20 0 obj<</ShadingType 1/ColorSpace/DeviceRGB/Domain[0 1 0 1]/Matrix[{} {} {} {} {} {}]/Function 10 0 R>>endobj
+trailer<</Root 1 0 R>>
+%%EOF",
+                content.len(),
+                body.len(),
+                m[0],
+                m[1],
+                m[2],
+                m[3],
+                m[4],
+                m[5],
+            );
+            let mut renderer = Renderer::new(Document::from_bytes(pdf.into_bytes()).unwrap());
+            renderer.fine = Fine::Never;
+            let image = renderer.render(0, 100, None).unwrap();
+            assert_eq!((image.width, image.height), (100, 100));
+            let det = m[0] * m[3] - m[1] * m[2];
+            let mut inside = 0;
+            for j in (5..100).step_by(10) {
+                for i in (5..100).step_by(10) {
+                    // The middle of the pixel on the page, by the way the page is turned.
+                    let (fx, fy) = (i as f64 + 0.5, j as f64 + 0.5);
+                    let (px, py) = match rotate {
+                        90 => (fy, fx),
+                        180 => (100.0 - fx, fy),
+                        270 => (100.0 - fy, 100.0 - fx),
+                        _ => (fx, 100.0 - fy),
+                    };
+                    // And in the shading's own space.
+                    let (u, v) = (px - m[4], py - m[5]);
+                    let (x, y) = ((m[3] * u - m[2] * v) / det, (m[0] * v - m[1] * u) / det);
+                    let at = (j * image.width + i) * 3;
+                    let got = [image.rgb[at], image.rgb[at + 1], image.rgb[at + 2]];
+                    let edge = 0.03;
+                    if x > edge && x < 1.0 - edge && y > edge && y < 1.0 - edge {
+                        let want = [(x * 255.0).round() as u8, (y * 255.0).round() as u8, 0];
+                        assert!(near(got, want), "matrix {m:?} turned {rotate} at ({i}, {j}): {got:?}, not {want:?}");
+                        inside += 1;
+                    } else if x < -edge || x > 1.0 + edge || y < -edge || y > 1.0 + edge {
+                        assert_eq!(got, [255, 255, 255], "matrix {m:?} turned {rotate} at ({i}, {j}) is outside");
+                    }
+                }
+            }
+            assert!(inside >= 30, "matrix {m:?} turned {rotate}: only {inside} places looked at");
+        }
+    }
+}

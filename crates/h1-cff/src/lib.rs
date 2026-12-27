@@ -4,6 +4,7 @@
 //! font parser and glyph outline extractor.
 
 pub mod cff;
+mod named;
 pub mod tables;
 pub mod type1;
 mod type1_cs;
@@ -11,7 +12,7 @@ mod type2;
 
 use std::fmt;
 
-pub use crate::cff::CffFont;
+pub use crate::cff::{CffFont, Held};
 pub use crate::tables::standard_encoding_name;
 pub use crate::type1::Type1Font;
 

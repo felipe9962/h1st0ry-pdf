@@ -3,6 +3,7 @@
 use crate::cmap::Ordering;
 use crate::faces::{Family, SystemFont};
 use crate::program::{Bytes, Program};
+use h1_core::sys::FileData;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -166,8 +167,11 @@ pub fn load(font: SystemFont) -> Option<Program> {
     })
 }
 
-/// The bytes of a font file, which stay for the life of the process. Each file is read once: a
-/// document may ask for thousands of faces that a collection does not have.
+/// The bytes of a font file, which stay for the life of the process. Each file is opened once: a
+/// document may ask for thousands of faces that a collection does not have. Where the system can
+/// show a file in memory without reading it, that is what is done: of a collection of a hundred
+/// megabytes a page uses the tables of one face and the outlines of the letters it shows, and
+/// only those parts are ever read.
 fn read(path: &Path) -> Option<&'static [u8]> {
     static READ: Mutex<Option<HashMap<PathBuf, Option<&'static [u8]>>>> = Mutex::new(None);
     let mut files = READ.lock().unwrap_or_else(PoisonError::into_inner);
@@ -175,7 +179,8 @@ fn read(path: &Path) -> Option<&'static [u8]> {
         if std::fs::metadata(path).ok()?.len() > MAX_FILE {
             return None;
         }
-        Some(Box::leak(std::fs::read(path).ok()?.into_boxed_slice()))
+        let file: &'static FileData = Box::leak(Box::new(FileData::open(path).ok()?));
+        Some(&**file)
     })
 }
 
@@ -360,7 +365,10 @@ struct Index {
 
 fn file_index() -> &'static Index {
     static INDEX: OnceLock<Index> = OnceLock::new();
-    INDEX.get_or_init(|| scan(directories()))
+    INDEX.get_or_init(|| {
+        let _p = h1_core::prof!("font.files");
+        scan(directories())
+    })
 }
 
 /// Bounded, iterative walk; the first file found for a name wins.
@@ -392,7 +400,8 @@ fn scan(roots: Vec<PathBuf>) -> Index {
                     map.entry(plain(stem)).or_insert_with(|| path.clone());
                 }
                 found.names.entry(name).or_insert(path);
-            } else if depth < MAX_DEPTH && path.is_dir() {
+            } else if depth < MAX_DEPTH && e.file_type().is_ok_and(|t| t.is_dir() || t.is_symlink() && path.is_dir()) {
+                // What an entry is comes with its name; only a link has to be asked where it leads.
                 stack.push((path, depth + 1));
             }
         }

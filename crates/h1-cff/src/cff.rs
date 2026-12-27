@@ -1,10 +1,12 @@
 //! CFF (Compact Font Format, Adobe Technical Note #5176) parser.
 
-use std::sync::OnceLock;
+use std::ops::{Deref, Range};
+use std::sync::{Arc, OnceLock};
 
 use crate::tables::{
     EXPERT_CHARSET, EXPERT_ENCODING, EXPERT_SUBSET_CHARSET, STANDARD_ENCODING, STANDARD_STRINGS,
 };
+use crate::named::Named;
 use crate::type2;
 use crate::{Error, GlyphMetrics, OutlineSink};
 
@@ -12,12 +14,34 @@ const DEFAULT_FONT_MATRIX: [f32; 6] = [0.001, 0.0, 0.0, 0.001, 0.0, 0.0];
 const MAX_DICT_STACK: usize = 128;
 const MAX_FD_COUNT: usize = 256;
 
+/// The bytes of a font, kept for as long as the font is: its own; or bytes that are there for
+/// as long as the program runs (a face that is part of the program, a file that the system shows
+/// in memory); or a part of some that others keep too (the table of an embedded font file).
+/// Only the first are a copy: a font of many megabytes is read where it lies.
+pub enum Held {
+    Own(Vec<u8>),
+    Fixed(&'static [u8]),
+    Shared(Arc<[u8]>, Range<usize>),
+}
+
+impl Deref for Held {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Held::Own(v) => v,
+            Held::Fixed(b) => b,
+            Held::Shared(all, part) => all.get(part.clone()).unwrap_or(&[]),
+        }
+    }
+}
+
 /// Parsed CFF font (first font of a CFF FontSet).
 ///
-/// Owns its raw CFF bytes and keeps lightweight structural indices so parsing does not
+/// Keeps its raw CFF bytes and lightweight structural indices so parsing does not
 /// eagerly interpret charstrings. `CffFont` is `Send + Sync`.
 pub struct CffFont {
-    pub(crate) data: Vec<u8>,
+    pub(crate) data: Held,
     pub(crate) is_cid_keyed: bool,
     top_font_matrix: [f32; 6],
     string_index: IndexRef,
@@ -32,8 +56,8 @@ pub struct CffFont {
     fd_select: FdSelect,
     /// Lazy reverse map: SID/CID -> GID (for Format 0/Expert/ExpertSubset charsets).
     id_to_gid: OnceLock<IdLookup>,
-    /// Lazy reverse map: sorted GIDs ordered by glyph name bytes (non-CID fonts only).
-    name_to_gid: OnceLock<Vec<u32>>,
+    /// Lazy reverse map: the glyphs by their names (non-CID fonts only).
+    name_to_gid: OnceLock<Named>,
 }
 
 // Compile-time check that CffFont is Send + Sync.
@@ -746,8 +770,32 @@ fn concat_matrix(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
 }
 
 impl CffFont {
-    /// Parses the first font of a CFF FontSet.
+    /// Parses the first font of a CFF FontSet, and keeps a copy of its bytes.
     pub fn parse(data: &[u8]) -> Result<CffFont, Error> {
+        let mut font = CffFont::read(data)?;
+        font.data = Held::Own(data.to_vec());
+        Ok(font)
+    }
+
+    /// Parses the first font of a CFF FontSet, and keeps the bytes as they are held: none is copied.
+    /// The bytes come back if they are no font.
+    pub fn parse_held(held: Held) -> Result<CffFont, (Error, Held)> {
+        match CffFont::read(&held) {
+            Ok(mut font) => {
+                font.data = held;
+                Ok(font)
+            }
+            Err(e) => Err((e, held)),
+        }
+    }
+
+    /// The bytes of the font, as it kept them.
+    pub fn into_held(self) -> Held {
+        self.data
+    }
+
+    /// The font that `data` is, still without its bytes: whoever calls gives it them.
+    fn read(data: &[u8]) -> Result<CffFont, Error> {
         if data.len() < 4 {
             return Err(Error::UnexpectedEof);
         }
@@ -925,7 +973,7 @@ impl CffFont {
         };
 
         Ok(CffFont {
-            data: data.to_vec(),
+            data: Held::Fixed(&[]),
             is_cid_keyed,
             top_font_matrix,
             string_index,
@@ -981,7 +1029,8 @@ impl CffFont {
         }
     }
 
-    fn glyph_name_bytes(&self, glyph: u32) -> Option<&[u8]> {
+    /// The name of a glyph as the font has it written, for a name-keyed font.
+    pub fn glyph_name_bytes(&self, glyph: u32) -> Option<&[u8]> {
         if self.is_cid_keyed {
             return None;
         }
@@ -1001,25 +1050,8 @@ impl CffFont {
         if self.is_cid_keyed || self.num_glyphs() == 0 {
             return None;
         }
-        let sorted = self.name_to_gid.get_or_init(|| {
-            let mut gids: Vec<u32> = (0..self.num_glyphs())
-                .filter(|&g| self.glyph_name_bytes(g).is_some())
-                .collect();
-            gids.sort_by(|&a, &b| {
-                let na = self.glyph_name_bytes(a).unwrap_or(&[]);
-                let nb = self.glyph_name_bytes(b).unwrap_or(&[]);
-                na.cmp(nb).then_with(|| a.cmp(&b))
-            });
-            gids
-        });
-        let target = name.as_bytes();
-        let pos = sorted.partition_point(|&g| self.glyph_name_bytes(g).unwrap_or(&[]) < target);
-        if let Some(&gid) = sorted.get(pos)
-            && self.glyph_name_bytes(gid) == Some(target)
-        {
-            return Some(gid);
-        }
-        None
+        let named = self.name_to_gid.get_or_init(|| Named::new(self.num_glyphs(), |g| self.glyph_name_bytes(g)));
+        named.find(name.as_bytes(), |g| self.glyph_name_bytes(g))
     }
 
     fn glyph_by_id(&self, id: u16) -> Option<u32> {

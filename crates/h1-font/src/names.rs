@@ -2,9 +2,54 @@
 
 use crate::data::{DINGBATS, GLYPH_LIST, MAC_ROMAN};
 
-fn lookup(list: &'static [(&'static str, u32)], name: &str) -> Option<u32> {
-    let i = list.binary_search_by(|e| e.0.cmp(name)).ok()?;
-    list.get(i).map(|e| e.1)
+/// Marks a place where no name is.
+const NONE: u16 = u16::MAX;
+
+/// A number made of the letters of a name, the same for the same name.
+const fn sum(name: &[u8]) -> usize {
+    let mut h = 0x811c_9dc5u32;
+    let mut i = 0;
+    while i < name.len() {
+        h = (h ^ name[i] as u32).wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    // Only the low bits are used, and the last letters alone would decide them.
+    (h ^ (h >> 15)) as usize
+}
+
+/// Where each name of a list is, by the sum of its letters: the place the sum gives, or the first
+/// free one after it. Worked out when the program is built.
+const fn places<const N: usize, const M: usize>(list: &[(&str, u32); N]) -> [u16; M] {
+    assert!(M.is_power_of_two() && 2 * N <= M && N < NONE as usize);
+    let mut at = [NONE; M];
+    let mut i = 0;
+    while i < N {
+        let mut k = sum(list[i].0.as_bytes()) & (M - 1);
+        while at[k] != NONE {
+            k = (k + 1) & (M - 1);
+        }
+        at[k] = i as u16;
+        i += 1;
+    }
+    at
+}
+
+static GLYPH_PLACES: [u16; 16384] = places(&GLYPH_LIST);
+static DINGBAT_PLACES: [u16; 512] = places(&DINGBATS);
+
+/// The value a list gives a name. The name is looked for where its sum says and in the places
+/// after it up to the first empty one: one or two looks, where halving a list of four thousand
+/// names compared a dozen of them letter by letter. A font is asked for hundreds of names as it
+/// is read, and for all it has the first time a letter is missing.
+fn lookup<const N: usize, const M: usize>(list: &'static [(&'static str, u32); N], places: &[u16; M], name: &str) -> Option<u32> {
+    let mut k = sum(name.as_bytes()) & (M - 1);
+    loop {
+        let (known, u) = list.get(usize::from(*places.get(k)?))?;
+        if *known == name {
+            return Some(*u);
+        }
+        k = (k + 1) & (M - 1);
+    }
 }
 
 fn hex(s: &str) -> Option<u32> {
@@ -15,7 +60,7 @@ fn hex(s: &str) -> Option<u32> {
 
 /// Unicode value of one component of a glyph name (Adobe Glyph List specification, section 2).
 fn component(name: &str) -> Option<u32> {
-    if let Some(u) = lookup(&GLYPH_LIST, name) {
+    if let Some(u) = lookup(&GLYPH_LIST, &GLYPH_PLACES, name) {
         return Some(u);
     }
     // `uniXXXX...`: the first of possibly several UTF-16 units.
@@ -28,7 +73,7 @@ fn component(name: &str) -> Option<u32> {
     {
         return Some(u);
     }
-    lookup(&DINGBATS, name)
+    lookup(&DINGBATS, &DINGBAT_PLACES, name)
 }
 
 /// The character a glyph name stands for; ligatures yield their presentation form when there is one.
@@ -192,6 +237,45 @@ pub fn index_in_name(name: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name is found by its sum exactly when it is in the list, with the value the list gives
+    /// it: what halving the list in order found before.
+    #[test]
+    fn a_name_found_by_its_sum_or_by_halving() {
+        fn halved(list: &[(&str, u32)], name: &str) -> Option<u32> {
+            let i = list.binary_search_by(|e| e.0.cmp(name)).ok()?;
+            Some(list[i].1)
+        }
+        fn check<const N: usize, const M: usize>(list: &'static [(&'static str, u32); N], places: &[u16; M]) {
+            // In order and each once: halving finds the only one there is.
+            assert!(list.windows(2).all(|w| w[0].0 < w[1].0));
+            assert_eq!(places.iter().filter(|p| **p != NONE).count(), N);
+            for (name, u) in list {
+                assert_eq!(lookup(list, places, name), Some(*u), "{name}");
+                let mut near = vec![format!("{name}x"), format!("x{name}"), name.to_uppercase(), name.to_lowercase(), name.chars().rev().collect()];
+                near.push(name[..name.len() - 1].to_string());
+                near.push(name[1..].to_string());
+                near.push(format!("{name}.alt"));
+                for other in near {
+                    assert_eq!(lookup(list, places, &other), halved(list, &other), "{other}");
+                }
+            }
+            let mut x = 0x2545_f491u32;
+            for _ in 0..200_000 {
+                let mut name = String::new();
+                for _ in 0..1 + x % 6 {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    name.push(char::from(b"abcdefghijklmnopqrstuvwxyzAEIOU0123456789._"[(x % 43) as usize]));
+                }
+                assert_eq!(lookup(list, places, &name), halved(list, &name), "{name}");
+            }
+            assert_eq!(lookup(list, places, ""), None);
+        }
+        check(&GLYPH_LIST, &GLYPH_PLACES);
+        check(&DINGBATS, &DINGBAT_PLACES);
+    }
 
     #[test]
     fn unicode_of_names() {

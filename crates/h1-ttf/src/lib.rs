@@ -14,6 +14,7 @@ mod cmap;
 mod fit;
 mod glyf;
 mod hint;
+mod named;
 mod post;
 mod reader;
 

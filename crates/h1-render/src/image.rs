@@ -15,7 +15,7 @@ use super::{Cat, Interp, MAX_SAVED, Res, args};
 use crate::canvas::{Paint, Shader, Source};
 use crate::content::ContentLexer;
 use crate::tape::BAND_VALUES;
-use crate::tex::{LayerShader, OPAQUE, Tex};
+use crate::tex::{LayerShader, OPAQUE};
 
 /// Images remembered between uses.
 const MAX_IMAGES: usize = 4096;
@@ -29,13 +29,66 @@ const IMAGES_SOUGHT_IN: usize = 1 << 18;
 const IMAGES_ABREAST: usize = 64;
 const IMAGES_AHEAD: u64 = 1 << 25;
 /// Rows of the device that one thread puts the way the device runs at a time, of an image that is
-/// turned or mirrored, and the pixels below which one thread does all of them.
+/// mirrored, and the pixels below which one thread does all of them.
 const TURN_ROWS: usize = 32;
 const TURN_ALONE: usize = 1 << 16;
 
+/// The texels of an image at any angle, premultiplied RGBA. A pixel takes in a few of them at the
+/// most, two or three each way, so they are added up as they are, each for the part of it that the
+/// pixel has: there is no table of sums to make first, nor to keep.
+struct Texels {
+    w: usize,
+    h: usize,
+    px: Vec<f32>,
+}
+
+impl Texels {
+    /// `None` when the pixels are not `w` × `h`.
+    fn new(px: Vec<f32>, w: usize, h: usize) -> Option<Texels> {
+        (w > 0 && h > 0 && px.len() == w * h * 4).then_some(Texels { w, h, px })
+    }
+
+    /// Mean premultiplied colour over the box, in texel units: what lies off the texels is nothing.
+    #[inline]
+    fn mean(&self, x0: f64, y0: f64, x1: f64, y1: f64) -> [f32; 4] {
+        let area = (x1 - x0) * (y1 - y0);
+        if !(area > 0.0) || !area.is_finite() {
+            return [0.0; 4];
+        }
+        let (w, h) = (self.w as f64, self.h as f64);
+        let (cx0, cx1) = (x0.clamp(0.0, w), x1.clamp(0.0, w));
+        let (cy0, cy1) = (y0.clamp(0.0, h), y1.clamp(0.0, h));
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return [0.0; 4];
+        }
+        // The texels the box reaches, and how much of the first and of the last of them it has
+        // each way: those between are whole.
+        let (i0, i1) = (cx0 as usize, (cx1.ceil() as usize).min(self.w));
+        let (j0, j1) = (cy0 as usize, (cy1.ceil() as usize).min(self.h));
+        let part = |lo: f64, hi: f64, at: usize| hi.min((at + 1) as f64) - lo.max(at as f64);
+        let mut sum = [0.0f64; 4];
+        for j in j0..j1 {
+            let row = self.px[(j * self.w + i0) * 4..(j * self.w + i1) * 4].as_chunks::<4>().0;
+            let mut acc = [0.0f64; 4];
+            for (i, t) in row.iter().enumerate() {
+                let wx = part(cx0, cx1, i0 + i);
+                for q in 0..4 {
+                    acc[q] += wx * t[q] as f64;
+                }
+            }
+            let wy = part(cy0, cy1, j);
+            for q in 0..4 {
+                sum[q] += wy * acc[q];
+            }
+        }
+        let k = 1.0 / area;
+        std::array::from_fn(|q| (sum[q] * k).max(0.0) as f32)
+    }
+}
+
 /// A texture seen through an affine map; boxes are cut to the texture, so its border does not fade.
 struct TexView {
-    tex: Tex,
+    tex: Texels,
     /// Device space to texel space.
     inv: Matrix,
     hu: f64,
@@ -43,7 +96,7 @@ struct TexView {
 }
 
 impl TexView {
-    fn new(tex: Tex, inv: Matrix) -> TexView {
+    fn new(tex: Texels, inv: Matrix) -> TexView {
         // A pixel becomes a parallelogram; a box of its area and proportions stands in for it.
         let mut hu = 0.5 * (inv.a.abs() + inv.c.abs());
         let mut hv = 0.5 * (inv.b.abs() + inv.d.abs());
@@ -70,7 +123,7 @@ fn cut(lo: f64, hi: f64, size: f64, min: f64) -> (f64, f64) {
 
 impl Shader for TexView {
     fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
-        note(self as *const TexView as usize, self.tex.bytes());
+        note(self.tex.px.as_ptr() as usize, std::mem::size_of_val(&self.tex.px[..]));
     }
 
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
@@ -215,6 +268,129 @@ impl Shader for ImageRows {
                         }
                     }
                 }
+                (k.id, k.y0, k.y1) = (self.id, y, end);
+            }
+            let at = ((y - k.y0) as usize * w + (x0 - r.x0) as usize) * 4;
+            with(&k.px[at..at + n * 4]);
+        });
+        true
+    }
+
+    fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
+        let r = &self.rect;
+        let n = out.len() / 4;
+        let (a, b) = (x0.max(r.x0), x0.saturating_add(n as i32).min(r.x1));
+        if y < r.y0 || y >= r.y1 || a >= b {
+            out.fill(0.0);
+            return;
+        }
+        let (from, to) = ((a - x0) as usize * 4, (b - x0) as usize * 4);
+        out[..from].fill(0.0);
+        out[to..].fill(0.0);
+        let mid = &mut out[from..to];
+        self.show(y, a, (b - a) as usize, i32::MAX, &mut |src| mid.copy_from_slice(src));
+    }
+}
+
+/// An image whose rows run down the columns of the device, with its pixels kept the way the image
+/// runs. The rows of the device are put together as they are asked for, a few at a time and by
+/// whoever paints them: they are never all held that way, and they are those of a [`LayerShader`]
+/// made of the whole of it.
+struct Turned {
+    rect: IRect,
+    /// Straight RGBA: a row for each column of `rect`, of as many pixels as `rect` has rows.
+    data: Vec<f32>,
+    /// Whether the rows of the image run from the right of the device to the left, and whether
+    /// its columns run from the bottom up.
+    back: (bool, bool),
+    /// What tells it from every other there has been.
+    id: u64,
+    /// As that of a [`LayerShader`].
+    solid: OnceLock<IRect>,
+}
+
+impl Turned {
+    /// `None` when the pixels are not those of `rect`.
+    fn new(rect: IRect, data: Vec<f32>, back: (bool, bool)) -> Option<Turned> {
+        let (w, h) = (rect.width().max(0) as usize, rect.height().max(0) as usize);
+        (w > 0 && h > 0 && data.len() == w * h * 4)
+            .then(|| Turned { rect, data, back, id: DRAWN.fetch_add(1, Ordering::Relaxed) + 1, solid: OnceLock::new() })
+    }
+
+    /// The row of the image that column `x` of `rect` is.
+    #[inline(always)]
+    fn line(&self, x: usize) -> &[f32] {
+        let (w, h) = (self.rect.width() as usize, self.rect.height() as usize);
+        &self.data[(if self.back.0 { w - 1 - x } else { x }) * h * 4..][..h * 4]
+    }
+
+    /// The part of `rect` left when the rows and columns at its edges that let something be seen
+    /// through them are taken away, if nothing in it does.
+    fn solid(&self) -> IRect {
+        *self.solid.get_or_init(|| {
+            let r = self.rect;
+            let (w, h) = (r.width() as usize, r.height() as usize);
+            let hides = |x: usize, y: usize| self.line(x)[(if self.back.1 { h - 1 - y } else { y }) * 4 + 3] >= OPAQUE;
+            let (mx, my) = (w / 2, h / 2);
+            let (Some(x0), Some(y0)) = ((0..w).find(|&x| hides(x, my)), (0..h).find(|&y| hides(mx, y))) else {
+                return IRect::EMPTY;
+            };
+            let x1 = (x0..w).rev().find(|&x| hides(x, my)).map_or(x0, |x| x + 1);
+            let y1 = (y0..h).rev().find(|&y| hides(mx, y)).map_or(y0, |y| y + 1);
+            // Column by column of the device, which is how the pixels lie.
+            if !(x0..x1).all(|x| (y0..y1).all(|y| hides(x, y))) {
+                return IRect::EMPTY;
+            }
+            IRect { x0: r.x0 + x0 as i32, y0: r.y0 + y0 as i32, x1: r.x0 + x1 as i32, y1: r.y0 + y1 as i32 }
+        })
+    }
+
+    /// Rows `a..a + n` of `rect` into `out`, the way the device runs. Every column of the device
+    /// gives the pixels it has in those rows, which lie together in the image.
+    fn rows(&self, a: usize, n: usize, out: &mut [f32]) {
+        let (w, h) = (self.rect.width() as usize, self.rect.height() as usize);
+        let out = out.as_chunks_mut::<4>().0;
+        for x in 0..w {
+            let line = self.line(x).as_chunks::<4>().0;
+            if self.back.1 {
+                for (j, p) in line[h - a - n..h - a].iter().rev().enumerate() {
+                    out[j * w + x] = *p;
+                }
+            } else {
+                for (j, p) in line[a..a + n].iter().enumerate() {
+                    out[j * w + x] = *p;
+                }
+            }
+        }
+    }
+}
+
+impl Shader for Turned {
+    fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
+        note(self.data.as_ptr() as usize, std::mem::size_of_val(&self.data[..]));
+    }
+
+    fn hides(&self, r: IRect) -> bool {
+        let s = self.solid();
+        !r.is_empty() && r.x0 >= s.x0 && r.y0 >= s.y0 && r.x1 <= s.x1 && r.y1 <= s.y1
+    }
+
+    fn show(&self, y: i32, x0: i32, n: usize, until: i32, with: &mut dyn FnMut(&[f32])) -> bool {
+        let r = &self.rect;
+        if y < r.y0 || y >= r.y1 || x0 < r.x0 || n > (r.x1 - x0).max(0) as usize {
+            return false;
+        }
+        let w = r.width() as usize;
+        KEPT.with(|k| {
+            let k = &mut *k.borrow_mut();
+            if k.id != self.id || y < k.y0 || y >= k.y1 {
+                // The rows that are to be asked for, and no more of them than a band of the tape has.
+                let most = (BAND_VALUES as usize / (4 * w)).max(1) as i32;
+                let end = until.min(r.y1).min(y.saturating_add(most)).max(y + 1);
+                k.id = 0;
+                let rows = (end - y) as usize;
+                k.px.resize(rows * w * 4, 0.0);
+                self.rows((y - r.y0) as usize, rows, &mut k.px);
                 (k.id, k.y0, k.y1) = (self.id, y, end);
             }
             let at = ((y - k.y0) as usize * w + (x0 - r.x0) as usize) * 4;
@@ -579,45 +755,38 @@ impl Interp<'_> {
             Straight::Rows(rows) => return Some(Arc::new(ImageRows::new(region, rows, (kx < 0.0, ky < 0.0)))),
             Straight::Pixels(pm) => pm,
         };
-        let (w, h, pw, ph) = (w as usize, h as usize, pw as usize, ph as usize);
+        let (w, h, pw) = (w as usize, h as usize, pw as usize);
         let mut data = pm.data;
-        if turned || kx < 0.0 || ky < 0.0 {
+        if turned {
+            // The pixels stay as the image has them: whoever paints a few rows puts those the way
+            // the device runs, and no more.
+            return Some(Arc::new(Turned::new(region, data, (kx < 0.0, ky < 0.0))?));
+        }
+        if kx < 0.0 || ky < 0.0 {
             let mut out = vec![0.0f32; w * h * 4];
-            // A few rows of the device at a time, by whoever takes them. In an image that is turned
-            // they are columns of it, and a few together are read in the order the pixels lie.
+            // A few rows of the device at a time, by whoever takes them.
             let lot = if w * h < TURN_ALONE { h } else { TURN_ROWS };
             let lots: Vec<Mutex<Option<&mut [f32]>>> = out.chunks_mut(lot * w * 4).map(|c| Mutex::new(Some(c))).collect();
             let from = &data;
             h1_core::sys::pool().run(lots.len(), |i| {
                 let Some(rows) = lots[i].lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
                 let (y0, n) = (i * lot, rows.len() / (w * 4));
-                let row_of = |y: usize| if ky < 0.0 { h - 1 - y } else { y };
-                if turned {
-                    for x in 0..w {
-                        let sx = if kx < 0.0 { w - 1 - x } else { x };
-                        for j in 0..n {
-                            let at = (sx * pw + row_of(y0 + j)) * 4;
-                            rows[(j * w + x) * 4..][..4].copy_from_slice(&from[at..at + 4]);
+                for j in 0..n {
+                    let y = y0 + j;
+                    let src = &from[(if ky < 0.0 { h - 1 - y } else { y }) * pw * 4..][..w * 4];
+                    let dst = &mut rows[j * w * 4..][..w * 4];
+                    if kx < 0.0 {
+                        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4).rev()) {
+                            d.copy_from_slice(s);
                         }
-                    }
-                } else {
-                    for j in 0..n {
-                        let src = &from[row_of(y0 + j) * pw * 4..][..w * 4];
-                        let dst = &mut rows[j * w * 4..][..w * 4];
-                        if kx < 0.0 {
-                            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4).rev()) {
-                                d.copy_from_slice(s);
-                            }
-                        } else {
-                            dst.copy_from_slice(src);
-                        }
+                    } else {
+                        dst.copy_from_slice(src);
                     }
                 }
             });
             drop(lots);
             data = out;
         }
-        let _ = ph;
         Some(Arc::new(LayerShader::new(region, data)))
     }
 
@@ -642,8 +811,134 @@ impl Interp<'_> {
         }
         let fill = self.t.gs.fill.rgb;
         let pm = img.render(self.doc, [src.x0, src.y0, src.x1, src.y1], tw as u32, th as u32, fill, self.deadline)?;
-        let tex = Tex::new(&pm.data, tw as usize, th as usize, false);
+        let tex = Texels::new(pm.data, tw as usize, th as usize)?;
         let to_tex = Matrix::translate(-src.x0, -src.y0).then(&Matrix::scale(tw / src.width(), th / src.height()));
         Some(TexView::new(tex, inv.then(&to_tex)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tex::Tex;
+
+    /// Numbers between 0 and 1 that do not repeat.
+    fn numbers() -> impl FnMut() -> f64 {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// Premultiplied pixels of any colour and opacity.
+    fn pixels(n: usize, next: &mut impl FnMut() -> f64) -> Vec<f32> {
+        let mut px = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            let a = next();
+            px.extend([(a * next()) as f32, (a * next()) as f32, (a * next()) as f32, a as f32]);
+        }
+        px
+    }
+
+    /// The texels of an image added up as they are give the mean that the table of sums gives, to
+    /// the last figures of a pixel: boxes inside one texel, over two or three, over many, and
+    /// partly or wholly off the texels.
+    #[test]
+    fn texels_added_up_as_they_are() {
+        let mut next = numbers();
+        for (w, h) in [(1usize, 1usize), (5, 3), (64, 40), (1, 37), (33, 1), (200, 150)] {
+            let px = pixels(w * h, &mut next);
+            let sums = Tex::new(&px, w, h, false);
+            let texels = Texels::new(px.clone(), w, h).unwrap();
+            let (fw, fh) = (w as f64, h as f64);
+            for i in 0..6000 {
+                let size = [0.013, 0.5, 1.0, 2.3, 7.7, fw.max(fh)][i % 6];
+                let (bw, bh) = (size * (0.2 + next()), size * (0.2 + next()));
+                let (x0, y0) = (next() * (fw + 2.0) - 1.0 - 0.5 * bw, next() * (fh + 2.0) - 1.0 - 0.5 * bh);
+                // Some with their sides on those of the texels.
+                let (x0, y0) = if i % 5 == 0 { (x0.round(), y0.round()) } else { (x0, y0) };
+                let (bw, bh) = if i % 10 == 0 { (bw.ceil(), bh.ceil()) } else { (bw, bh) };
+                let (a, b) = (texels.mean(x0, y0, x0 + bw, y0 + bh), sums.mean(x0, y0, x0 + bw, y0 + bh));
+                for q in 0..4 {
+                    assert!((a[q] - b[q]).abs() <= 1e-6, "{w}x{h} box {x0},{y0} {bw}x{bh}: {a:?} and {b:?}");
+                }
+            }
+            // A box that is a texel is that texel, and one that is all of them, their mean.
+            for (j, i) in [(0, 0), (h - 1, w - 1), (h / 2, w / 3)] {
+                let want = &px[(j * w + i) * 4..][..4];
+                assert_eq!(texels.mean(i as f64, j as f64, (i + 1) as f64, (j + 1) as f64), want, "{w}x{h}");
+            }
+            let all = texels.mean(0.0, 0.0, fw, fh);
+            for q in 0..4 {
+                let want = px.iter().skip(q).step_by(4).map(|&v| v as f64).sum::<f64>() / (fw * fh);
+                assert!((all[q] as f64 - want).abs() <= 1e-6, "{w}x{h}");
+            }
+            // Nothing where there are no texels, nor in a box that is not one.
+            assert_eq!(texels.mean(fw, 0.0, fw + 3.0, 1.0), [0.0; 4]);
+            assert_eq!(texels.mean(-2.0, -2.0, 0.0, 0.0), [0.0; 4]);
+            assert_eq!(texels.mean(0.5, 0.5, 0.5, 2.0), [0.0; 4]);
+            assert_eq!(texels.mean(0.0, 0.0, f64::NAN, 1.0), [0.0; 4]);
+        }
+        assert!(Texels::new(vec![0.0; 7], 1, 2).is_none() && Texels::new(Vec::new(), 0, 0).is_none());
+    }
+
+    /// The pixels of a turned image, kept the way the image runs, come out row by row of the device
+    /// as those of a layer made of all of them: each way it may lie, whole rows and parts of them,
+    /// in order and not, and what it hides is what the layer hides.
+    #[test]
+    fn a_turned_image_row_by_row() {
+        let mut next = numbers();
+        for (w, h, solid) in [(7usize, 5usize, false), (1, 9, true), (9, 1, false), (40, 300, true), (300, 40, true), (131, 77, false)] {
+            let rect = IRect { x0: -3, y0: 11, x1: -3 + w as i32, y1: 11 + h as i32 };
+            // As the image has them: a row for each column of the device.
+            let mut data = pixels(w * h, &mut next);
+            if solid {
+                // Opaque but for the first row of the image and the first pixel of each row.
+                for (i, p) in data.chunks_exact_mut(4).enumerate() {
+                    p[3] = if i < h || i % h == 0 { 0.5 } else { 1.0 };
+                }
+            }
+            for back in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut flat = vec![0.0f32; w * h * 4];
+                for y in 0..h {
+                    for x in 0..w {
+                        let (sx, sy) = (if back.0 { w - 1 - x } else { x }, if back.1 { h - 1 - y } else { y });
+                        flat[(y * w + x) * 4..][..4].copy_from_slice(&data[(sx * h + sy) * 4..][..4]);
+                    }
+                }
+                let layer = LayerShader::new(rect, flat);
+                let turned = Turned::new(rect, data.clone(), back).unwrap();
+                let (mut a, mut b) = (vec![0.0f32; (w + 4) * 4], vec![1.0f32; (w + 4) * 4]);
+                // In order, then from the bottom up, then here and there; beyond its sides too.
+                let mut rows: Vec<i32> = (0..h as i32 + 2).chain((-1..h as i32).rev()).collect();
+                rows.extend((0..64).map(|_| (next() * h as f64) as i32));
+                for (i, y) in rows.into_iter().enumerate() {
+                    let y = rect.y0 - 1 + y + (i > h + 1) as i32;
+                    let x0 = rect.x0 - 2 + (next() * 4.0) as i32;
+                    let n = 1 + (next() * (w + 3) as f64) as usize;
+                    turned.row(y, x0, &mut a[..n * 4]);
+                    layer.row(y, x0, &mut b[..n * 4]);
+                    assert!(a[..n * 4] == b[..n * 4], "{w}x{h} {back:?}: row {y} from {x0}, {n} pixels");
+                    // What is shown without a copy is the same, a few rows ahead or to the end.
+                    let (xa, na) = (x0.max(rect.x0), (n as i32 - (rect.x0 - x0).max(0)).clamp(0, rect.x1 - x0.max(rect.x0)) as usize);
+                    let until = y + 1 + (next() * 50.0) as i32;
+                    let (mut got, mut want) = (Vec::new(), Vec::new());
+                    let shown = turned.show(y, xa, na, until, &mut |px| got.extend_from_slice(px));
+                    let there = layer.show(y, xa, na, until, &mut |px| want.extend_from_slice(px));
+                    assert_eq!(shown, there, "{w}x{h} {back:?}: row {y} from {xa}, {na} pixels");
+                    assert!(got == want, "{w}x{h} {back:?}: row {y} from {xa}, {na} pixels shown");
+                }
+                for _ in 0..200 {
+                    let (x0, y0) = (rect.x0 - 1 + (next() * (w + 2) as f64) as i32, rect.y0 - 1 + (next() * (h + 2) as f64) as i32);
+                    let r = IRect { x0, y0, x1: x0 + (next() * (w + 1) as f64) as i32, y1: y0 + (next() * (h + 1) as f64) as i32 };
+                    assert_eq!(turned.hides(r), layer.hides(r), "{w}x{h} {back:?}: {r:?}");
+                }
+                assert_eq!(turned.hides(rect), layer.hides(rect));
+            }
+            assert!(Turned::new(rect, vec![0.0; w * h * 4 - 4], (false, false)).is_none());
+        }
     }
 }
